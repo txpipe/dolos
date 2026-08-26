@@ -39,6 +39,13 @@ impl BlockVisitor for DRepStateVisitor {
             return Ok(());
         };
 
+        // The crawl still calls `visit_tx` for phase-2-invalid transactions
+        // (fees and collateral are priced there), but votes are GOV effects,
+        // which run only under `IsValid True`.
+        if !tx.is_valid() {
+            return Ok(());
+        }
+
         let Some(voting_procedures) = &conway_tx.transaction_body.voting_procedures else {
             return Ok(());
         };
