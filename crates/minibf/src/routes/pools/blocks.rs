@@ -98,15 +98,14 @@ where
         })
         .await?;
 
-    // Blockfrost 404s a pool that db-sync never saw. A `PoolState` row, in
-    // state or in the final-row log, covers every pool that registered on
-    // chain, and a pool must register before it can mint. The index acts as a
-    // second proof of existence, for any issuer that has no entity: a tag
-    // proves the pool minted even where the block it names is pruned, so this
-    // probe reads the index from slot 0.
+    // Blockfrost 404s a pool that db-sync never saw. A tag proves the pool
+    // minted even where the block it names is pruned, so this probe reads the
+    // index from slot 0, first: it reads no pool state and scans no log. A
+    // `PoolState` row, in state or in the final-row log, covers every pool
+    // that registered on chain, the ones that never minted included.
     if !minted_any
-        && !pool_exists(&domain, pool).await?
         && !pool_tags_a_block(&domain, pool, tip).await?
+        && !pool_exists(&domain, pool).await?
     {
         return Err(StatusCode::NOT_FOUND.into());
     }
@@ -124,12 +123,10 @@ where
 {
     domain
         .blocking(|domain| {
-            let mut blocks = domain
+            domain
                 .archive()
-                .get_range(None, None)
-                .map_err(log_and_500("failed to read the oldest block"))?;
-
-            Ok(blocks.next().map(|(slot, _)| slot))
+                .get_oldest_slot()
+                .map_err(log_and_500("failed to read the oldest block"))
         })
         .await
 }
@@ -241,8 +238,8 @@ mod tests {
         },
         test_support::{TestApp, TestFault},
     };
-    use dolos_cardano::indexes::archive_dimensions;
-    use dolos_core::{ArchiveIndexDelta, ArchiveWriter as _, Tag};
+    use dolos_cardano::{indexes::archive_dimensions, model::PoolState};
+    use dolos_core::{ArchiveIndexDelta, ArchiveWriter as _, FixedNamespace, Tag};
     use pallas::crypto::hash::Hasher;
 
     /// Every synthetic block is minted by the same fixed issuer key, so the
@@ -408,12 +405,7 @@ mod tests {
             .expect("prune");
         assert!(done);
 
-        let oldest = archive
-            .get_range(None, None)
-            .expect("blocks")
-            .next()
-            .map(|(slot, _)| slot);
-        assert_eq!(oldest, Some(slots[2]));
+        assert_eq!(archive.get_oldest_slot().expect("oldest"), Some(slots[2]));
 
         slots[..2].to_vec()
     }
@@ -497,6 +489,34 @@ mod tests {
         tag_pool_blocks(&app, &operator, &pruned[..1]);
 
         let (status, bytes) = app.get_bytes(&path).await;
+
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "unexpected status {status} with body: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        let hashes: Vec<String> = serde_json::from_slice(&bytes).unwrap();
+        assert!(hashes.is_empty());
+    }
+
+    /// A tag below the oldest block proves the pool before its state is
+    /// read: the page is empty even where the pool state cannot be read.
+    #[tokio::test]
+    async fn pools_blocks_pruned_tag_reads_no_pool_state() {
+        let app = TestApp::builder()
+            .with_fault(TestFault::StateNamespaceError(
+                <PoolState as FixedNamespace>::NS,
+            ))
+            .build();
+
+        let operator = [0xee; 28];
+        let pruned = prune_two_oldest_blocks(&app);
+        tag_pool_blocks(&app, &operator, &pruned[..1]);
+
+        let pool = bech32_pool(operator).expect("valid pool id");
+        let (status, bytes) = app.get_bytes(&format!("/pools/{pool}/blocks")).await;
 
         assert_eq!(
             status,
