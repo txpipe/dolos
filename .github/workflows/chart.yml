@@ -1,0 +1,66 @@
+name: Chart
+
+# The dolos Helm chart is versioned and released on its own: a
+# `chart-dolos-v<version>` tag publishes the version Chart.yaml names, with no
+# Dolos release, and a Dolos `v*` tag publishes no chart.
+on:
+  pull_request:
+    paths:
+      - "k8s/dolos/**"
+      - ".github/workflows/chart.yml"
+  push:
+    branches: [main]
+    paths:
+      - "k8s/dolos/**"
+      - ".github/workflows/chart.yml"
+    tags:
+      - "chart-dolos-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Chart (lint, schema, golden render)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # The golden render is pinned to this Helm release; bump them together.
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v4.0.0
+      - run: k8s/dolos/test.sh
+
+  publish:
+    name: Publish chart
+    if: startsWith(github.ref, 'refs/tags/chart-dolos-v')
+    needs: [check]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v4.0.0
+      - name: Log in to the chart registry
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ github.token }}
+        run: printf '%s' "$TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Package and push the version the tag names
+        run: k8s/dolos/publish.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/charts"
+      - name: Check the chart pulls anonymously
+        run: |
+          version=$(sed -n 's/^version: *//p' k8s/dolos/chart/Chart.yaml)
+          helm registry logout ghcr.io
+          if ! helm show chart oci://ghcr.io/txpipe/charts/dolos --version "$version"; then
+            echo "::error::dolos $version is published but not public: set the package's visibility to public in its GitHub package settings"
+            exit 1
+          fi

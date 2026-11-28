@@ -1,0 +1,257 @@
+# dolos
+
+A Helm chart for one serving [Dolos](https://github.com/txpipe/dolos) v2 node.
+Each release is a StatefulSet whose pod:
+
+1. restores a [stele](https://docs.txpipe.io/dolos/bootstrap) (a Stelae snapshot) into
+   its volume, once;
+2. warms the cache namespaces you name, each once;
+3. runs `dolos daemon`, following the chain and serving MiniBF, MiniKupo,
+   gRPC (UTxO RPC) and TRP;
+4. reports startup, liveness and readiness with `dolos health`.
+
+The chart names no cluster, registry mirror or network: what a release must
+supply is empty by default and refused at render when missing.
+
+```sh
+helm install dolos-mainnet oci://ghcr.io/txpipe/charts/dolos \
+  --version 0.1.0 --namespace dolos --create-namespace \
+  --values values.example.yaml
+```
+
+[`values.example.yaml`](values.example.yaml) is a complete mainnet release.
+The image needs a Dolos build that ships `dolos health`, `2.0.0-beta.2` or
+later.
+
+## What the pod does
+
+### The init container
+
+The `bootstrap` init container runs in the same image as the node, with
+`-c /etc/config/dolos.toml`, and records each finished step as a marker file
+on the volume under `/var/data/<network>/`:
+
+| step | command | marker |
+| ---- | ------- | ------ |
+| restore | `dolos bootstrap stelae --continue [--source …] --point …` | `.stele-restored` |
+| warm, per namespace | `dolos cache warm --namespace <ns> --scan` | `.cache-warmed-<ns>` |
+| report | `dolos sync status` (its result is ignored) | none |
+
+A step whose marker exists is skipped, so a restarted or rescheduled pod goes
+straight to the daemon. The script stops at the first step that fails,
+before that step's marker: a restore that is interrupted (a node drain, an
+out-of-memory kill) resumes on the next start with `--continue`, and one
+Dolos refuses keeps the pod in `Init:CrashLoopBackOff` until you look at its
+log. The chart never passes `--force`.
+
+### Probes
+
+All three are exec probes running `dolos health` beside the daemon, with its
+configuration and working directory:
+
+| probe | command | default timing |
+| ----- | ------- | -------------- |
+| startup | `health --live` | every 10 s, 90 failures |
+| liveness | `health --live` | every 30 s, 6 failures |
+| readiness | `health --ready --max-lag-slots N [--check-ports]` | every 10 s, 3 failures |
+
+A node that is catching up is live and not ready: it is never restarted for
+being behind, and it takes no traffic until it is within `N` slots of its
+upstream. `N` defaults to 300 on mainnet and 600 on other networks. Dolos's
+[health checks](https://docs.txpipe.io/dolos/operations/health) page explains
+each check.
+
+## Values
+
+### Node
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `fullnameOverride` | `""` | names the StatefulSet, ConfigMap and Services; empty uses the release name |
+| `network` | `""` | **required**: `mainnet`, `preprod`, `preview`, or `custom` with a verbatim `dolosToml`; the data lives under `/var/data/<network>` |
+| `image.repository` | `ghcr.io/txpipe/dolos` | |
+| `image.digest` | `""` | `sha256:<64 hex>`; set this or `image.tag`. With both, the pod pulls by digest |
+| `image.tag` | `""` | e.g. `2.0.0-beta.2` |
+| `image.pullPolicy` | `IfNotPresent` | |
+| `imagePullSecrets` | `[]` | |
+| `replicas` | `1` | each replica is an independent node with its own volume, restore and sync |
+| `terminationGracePeriodSeconds` | `180` | time for the daemon to flush its stores on shutdown |
+
+### Configuration
+
+The node reads `/etc/config/dolos.toml` from the release's ConfigMap. Either
+give the whole file, or let the chart render it.
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` value is ignored. Its `storage.path` must sit under `/var/data/<network>` and its listen addresses must match `serve.*.port` |
+| `config.compatibility` | `""` | **required** when `dolosToml` is empty: the configuration contract the image accepts, e.g. `v2-beta.1` (`dolos --version` prints it) |
+| `config.upstreamPeer` | `""` | `host:port` of the upstream node; empty follows the network's default peer |
+| `config.mempoolPersistent` | `true` | |
+| `config.logLevel` | `info` | |
+| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, `[health]`, …) |
+
+A rendered file sets `storage.path = "/var/data/<network>/db"` and one
+`[serve.<api>]` table per enabled API, listening on `[::]:<port>`.
+
+### APIs and Services
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `serve.<api>.enabled` | `true` | serve the API: its `[serve.<api>]` table (in a rendered file) and its container port. `<api>` is `minibf`, `minikupo`, `grpc` or `trp` |
+| `serve.<api>.port` | 3000, 1442, 50051, 8000 | |
+| `serve.<api>.settings` | `{}` | extra keys of the API's table, e.g. `token_registry_url` or `max_scan_items` for MiniBF |
+| `services.<api>.enabled` | `true` | create a Service for a served API |
+| `services.type` | `ClusterIP` | |
+| `services.annotations` | `{}` | on every Service |
+| `readyLabel.key` | `""` | when set, every Service also selects pods carrying `key: value` |
+| `readyLabel.value` | `"true"` | |
+
+Each Service is `<fullname>-<api>`, selects this release's pods, and exposes
+the API's port. The StatefulSet's `serviceName` is `<fullname>`; the chart
+does not create that governing Service.
+
+### Restore and cache
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `stele.source` | `""` | `oci://HOST/PATH` or `file:///DIR`; empty uses the network's official Stelae root. A custom network needs one |
+| `stele.point` | `latest` | `latest`, or `epoch-N` for the snapshot that opens epoch N. Registry sources only |
+| `stele.insecure` | `false` | plain HTTP to the registry; for a mirror inside the cluster only |
+| `stele.skipSpaceCheck` | `false` | skip the restore's disk-space preflight; only with a measured store size that justifies the volume |
+| `cacheWarm.namespaces` | `[totals, assets]` | cache namespaces warmed before the daemon starts; `[]` warms none |
+
+Registry credentials, when a source needs them, go in as environment
+(`DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD` or `DOLOS_STELAE_TOKEN`) through
+`extraEnv` or `envFrom`, from a Secret you manage.
+
+### Probes
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `probes.maxLagSlots` | `null` | readiness lag bound in slots; `null` is 300 on mainnet, 600 elsewhere |
+| `probes.checkPorts` | `false` | readiness also connects to each serving port; keep `probes.readiness.timeoutSeconds` above 2 s per listener |
+| `probes.startup` | 10 s period, 5 s timeout, 90 failures | any of `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`, `successThreshold` |
+| `probes.readiness` | 10 s period, 5 s timeout, 3 failures | |
+| `probes.liveness` | 30 s period, 5 s timeout, 6 failures | |
+
+### Storage, resources and scheduling
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `persistence.size` | `""` | **required**: the data volume, e.g. `340Gi` on mainnet |
+| `persistence.storageClassName` | `""` | empty uses the cluster's default class |
+| `resources` | `{}` | the daemon's container |
+| `bootstrapResources` | `{}` | the init container: restore and cache warm |
+| `extraEnv` | `[]` | environment for both containers, as a Kubernetes env list |
+| `envFrom` | `[]` | |
+| `podLabels` | `{}` | |
+| `podAnnotations` | `{}` | |
+| `nodeSelector` | `{}` | |
+| `tolerations` | `[]` | |
+| `affinity` | `{}` | |
+
+The volume claim is kept when the release is uninstalled or scaled down
+(`persistentVolumeClaimRetentionPolicy: Retain`): reinstalling over it skips
+the restore. Delete the claim yourself to start over.
+
+`values.schema.json` checks every value, and an unknown key is refused.
+
+## Sizing mainnet
+
+| | |
+| - | - |
+| volume | `340Gi`. A restore peaks at about 290 GB before it settles; the volume must hold the peak |
+| volume throughput | a restore at about 500 MB/s takes about 3.5 hours; slower volumes take proportionally longer |
+| `resources` | 10Gi memory |
+| `bootstrapResources` | at least 8Gi memory |
+
+The startup probe starts counting only once the daemon runs, after the init
+container, so a long restore does not need a longer startup budget.
+Preprod and preview stores are a small fraction of mainnet's.
+
+## Pooling releases behind shared Services
+
+To spread traffic over several releases (say, two mainnet nodes on different
+nodes or zones), manage the shared Services outside the chart and point them
+at the releases' pods:
+
+1. give every release the same `podLabels`, e.g. `example.org/pool: mainnet`;
+2. set the same `readyLabel`, e.g. `key: example.org/serving`;
+3. have your own tooling add `example.org/serving: "true"` to a pod to admit
+   it to traffic, and remove it to drain the pod before maintenance;
+4. select on both labels in the shared Services.
+
+The chart never adds the ready label to a pod. With `readyLabel.key` set, the
+chart's own Services select on it too, so each release's Services follow the
+same admission; disable them with `services.<api>.enabled: false` if the
+shared Services are all you need.
+
+## Upgrades
+
+- **A new build.** Change `image.digest` (or `image.tag`) and
+  `helm upgrade`. The pod rolls; the init container finds its markers and
+  skips the restore and the warm, and the daemon opens the existing stores.
+  This holds for any build that opens stores of the identity the volume
+  records; a build that refuses them keeps the pod in `CrashLoopBackOff` with
+  `IncompatibleStore` in its log, and needs one of the two paths below.
+- **A configuration change.** The pod template carries a checksum of
+  `dolos.toml`, so any change to it rolls the pod on `helm upgrade`.
+- **Values that change no file** (labels, resources, scheduling) roll the pod
+  as Kubernetes does for any change to its template.
+
+### Crossing to 2.0.0
+
+A Dolos release whose compatibility identifier differs from the one a store
+recorded refuses that store, and with it the volume of a prerelease node.
+Moving a node to 2.0.0 takes one of:
+
+- **A new volume.** Uninstall, delete the claim (`data-<fullname>-0`), set the
+  new image and `config.compatibility`, and install: the pod restores a fresh
+  stele. This is the supported path, and costs a full restore.
+- **A store relabel**, keeping the data. `cargo xtask store relabel` from the
+  Dolos repository rewrites the identity a stopped store recorded. It is a
+  development tool that does not ship in the image:
+  1. `kubectl scale statefulset <fullname> --replicas 0`;
+  2. run a one-off pod with the new image that mounts the claim at
+     `/var/data`, copy in an `xtask` built for the node's architecture, and run,
+     for each of `/var/data/<network>/db/state` and
+     `/var/data/<network>/db/archive`:
+     `xtask store relabel <path> --contract <new identifier> --format <format> --yes`;
+  3. delete the one-off pod, set the new image and `config.compatibility`, and
+     `helm upgrade`. The init container skips the restore, and the daemon
+     opens the relabelled stores.
+
+  Relabel only between builds whose store layout is the same; the release
+  notes say when a release changes it.
+
+## Checks
+
+`k8s/dolos/test.sh` lints the chart, checks the schema's and templates'
+refusals, compares the render of `values.example.yaml` with
+`k8s/dolos/tests/values.example.golden.yaml` (`UPDATE_GOLDEN=1` rewrites it),
+and runs the rendered init script against a stub `dolos` to show the restore
+and each warm run once per volume. CI runs it on every change under
+`k8s/dolos/`.
+
+A real restore is too heavy for CI. To check an install end to end, install a
+preview release with a small volume on a test cluster and watch it:
+
+```sh
+helm install dolos-preview k8s/dolos/chart --namespace dolos-test --create-namespace \
+  --set network=preview --set image.tag=<version> \
+  --set config.compatibility=<identifier> --set persistence.size=50Gi
+kubectl -n dolos-test logs dolos-preview-0 -c bootstrap -f
+kubectl -n dolos-test get pod dolos-preview-0 -w   # Running, then 1/1 Ready
+kubectl -n dolos-test delete pod dolos-preview-0   # the new pod's bootstrap log shows every step skipped
+```
+
+## Releasing the chart
+
+The chart is versioned on its own, with no `appVersion`: any build the
+configuration's `compatibility` admits runs under it. To release, bump
+`version` in `Chart.yaml` and push the tag `chart-dolos-v<version>`; the
+[Chart workflow](../../../.github/workflows/chart.yml) checks that the tag
+names that version, refuses a version already published, pushes the package
+to `oci://ghcr.io/txpipe/charts/dolos`, and checks that it pulls
+anonymously.

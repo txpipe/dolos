@@ -1,0 +1,287 @@
+---
+# Source: dolos/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dolos-mainnet-config
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.1.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+data:
+  dolos.toml: |
+    compatibility = "v2-beta.1"
+    
+    [chain]
+    protocol = "cardano"
+    network = "mainnet"
+    
+    [storage]
+    path = "/var/data/mainnet/db"
+    
+    [mempool]
+    persistent = true
+    
+    [serve.grpc]
+    listen_address = "[::]:50051"
+    
+    [serve.minibf]
+    listen_address = "[::]:3000"
+    max_scan_items = 3000
+    token_registry_url = "https://tokens.cardano.org"
+    
+    [serve.minikupo]
+    listen_address = "[::]:1442"
+    
+    [serve.trp]
+    listen_address = "[::]:8000"
+    max_optimize_rounds = 10
+    
+    [logging]
+    level = "info"
+---
+# Source: dolos/templates/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: dolos-mainnet-grpc
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.1.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      protocol: TCP
+---
+# Source: dolos/templates/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: dolos-mainnet-minibf
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.1.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+  ports:
+    - name: minibf
+      port: 3000
+      targetPort: minibf
+      protocol: TCP
+---
+# Source: dolos/templates/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: dolos-mainnet-minikupo
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.1.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+  ports:
+    - name: minikupo
+      port: 1442
+      targetPort: minikupo
+      protocol: TCP
+---
+# Source: dolos/templates/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: dolos-mainnet-trp
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.1.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+  ports:
+    - name: trp
+      port: 8000
+      targetPort: trp
+      protocol: TCP
+---
+# Source: dolos/templates/statefulset.yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: dolos-mainnet
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.1.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 1
+  podManagementPolicy: Parallel
+  revisionHistoryLimit: 2
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  serviceName: dolos-mainnet
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dolos
+      app.kubernetes.io/instance: dolos-mainnet
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dolos
+        app.kubernetes.io/instance: dolos-mainnet
+      annotations:
+        checksum/config: c94abcd45f7622f7d8d548d3696be2cbfdf67b9129e78d816811ee6459181c9f
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 180
+      initContainers:
+        - name: bootstrap
+          image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
+          imagePullPolicy: IfNotPresent
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              CONFIG=/etc/config/dolos.toml
+              DATA=/var/data/mainnet
+              mkdir -p "$DATA"
+              if [ -f "$DATA/.stele-restored" ]; then
+                echo "stele already restored; skipping the restore"
+              else
+                dolos -c "$CONFIG" bootstrap stelae --continue --point "latest"
+                touch "$DATA/.stele-restored"
+              fi
+              if [ -f "$DATA/.cache-warmed-totals" ]; then
+                echo "cache namespace totals already warmed; skipping it"
+              else
+                dolos -c "$CONFIG" cache warm --namespace totals --scan
+                touch "$DATA/.cache-warmed-totals"
+              fi
+              if [ -f "$DATA/.cache-warmed-assets" ]; then
+                echo "cache namespace assets already warmed; skipping it"
+              else
+                dolos -c "$CONFIG" cache warm --namespace assets --scan
+                touch "$DATA/.cache-warmed-assets"
+              fi
+              dolos -c "$CONFIG" sync status || true
+          workingDir: /var/data
+          resources:
+            limits:
+              memory: 8Gi
+            requests:
+              cpu: "2"
+              memory: 8Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/data
+            - name: config
+              mountPath: /etc/config
+              readOnly: true
+      containers:
+        - name: dolos
+          image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
+          imagePullPolicy: IfNotPresent
+          command: [dolos]
+          args: [-c, /etc/config/dolos.toml, daemon]
+          workingDir: /var/data
+          ports:
+            - name: grpc
+              containerPort: 50051
+              protocol: TCP
+            - name: minibf
+              containerPort: 3000
+              protocol: TCP
+            - name: minikupo
+              containerPort: 1442
+              protocol: TCP
+            - name: trp
+              containerPort: 8000
+              protocol: TCP
+          startupProbe:
+            exec:
+              command:
+                - dolos
+                - -c
+                - /etc/config/dolos.toml
+                - health
+                - "--live"
+            failureThreshold: 90
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command:
+                - dolos
+                - -c
+                - /etc/config/dolos.toml
+                - health
+                - "--ready"
+                - "--max-lag-slots"
+                - "300"
+            failureThreshold: 3
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command:
+                - dolos
+                - -c
+                - /etc/config/dolos.toml
+                - health
+                - "--live"
+            failureThreshold: 6
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            limits:
+              memory: 10Gi
+            requests:
+              cpu: "1"
+              memory: 10Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/data
+            - name: config
+              mountPath: /etc/config
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: dolos-mainnet-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        volumeMode: Filesystem
+        resources:
+          requests:
+            storage: 340Gi

@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["network", "image", "persistence"],
+  "properties": {
+    "global": { "type": "object" },
+    "fullnameOverride": { "type": "string" },
+    "network": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "image": {
+      "type": "object",
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "digest": {
+          "type": "string",
+          "anyOf": [{ "const": "" }, { "pattern": "^sha256:[0-9a-f]{64}$" }]
+        },
+        "tag": { "type": "string" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      },
+      "anyOf": [
+        { "required": ["digest"], "properties": { "digest": { "minLength": 1 } } },
+        { "required": ["tag"], "properties": { "tag": { "minLength": 1 } } }
+      ],
+      "additionalProperties": false
+    },
+    "imagePullSecrets": { "type": "array" },
+    "replicas": { "type": "integer", "minimum": 0 },
+    "dolosToml": { "type": "string" },
+    "config": {
+      "type": "object",
+      "properties": {
+        "compatibility": { "type": "string" },
+        "upstreamPeer": { "type": "string" },
+        "mempoolPersistent": { "type": "boolean" },
+        "logLevel": { "enum": ["trace", "debug", "info", "warn", "error"] },
+        "extra": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "serve": {
+      "type": "object",
+      "properties": {
+        "minibf": { "$ref": "#/$defs/api" },
+        "minikupo": { "$ref": "#/$defs/api" },
+        "grpc": { "$ref": "#/$defs/api" },
+        "trp": { "$ref": "#/$defs/api" }
+      },
+      "additionalProperties": false
+    },
+    "services": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "annotations": { "type": "object" },
+        "minibf": { "$ref": "#/$defs/service" },
+        "minikupo": { "$ref": "#/$defs/service" },
+        "grpc": { "$ref": "#/$defs/service" },
+        "trp": { "$ref": "#/$defs/service" }
+      },
+      "additionalProperties": false
+    },
+    "readyLabel": {
+      "type": "object",
+      "properties": {
+        "key": { "type": "string" },
+        "value": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "stele": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "anyOf": [{ "const": "" }, { "pattern": "^(oci://[^/]+/.+|file:///.+)$" }]
+        },
+        "point": { "type": "string", "pattern": "^(latest|epoch-[0-9]+)$" },
+        "insecure": { "type": "boolean" },
+        "skipSpaceCheck": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "cacheWarm": {
+      "type": "object",
+      "properties": {
+        "namespaces": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "probes": {
+      "type": "object",
+      "properties": {
+        "maxLagSlots": {
+          "oneOf": [{ "type": "null" }, { "type": "integer", "minimum": 0 }]
+        },
+        "checkPorts": { "type": "boolean" },
+        "startup": { "$ref": "#/$defs/probe" },
+        "readiness": { "$ref": "#/$defs/probe" },
+        "liveness": { "$ref": "#/$defs/probe" }
+      },
+      "additionalProperties": false
+    },
+    "persistence": {
+      "type": "object",
+      "required": ["size"],
+      "properties": {
+        "size": { "type": "string", "minLength": 1 },
+        "storageClassName": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "resources": { "type": "object" },
+    "bootstrapResources": { "type": "object" },
+    "extraEnv": { "type": "array" },
+    "envFrom": { "type": "array" },
+    "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+    "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
+    "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
+    "tolerations": { "type": "array" },
+    "affinity": { "type": "object" },
+    "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "api": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "settings": {
+          "type": "object",
+          "not": { "required": ["listen_address"] }
+        }
+      },
+      "additionalProperties": false
+    },
+    "service": {
+      "type": "object",
+      "properties": { "enabled": { "type": "boolean" } },
+      "additionalProperties": false
+    },
+    "probe": {
+      "type": "object",
+      "properties": {
+        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
+        "periodSeconds": { "type": "integer", "minimum": 1 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "failureThreshold": { "type": "integer", "minimum": 1 },
+        "successThreshold": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,8 @@
+# The smallest release the chart accepts, for the checks in ../test.sh.
+network: preview
+image:
+  digest: sha256:1111111111111111111111111111111111111111111111111111111111111111
+config:
+  compatibility: v2-beta.1
+persistence:
+  size: 1Gi
