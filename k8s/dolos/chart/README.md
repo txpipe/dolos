@@ -34,7 +34,7 @@ on the volume under `/var/data/<network>/`:
 | step | command | marker |
 | ---- | ------- | ------ |
 | restore | `dolos bootstrap stelae --continue [--source …] --point …` | `.stele-restored` |
-| restore fallback, when `--continue` fails | `dolos bootstrap --skip-if-data stelae …`, then `dolos sync recover` | `.stele-restored` |
+| restore fallback, when `--continue` fails and left no restore records | `dolos bootstrap --skip-if-data stelae …`, then `dolos sync recover` | `.stele-restored` |
 | warm, per namespace | `dolos cache warm --namespace <ns> --scan` | `.cache-warmed-<ns>` |
 | report | `dolos sync status` (its result is ignored) | none |
 
@@ -45,13 +45,21 @@ out-of-memory kill) resumes on the next start with `--continue`, and one
 Dolos refuses keeps the pod in `Init:CrashLoopBackOff` until you look at its
 log. The chart never passes `--force`.
 
+A restore in progress keeps its records, `.snapshot-restore-source.json` and
+`.snapshot-restore.json`, under `storage.path` (read from the effective
+`dolos.toml`), and removes them when it finishes. When `--continue` fails
+while they exist, the restore stopped part-way: the script says so and exits,
+the next start resumes it, and the error to read is `--continue`'s own, just
+above. Do not pass `--force` to such a volume: it discards what the restore
+has already written.
+
 A stop after the restore finished but before its marker was written leaves a
-complete node that `--continue` refuses as having nothing to resume. The
-fallback keeps it: `--skip-if-data` exits 0 over a node and refuses a partial
-store, and `sync recover` seeds the write-ahead log if the stop left it
-empty. On an empty volume the fallback is a fresh restore, so a `--continue`
-that failed for a passing reason (the registry was unreachable) is retried at
-once.
+complete node with no records, which `--continue` refuses as having nothing
+to resume. The fallback keeps it: `--skip-if-data` exits 0 over a node and
+refuses a partial store, and `sync recover` seeds the write-ahead log if the
+stop left it empty. On an empty volume the fallback is a fresh restore, so a
+`--continue` that failed for a passing reason before any record was written
+(the registry was unreachable) is retried at once.
 
 ### Probes
 

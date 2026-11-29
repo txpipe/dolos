@@ -6,6 +6,7 @@
 {{- $config := include "dolos.config" . -}}
 {{- $data := printf "/var/data/%s" $network -}}
 {{- $stele := include "dolos.steleFlags" . -}}
+{{- $store := include "dolos.storagePath" $config -}}
 {{- include "dolos.checkCacheWarm" (dict "config" $config "namespaces" .Values.cacheWarm.namespaces) -}}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -58,10 +59,11 @@ spec:
       {{- end }}
       {{- /*
       The restore runs with --continue: an empty volume restores from scratch
-      and a partial one resumes. A stop after a restore finished but before
-      its marker leaves a node --continue refuses as nothing to resume, so a
-      failed --continue falls back to --skip-if-data, which exits 0 over a node
-      and refuses a partial store, then `sync recover` seeds a WAL the stop left
+      and a partial one resumes. A failed --continue over a restore's records
+      stops there, to be resumed on the next start. Without records, a stop
+      after a restore finished but before its marker leaves a node --continue
+      refuses as nothing to resume, so the script falls back to --skip-if-data,
+      which exits 0 over a node, then `sync recover` seeds a WAL the stop left
       empty. `sh -e` stops before a marker unless its step exits 0, and a
       refusal crash-loops the pod until someone looks. Never --force.
       */}}
@@ -74,13 +76,18 @@ spec:
             - |
               CONFIG=/etc/config/dolos.toml
               DATA={{ $data }}
+              STORE={{ include "dolos.shellQuote" $store }}
               mkdir -p "$DATA"
               if [ -f "$DATA/.stele-restored" ]; then
                 echo "stele already restored; skipping the restore"
               elif dolos -c "$CONFIG" bootstrap stelae --continue {{ $stele }}; then
                 touch "$DATA/.stele-restored"
+              elif [ -e "$STORE/.snapshot-restore-source.json" ] || [ -e "$STORE/.snapshot-restore.json" ]; then
+                echo "the restore stopped part-way and its records remain in $STORE; the next start resumes it"
+                echo "do not pass --force: it discards what the restore has written"
+                exit 1
               else
-                echo "the restore did not resume; checking for a finished node"
+                echo "the restore left no records; checking for a finished node"
                 dolos -c "$CONFIG" bootstrap --skip-if-data stelae {{ $stele }}
                 dolos -c "$CONFIG" sync recover
                 touch "$DATA/.stele-restored"

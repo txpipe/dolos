@@ -132,10 +132,30 @@ The restore's source and point flags, shared by its --continue run and its
 --skip-if-data fallback.
 */}}
 {{- define "dolos.steleFlags" -}}
-{{- with .Values.stele.source }}--source {{ . | quote }} {{ end -}}
---point {{ required "stele.point is required" .Values.stele.point | quote }}
+{{- with .Values.stele.source }}--source {{ include "dolos.shellQuote" . }} {{ end -}}
+--point {{ required "stele.point is required" .Values.stele.point | include "dolos.shellQuote" }}
 {{- if .Values.stele.insecure }} --insecure{{ end }}
 {{- if .Values.stele.skipSpaceCheck }} --skip-space-check{{ end }}
+{{- end -}}
+
+{{/*
+One word for the init shell, single-quoted so nothing in it expands.
+*/}}
+{{- define "dolos.shellQuote" -}}
+'{{ . | toString | replace "'" "'\\''" }}'
+{{- end -}}
+
+{{/*
+storage.path of the effective dolos.toml, Dolos's default when unset. A
+relative path resolves against the working directory, /var/data, as in Dolos.
+*/}}
+{{- define "dolos.storagePath" -}}
+{{- $toml := fromToml . -}}
+{{- if hasKey $toml "Error" -}}
+{{- fail (printf "dolos.toml is not valid TOML: %s" (get $toml "Error")) -}}
+{{- end -}}
+{{- $storage := get $toml "storage" | default dict -}}
+{{- get $storage "path" | default "data" | toString -}}
 {{- end -}}
 
 {{/*

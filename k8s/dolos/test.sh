@@ -99,7 +99,7 @@ grep -Fq 'image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:' "$OUT/example.yaml" 
 # Defaults: the official stele root, the 600-slot bound off mainnet, all four
 # Services, no service-account token, no ready label in any selector.
 helm template t "$CHART" --values "$VALUES" >"$OUT/default.yaml"
-grep -Fq 'bootstrap stelae --continue --point "latest"' "$OUT/default.yaml" || fail "default restore line"
+grep -Fq "bootstrap stelae --continue --point 'latest'" "$OUT/default.yaml" || fail "default restore line"
 grep -Fq -- '--source' "$OUT/default.yaml" && fail "default restore names a source"
 grep -A1 -F -- '- "--max-lag-slots"' "$OUT/default.yaml" | grep -Fq '"600"' || fail "lag bound off mainnet"
 grep -A1 -F -- '- "--max-lag-slots"' "$OUT/example.yaml" | grep -Fq '"300"' || fail "lag bound on mainnet"
@@ -130,9 +130,18 @@ test "$selected" = 4 || fail "ready label in Service selectors: $selected of 4"
 grep -Fq 'example.org/ready' "$OUT/default.yaml" && fail "ready label without readyLabel.key"
 test "$(grep -c 'example.org/ready' "$OUT/ready.yaml")" = 4 || fail "the ready label outside the Service selectors"
 
-# A verbatim dolos.toml is carried as written, and a config change rolls the pod.
+# A verbatim dolos.toml is carried as written, the init script looks for a
+# restore's records under its storage.path (Dolos's relative default when
+# unset), an invalid one is refused, and a config change rolls the pod.
 helm template t "$CHART" --values "$VALUES" --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim.yaml"
 test "$(config_of "$OUT/verbatim.yaml")" = 'compatibility = "v2-beta.1"' || fail "verbatim dolos.toml"
+grep -Fxq "              STORE='data'" "$OUT/verbatim.yaml" || fail "default storage.path"
+helm template t "$CHART" --values "$VALUES" --set-string 'dolosToml=[storage]
+path = "/srv/node"' >"$OUT/verbatim-path.yaml"
+grep -Fxq "              STORE='/srv/node'" "$OUT/verbatim-path.yaml" || fail "verbatim storage.path"
+grep -Fxq "              STORE='/var/data/preview/db'" "$OUT/default.yaml" || fail "rendered storage.path"
+refuses "not valid TOML" --set-string 'dolosToml=compatibility ='
+refuses "not valid TOML" --set-string 'dolosToml=compatibility =' --set 'cacheWarm.namespaces=null'
 helm template t "$CHART" --values "$VALUES" --set config.logLevel=debug >"$OUT/debug.yaml"
 sum() { grep -F 'checksum/config:' "$1"; }
 test "$(sum "$OUT/default.yaml")" != "$(sum "$OUT/debug.yaml")" || fail "config change kept the checksum"
@@ -142,15 +151,18 @@ test "$(sum "$OUT/default.yaml")" = "$(sum "$OUT/labels.yaml")" || fail "a label
 # The init script against a stub dolos over a scratch data dir: the restore
 # and each warm run once, `sync status` every time, a failed restore leaves no
 # marker, and a finished node the restore's resume refuses is kept.
-awk '
-    /^        - name: bootstrap$/ { inside = 1 }
-    inside && /^            - \|$/ { body = 1; next }
-    body && /^          [a-zA-Z]/ { exit }
-    body { sub(/^              /, ""); print }
-' "$OUT/example.yaml" >"$OUT/init.sh"
-grep -Fq 'bootstrap stelae' "$OUT/init.sh" || fail "could not extract the init script"
+# init_of <render> <script>: the init script, pointed at the scratch data dir.
+init_of() {
+    awk '
+        /^        - name: bootstrap$/ { inside = 1 }
+        inside && /^            - \|$/ { body = 1; next }
+        body && /^          [a-zA-Z]/ { exit }
+        body { sub(/^              /, ""); print }
+    ' "$1" | sed "s#/var/data#$OUT/data#g" >"$2"
+    grep -Fq 'bootstrap stelae' "$2" || fail "could not extract the init script from $1"
+}
+init_of "$OUT/example.yaml" "$OUT/init.local.sh"
 mkdir -p "$OUT/bin" "$OUT/data"
-sed "s#/var/data#$OUT/data#g" "$OUT/init.sh" >"$OUT/init.local.sh"
 cat >"$OUT/bin/dolos" <<'EOF'
 #!/bin/sh
 shift 2
@@ -167,7 +179,7 @@ chmod +x "$OUT/bin/dolos"
 run_init() {
     : >"$OUT/calls"
     STUB_LOG="$OUT/calls" STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 \
-        PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "$OUT/init.local.sh")" >/dev/null
+        PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")" >"$OUT/init.log"
 }
 restored="$OUT/data/mainnet/.stele-restored"
 
@@ -206,5 +218,29 @@ sync status
 EOF
 diff -u "$OUT/finished" "$OUT/calls" || fail "init over a finished node without its marker"
 test -e "$restored" || fail "the kept node got no marker"
+
+# A restore that stopped part-way leaves its records: a failed --continue over
+# them stops the run, never reaching --skip-if-data and its advice to --force.
+store="$OUT/data/mainnet/db"
+echo "bootstrap stelae --continue --point latest" >"$OUT/partial"
+for record in .snapshot-restore-source.json .snapshot-restore.json; do
+    rm -f "$restored" "$OUT/data/mainnet/".cache-warmed-*
+    mkdir -p "$store"
+    : >"$store/$record"
+    run_init 1 0 0 && fail "init passed a failed resume over $record"
+    diff -u "$OUT/partial" "$OUT/calls" || fail "init over $record went past the resume"
+    test -e "$restored" && fail "a failed resume over $record left its marker"
+    grep -Fq 'the next start resumes it' "$OUT/init.log" || fail "no resume note over $record"
+    rm -f "$store/$record"
+done
+
+# Values reach the init shell as single words, expanded by nothing.
+source="oci://r.example/it's\$(echo x)\`echo y\`"
+helm template t "$CHART" --values "$EXAMPLE" --set "stele.source=$source" >"$OUT/source.yaml"
+init_of "$OUT/source.yaml" "$OUT/source.sh"
+rm -f "$restored" "$OUT/data/mainnet/".cache-warmed-*
+INIT="$OUT/source.sh" run_init 0 0 0
+test "$(head -n 1 "$OUT/calls")" = "bootstrap stelae --continue --source $source --point latest" ||
+    fail "stele.source reached the shell altered: $(head -n 1 "$OUT/calls")"
 
 echo "dolos chart: all checks passed"
