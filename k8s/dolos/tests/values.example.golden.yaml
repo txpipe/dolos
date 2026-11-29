@@ -175,8 +175,12 @@ spec:
               mkdir -p "$DATA"
               if [ -f "$DATA/.stele-restored" ]; then
                 echo "stele already restored; skipping the restore"
+              elif dolos -c "$CONFIG" bootstrap stelae --continue --point "latest"; then
+                touch "$DATA/.stele-restored"
               else
-                dolos -c "$CONFIG" bootstrap stelae --continue --point "latest"
+                echo "the restore did not resume; checking for a finished node"
+                dolos -c "$CONFIG" bootstrap --skip-if-data stelae --point "latest"
+                dolos -c "$CONFIG" sync recover
                 touch "$DATA/.stele-restored"
               fi
               if [ -f "$DATA/.cache-warmed-totals" ]; then

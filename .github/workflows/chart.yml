@@ -56,11 +56,26 @@ jobs:
         run: printf '%s' "$TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
       - name: Package and push the version the tag names
         run: k8s/dolos/publish.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/charts"
-      - name: Check the chart pulls anonymously
+
+  # Its own job, with no registry login, so that once a private package is
+  # made public, re-running the failed jobs repeats only this check: a re-run
+  # of the publish job is refused, as the version is already published.
+  public:
+    name: Check the chart pulls anonymously
+    if: startsWith(github.ref, 'refs/tags/chart-dolos-v')
+    needs: [publish]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+        with:
+          version: v4.0.0
+      - name: Pull the published chart without credentials
         run: |
           version=$(sed -n 's/^version: *//p' k8s/dolos/chart/Chart.yaml)
-          helm registry logout ghcr.io
           if ! helm show chart oci://ghcr.io/txpipe/charts/dolos --version "$version"; then
-            echo "::error::dolos $version is published but not public: set the package's visibility to public in its GitHub package settings"
+            echo "::error::dolos $version is published but not public: set the package's visibility to public in its GitHub package settings, then re-run this job"
             exit 1
           fi

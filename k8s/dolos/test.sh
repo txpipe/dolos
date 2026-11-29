@@ -59,6 +59,38 @@ refuses "cacheWarm" --set 'cacheWarm.namespaces={bad name}'
 refuses "/serve/minibf/settings" --set serve.minibf.settings.listen_address=x
 refuses "className" --set persistence.className=fast
 
+# A warm list the configuration turns off, structured or verbatim, is refused
+# unless the list is empty.
+cat >"$OUT/rolling.yaml" <<'EOF'
+config:
+  extra: |
+    [history]
+    mode = "rolling"
+    window = { unit = "slot", value = 1000 }
+EOF
+cat >"$OUT/nocache.yaml" <<'EOF'
+config:
+  extra: |
+    [storage.cache]
+    enabled = false
+EOF
+cat >"$OUT/rolling-verbatim.yaml" <<'EOF'
+dolosToml: |
+  compatibility = "v2-beta.1"
+  [history]
+  mode = "rolling"
+  window = { unit = "slot", value = 1000 }
+EOF
+refuses "cacheWarm.namespaces: []" --values "$OUT/rolling.yaml"
+refuses "cacheWarm.namespaces: []" --values "$OUT/nocache.yaml"
+refuses "cacheWarm.namespaces: []" --values "$OUT/rolling-verbatim.yaml"
+for off in rolling nocache rolling-verbatim; do
+    helm template t "$CHART" --values "$VALUES" --values "$OUT/$off.yaml" \
+        --set 'cacheWarm.namespaces=null' >"$OUT/$off.out" ||
+        fail "$off with no warm list"
+    grep -Fq 'cache warm' "$OUT/$off.out" && fail "$off with no warm list still warms"
+done
+
 # A tag alone, and a tag with a digest.
 helm template t "$CHART" --values "$VALUES" --set image.digest= --set image.tag=v2.0.0 >"$OUT/tag.yaml"
 grep -Fxq '          image: ghcr.io/txpipe/dolos:v2.0.0' "$OUT/tag.yaml" || fail "tag-only image"
@@ -83,10 +115,20 @@ grep -Fq 'name: t-grpc' "$OUT/some.yaml" && fail "disabled Service rendered"
 config_of "$OUT/some.yaml" | grep -Fq '[serve.grpc]' || fail "disabled Service dropped its API"
 test "$(grep -c '^kind: Service$' "$OUT/some.yaml")" = 2 || fail "expected two Services"
 
-# The ready label joins every Service's selector and is on no pod.
-helm template t "$CHART" --values "$VALUES" --set readyLabel.key=example.org/ready >"$OUT/ready.yaml"
-test "$(grep -c '^    example.org/ready: "true"$' "$OUT/ready.yaml")" = 4 || fail "ready label in Service selectors"
-grep -Fq '        example.org/ready' "$OUT/ready.yaml" && fail "the chart labelled the pod ready"
+# The ready label, with its value, joins every Service's selector, and is on
+# no pod and in no StatefulSet selector.
+helm template t "$CHART" --values "$VALUES" \
+    --set readyLabel.key=example.org/ready --set readyLabel.value=admitted >"$OUT/ready.yaml"
+selected=$(awk '
+    /^kind: / { service = ($2 == "Service") }
+    /^  selector:$/ { inside = service; next }
+    inside && !/^    / { inside = 0 }
+    inside && $0 == "    example.org/ready: \"admitted\"" { n++ }
+    END { print n + 0 }
+' "$OUT/ready.yaml")
+test "$selected" = 4 || fail "ready label in Service selectors: $selected of 4"
+grep -Fq 'example.org/ready' "$OUT/default.yaml" && fail "ready label without readyLabel.key"
+test "$(grep -c 'example.org/ready' "$OUT/ready.yaml")" = 4 || fail "the ready label outside the Service selectors"
 
 # A verbatim dolos.toml is carried as written, and a config change rolls the pod.
 helm template t "$CHART" --values "$VALUES" --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim.yaml"
@@ -97,9 +139,9 @@ test "$(sum "$OUT/default.yaml")" != "$(sum "$OUT/debug.yaml")" || fail "config 
 helm template t "$CHART" --values "$VALUES" --set podLabels.team=x >"$OUT/labels.yaml"
 test "$(sum "$OUT/default.yaml")" = "$(sum "$OUT/labels.yaml")" || fail "a label changed the config checksum"
 
-# The init script, run twice against a stub dolos over a scratch data dir:
-# the restore and each warm run once, `sync status` every time, and a failed
-# restore leaves no marker.
+# The init script against a stub dolos over a scratch data dir: the restore
+# and each warm run once, `sync status` every time, a failed restore leaves no
+# marker, and a finished node the restore's resume refuses is kept.
 awk '
     /^        - name: bootstrap$/ { inside = 1 }
     inside && /^            - \|$/ { body = 1; next }
@@ -114,22 +156,30 @@ cat >"$OUT/bin/dolos" <<'EOF'
 shift 2
 echo "$*" >>"$STUB_LOG"
 case "$*" in
-"bootstrap "*) exit "${STUB_BOOTSTRAP_EXIT:-0}" ;;
+"bootstrap stelae --continue "*) exit "${STUB_CONTINUE_EXIT:-0}" ;;
+"bootstrap --skip-if-data stelae "*) exit "${STUB_SKIP_EXIT:-0}" ;;
+"sync recover") exit "${STUB_RECOVER_EXIT:-0}" ;;
 "sync status") exit 1 ;;
 esac
 EOF
 chmod +x "$OUT/bin/dolos"
-# run_init <exit code of the stub's bootstrap>
+# run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover>
 run_init() {
     : >"$OUT/calls"
-    STUB_LOG="$OUT/calls" STUB_BOOTSTRAP_EXIT=$1 PATH="$OUT/bin:$PATH" \
-        /bin/sh -ec "$(cat "$OUT/init.local.sh")" >/dev/null
+    STUB_LOG="$OUT/calls" STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 \
+        PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "$OUT/init.local.sh")" >/dev/null
 }
+restored="$OUT/data/mainnet/.stele-restored"
 
-run_init 1 && fail "init passed a failed restore"
-test -e "$OUT/data/mainnet/.stele-restored" && fail "a failed restore left its marker"
+# A restore that neither resumes nor holds a node, and a node whose WAL
+# recovery refuses: no marker, and nothing warmed.
+run_init 1 1 0 && fail "init passed a failed restore"
+test -e "$restored" && fail "a failed restore left its marker"
+run_init 1 0 1 && fail "init passed a failed WAL recovery"
+test -e "$restored" && fail "a failed WAL recovery left the restore's marker"
+grep -Fq 'cache warm' "$OUT/calls" && fail "warmed after a failed restore"
 
-run_init 0
+run_init 0 1 1
 cat >"$OUT/first" <<'EOF'
 bootstrap stelae --continue --point latest
 cache warm --namespace totals --scan
@@ -138,8 +188,23 @@ sync status
 EOF
 diff -u "$OUT/first" "$OUT/calls" || fail "first init run"
 
-run_init 0
+run_init 1 1 1
 echo "sync status" >"$OUT/second"
 diff -u "$OUT/second" "$OUT/calls" || fail "second init run repeated a step"
+
+# A restore that finished before its marker: --continue refuses it, the
+# fallback keeps the node and recovers its WAL, and the warms follow.
+rm -f "$OUT/data/mainnet/".stele-restored "$OUT/data/mainnet/".cache-warmed-*
+run_init 1 0 0
+cat >"$OUT/finished" <<'EOF'
+bootstrap stelae --continue --point latest
+bootstrap --skip-if-data stelae --point latest
+sync recover
+cache warm --namespace totals --scan
+cache warm --namespace assets --scan
+sync status
+EOF
+diff -u "$OUT/finished" "$OUT/calls" || fail "init over a finished node without its marker"
+test -e "$restored" || fail "the kept node got no marker"
 
 echo "dolos chart: all checks passed"

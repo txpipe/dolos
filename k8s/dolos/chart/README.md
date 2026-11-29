@@ -34,6 +34,7 @@ on the volume under `/var/data/<network>/`:
 | step | command | marker |
 | ---- | ------- | ------ |
 | restore | `dolos bootstrap stelae --continue [--source …] --point …` | `.stele-restored` |
+| restore fallback, when `--continue` fails | `dolos bootstrap --skip-if-data stelae …`, then `dolos sync recover` | `.stele-restored` |
 | warm, per namespace | `dolos cache warm --namespace <ns> --scan` | `.cache-warmed-<ns>` |
 | report | `dolos sync status` (its result is ignored) | none |
 
@@ -43,6 +44,14 @@ before that step's marker: a restore that is interrupted (a node drain, an
 out-of-memory kill) resumes on the next start with `--continue`, and one
 Dolos refuses keeps the pod in `Init:CrashLoopBackOff` until you look at its
 log. The chart never passes `--force`.
+
+A stop after the restore finished but before its marker was written leaves a
+complete node that `--continue` refuses as having nothing to resume. The
+fallback keeps it: `--skip-if-data` exits 0 over a node and refuses a partial
+store, and `sync recover` seeds the write-ahead log if the stop left it
+empty. On an empty volume the fallback is a fresh restore, so a `--continue`
+that failed for a passing reason (the registry was unreachable) is retried at
+once.
 
 ### Probes
 
@@ -89,7 +98,7 @@ give the whole file, or let the chart render it.
 | `config.upstreamPeer` | `""` | `host:port` of the upstream node; empty follows the network's default peer |
 | `config.mempoolPersistent` | `true` | |
 | `config.logLevel` | `info` | |
-| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, `[health]`, …) |
+| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, `[health]`, …). A `[health] max_lag_slots` here does not reach the readiness probe, whose `--max-lag-slots` flag wins: set `probes.maxLagSlots` instead |
 
 A rendered file sets `storage.path = "/var/data/<network>/db"` and one
 `[serve.<api>]` table per enabled API, listening on `[::]:<port>`.
@@ -115,11 +124,11 @@ does not create that governing Service.
 
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `stele.source` | `""` | `oci://HOST/PATH` or `file:///DIR`; empty uses the network's official Stelae root. A custom network needs one |
+| `stele.source` | `""` | `oci://HOST/PATH` or `file:///DIR`; empty uses the network's official Stelae root. A custom network needs one. The chart mounts nothing for a `file://` source: the stele must already sit on the data volume, outside `/var/data/<network>/db`, and counts toward `persistence.size` |
 | `stele.point` | `latest` | `latest`, or `epoch-N` for the snapshot that opens epoch N. Registry sources only |
 | `stele.insecure` | `false` | plain HTTP to the registry; for a mirror inside the cluster only |
 | `stele.skipSpaceCheck` | `false` | skip the restore's disk-space preflight; only with a measured store size that justifies the volume |
-| `cacheWarm.namespaces` | `[totals, assets]` | cache namespaces warmed before the daemon starts; `[]` warms none |
+| `cacheWarm.namespaces` | `[totals, assets]` | cache namespaces warmed before the daemon starts; `[]` warms none. `cache warm` fails with the cache off or under rolling history, so a `dolos.toml` with `[storage.cache] enabled = false` or `[history] mode = "rolling"` is refused at render unless this is `[]` |
 
 Registry credentials, when a source needs them, go in as environment
 (`DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD` or `DOLOS_STELAE_TOKEN`) through
@@ -195,6 +204,12 @@ shared Services are all you need.
   This holds for any build that opens stores of the identity the volume
   records; a build that refuses them keeps the pod in `CrashLoopBackOff` with
   `IncompatibleStore` in its log, and needs one of the two paths below.
+- **A cache namespace's format changes.** When a release's notes say a
+  namespace's format changed, Dolos empties that namespace on first open, and
+  its `.cache-warmed-<ns>` marker still skips the warm: answers stay correct,
+  but first reads are slow until reads refill it. To warm it again, delete the
+  marker before the upgrade, while the old pod runs:
+  `kubectl exec <fullname>-0 -c dolos -- rm /var/data/<network>/.cache-warmed-<ns>`.
 - **A configuration change.** The pod template carries a checksum of
   `dolos.toml`, so any change to it rolls the pod on `helm upgrade`.
 - **Values that change no file** (labels, resources, scheduling) roll the pod
@@ -255,3 +270,9 @@ configuration's `compatibility` admits runs under it. To release, bump
 names that version, refuses a version already published, pushes the package
 to `oci://ghcr.io/txpipe/charts/dolos`, and checks that it pulls
 anonymously.
+
+A package GitHub creates on its first push is private, so the first release
+fails its last job, the anonymous pull. Set the `dolos` package's visibility
+to public in its GitHub package settings, then re-run the failed jobs of that
+workflow run: only the pull check runs again. Re-running the whole workflow
+fails instead, because the version is already published.

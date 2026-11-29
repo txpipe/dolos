@@ -5,6 +5,8 @@
 {{- $image := include "dolos.image" . -}}
 {{- $config := include "dolos.config" . -}}
 {{- $data := printf "/var/data/%s" $network -}}
+{{- $stele := include "dolos.steleFlags" . -}}
+{{- include "dolos.checkCacheWarm" (dict "config" $config "namespaces" .Values.cacheWarm.namespaces) -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -55,10 +57,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- /*
-      The restore runs with --continue: an empty volume restores from scratch,
-      a partial one resumes, and a refusal fails the init so the pod
-      crash-loops until someone looks. `sh -e` stops before a marker unless
-      its step exits 0. The chart never passes --force.
+      The restore runs with --continue: an empty volume restores from scratch
+      and a partial one resumes. A stop after a restore finished but before
+      its marker leaves a node --continue refuses as nothing to resume, so a
+      failed --continue falls back to --skip-if-data, which exits 0 over a node
+      and refuses a partial store, then `sync recover` seeds a WAL the stop left
+      empty. `sh -e` stops before a marker unless its step exits 0, and a
+      refusal crash-loops the pod until someone looks. Never --force.
       */}}
       initContainers:
         - name: bootstrap
@@ -72,8 +77,12 @@ spec:
               mkdir -p "$DATA"
               if [ -f "$DATA/.stele-restored" ]; then
                 echo "stele already restored; skipping the restore"
+              elif dolos -c "$CONFIG" bootstrap stelae --continue {{ $stele }}; then
+                touch "$DATA/.stele-restored"
               else
-                dolos -c "$CONFIG" bootstrap stelae --continue{{ with .Values.stele.source }} --source {{ . | quote }}{{ end }} --point {{ required "stele.point is required" .Values.stele.point | quote }}{{ if .Values.stele.insecure }} --insecure{{ end }}{{ if .Values.stele.skipSpaceCheck }} --skip-space-check{{ end }}
+                echo "the restore did not resume; checking for a finished node"
+                dolos -c "$CONFIG" bootstrap --skip-if-data stelae {{ $stele }}
+                dolos -c "$CONFIG" sync recover
                 touch "$DATA/.stele-restored"
               fi
               {{- range .Values.cacheWarm.namespaces }}

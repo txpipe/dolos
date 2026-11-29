@@ -126,3 +126,37 @@ exec:
     - {{ . | quote }}
     {{- end }}
 {{- end -}}
+
+{{/*
+The restore's source and point flags, shared by its --continue run and its
+--skip-if-data fallback.
+*/}}
+{{- define "dolos.steleFlags" -}}
+{{- with .Values.stele.source }}--source {{ . | quote }} {{ end -}}
+--point {{ required "stele.point is required" .Values.stele.point | quote }}
+{{- if .Values.stele.insecure }} --insecure{{ end }}
+{{- if .Values.stele.skipSpaceCheck }} --skip-space-check{{ end }}
+{{- end -}}
+
+{{/*
+Refuse a warm list the configuration turns off: `cache warm` fails when the
+cache is disabled, and for every namespace when rolling history prunes the
+archive, which would crash-loop the init container after the restore.
+*/}}
+{{- define "dolos.checkCacheWarm" -}}
+{{- if .namespaces -}}
+{{- $toml := fromToml .config -}}
+{{- if hasKey $toml "Error" -}}
+{{- fail (printf "dolos.toml is not valid TOML: %s" (get $toml "Error")) -}}
+{{- end -}}
+{{- $storage := get $toml "storage" | default dict -}}
+{{- $cache := get $storage "cache" | default dict -}}
+{{- if and (hasKey $cache "enabled") (not (get $cache "enabled")) -}}
+{{- fail "cacheWarm.namespaces: dolos.toml sets [storage.cache] enabled = false, and cache warm needs the cache; set cacheWarm.namespaces: []" -}}
+{{- end -}}
+{{- $history := get $toml "history" | default dict -}}
+{{- if eq (get $history "mode" | toString) "rolling" -}}
+{{- fail "cacheWarm.namespaces: dolos.toml sets [history] mode = \"rolling\", under which cache warm refuses every namespace; set cacheWarm.namespaces: []" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

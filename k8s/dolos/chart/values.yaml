@@ -105,7 +105,9 @@ stele:
   skipSpaceCheck: false
 
 # Cache namespaces the init container warms with `dolos cache warm --scan`
-# after the restore and before the daemon starts, each once per volume.
+# after the restore and before the daemon starts, each once per volume. Set
+# [] when dolos.toml turns the cache off or sets rolling history: the render
+# refuses a non-empty list then, since `cache warm` would fail.
 cacheWarm:
   namespaces: [totals, assets]
 
