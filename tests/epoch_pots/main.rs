@@ -474,7 +474,7 @@ fn run_epoch_pots_test(
             // (with `shard_index == total_shards`). Per-shard introspection
             // gates on `shard_index < total`; post-finalize introspection
             // gates on equality.
-            let total = dolos_core::WorkUnit::<HarnessDomain>::total_shards(work);
+            let total = dolos_core::WorkUnit::<HarnessDomain>::total_shards(work).get();
             let post_finalize = shard_index == total;
 
             match work {

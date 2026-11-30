@@ -249,7 +249,7 @@ pub(crate) fn run_lifecycle<D: Domain>(
     debug!(phase = "initialize", "running phase");
     work.initialize(domain)?;
 
-    let total_shards = work.total_shards();
+    let total_shards = work.total_shards().get();
     let start_shard = work.start_shard();
     debug_assert!(
         start_shard <= total_shards,
