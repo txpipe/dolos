@@ -11,6 +11,7 @@ pub(crate) mod block_refs;
 mod era_table_tests;
 
 mod convert;
+mod depth;
 mod masking;
 mod metrics;
 mod stream;

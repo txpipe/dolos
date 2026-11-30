@@ -33,7 +33,10 @@ fn raw_to_anychain<C: LedgerContext>(
             Default::default()
         },
         chain: if mask.chain {
-            u5c::sync::any_chain_block::Chain::Cardano(mapper.map_block_cbor(body)).into()
+            let mut block = mapper.map_block_cbor(body);
+            // FetchBlock / DumpHistory / FollowTip response > AnyChainBlock > Block
+            crate::serve::grpc::depth::v1beta::bound_block(&mut block, 2);
+            u5c::sync::any_chain_block::Chain::Cardano(block).into()
         } else {
             None
         },
