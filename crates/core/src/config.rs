@@ -612,6 +612,11 @@ pub struct StorageConfig {
     /// holds `scratch/`, where a snapshot transfer over an OCI registry stages
     /// layers in flight.
     pub path: PathBuf,
+    /// Keep the stores in a fresh directory under the OS temporary directory
+    /// instead of `path`, removed when the process exits. Each run starts from
+    /// an empty root, for a node whose data is not meant to outlive it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
     #[serde(skip_serializing_if = "is_default")]
     pub state: StateStoreConfig,
     #[serde(skip_serializing_if = "is_default")]
@@ -624,6 +629,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             path: PathBuf::from("data"),
+            temporary: false,
             state: StateStoreConfig::default(),
             archive: ArchiveStoreConfig::default(),
             cache: CacheConfig::default(),
@@ -2708,6 +2714,22 @@ mod tests {
         assert!(json.get("state").is_none());
         assert!(json.get("archive").is_none());
         assert!(json.get("cache").is_none());
+        assert!(json.get("temporary").is_none());
+    }
+
+    #[test]
+    fn temporary_storage_is_off_unless_asked_for() {
+        assert!(!StorageConfig::default().temporary);
+
+        let storage: StorageConfig = serde_json::from_value(json!({ "temporary": true })).unwrap();
+        assert!(storage.temporary);
+
+        let json = serde_json::to_value(&storage).unwrap();
+        assert_eq!(json["temporary"], true);
+        assert_eq!(
+            serde_json::from_value::<StorageConfig>(json).unwrap(),
+            storage
+        );
     }
 
     #[test]

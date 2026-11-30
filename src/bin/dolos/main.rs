@@ -119,9 +119,19 @@ fn run() -> Result<()> {
 
     let feedback = crate::feedback::Feedback::default();
 
+    // A `storage.temporary` root lives exactly as long as the command: it is
+    // removed when this guard drops on the way out of `run`, after the
+    // command has returned and closed its stores, whether it ended normally,
+    // on an error or on SIGINT / SIGTERM.
+    let mut temporary_storage = None;
+
     // Each command loads the configuration it runs on, so `config
     // write-genesis --network` runs without one.
-    let load = || crate::common::load_and_check_config(config_file);
+    let mut load = || {
+        let mut config = crate::common::load_and_check_config(config_file)?;
+        temporary_storage = crate::common::temporary_storage(&mut config)?;
+        Ok(config)
+    };
 
     match args.command {
         Command::Daemon(args) => daemon::run(load()?, &args),

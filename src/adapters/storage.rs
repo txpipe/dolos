@@ -53,6 +53,30 @@ where
     pub mempool: MempoolBackend,
 }
 
+/// A storage root that lives as long as the process: when the configuration
+/// asks for `storage.temporary`, create a fresh directory under the OS
+/// temporary directory and point `storage.path` at it.
+///
+/// The directory and everything the stores wrote into it are removed when the
+/// returned guard drops, so the caller holds it for as long as the stores are
+/// open. A process killed outright (`SIGKILL`) leaves it behind in the
+/// temporary directory. `None`, with the configuration untouched, when the
+/// storage is not temporary.
+pub fn temporary_storage(config: &mut RootConfig) -> Result<Option<tempfile::TempDir>, Error> {
+    if !config.storage.temporary {
+        return Ok(None);
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("dolos-")
+        .tempdir()
+        .map_err(|e| Error::StorageError(format!("creating temporary storage: {e}")))?;
+
+    config.storage.path = root.path().to_path_buf();
+
+    Ok(Some(root))
+}
+
 /// Ensure the storage root directory exists.
 pub fn ensure_storage_path(config: &RootConfig) -> Result<PathBuf, Error> {
     std::fs::create_dir_all(&config.storage.path)?;
@@ -3186,6 +3210,52 @@ mod tests {
         let mut config = RootConfig::new(ChainConfig::known("preview"));
         config.storage.path = root.to_path_buf();
         config
+    }
+
+    #[test]
+    fn a_temporary_root_is_created_under_the_os_temp_dir_and_removed_with_its_guard() {
+        let mut config = RootConfig::new(ChainConfig::known("preview"));
+        config.storage.temporary = true;
+
+        let guard = temporary_storage(&mut config)
+            .unwrap()
+            .expect("a temporary root");
+        let root = config.storage.path.clone();
+
+        assert_eq!(root, guard.path());
+        assert!(root.starts_with(std::env::temp_dir()), "{}", root.display());
+        assert!(root.is_dir());
+
+        // The stores open under it, and go with it.
+        let state = config.storage.state_path().unwrap();
+        assert!(state.starts_with(&root));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("data"), b"x").unwrap();
+
+        drop(guard);
+
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn each_temporary_root_is_fresh() {
+        let mut first = RootConfig::new(ChainConfig::known("preview"));
+        first.storage.temporary = true;
+        let mut second = first.clone();
+
+        let _first = temporary_storage(&mut first).unwrap();
+        let _second = temporary_storage(&mut second).unwrap();
+
+        assert_ne!(first.storage.path, second.storage.path);
+    }
+
+    #[test]
+    fn a_persistent_root_is_left_as_configured() {
+        let mut config = RootConfig::new(ChainConfig::known("preview"));
+        config.storage.path = PathBuf::from("data");
+
+        assert!(temporary_storage(&mut config).unwrap().is_none());
+        assert_eq!(config.storage.path, PathBuf::from("data"));
     }
 
     fn current() -> Option<String> {
