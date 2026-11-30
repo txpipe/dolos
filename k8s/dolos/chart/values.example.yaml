@@ -1,0 +1,52 @@
+# A mainnet node sized for a production serving load. Install it with:
+#
+#   helm install dolos-mainnet oci://ghcr.io/txpipe/charts/dolos \
+#     --version 0.1.0 --values values.example.yaml
+#
+# The digest is the multi-architecture 2.0.0-beta.2 image; pin the build you run.
+
+network: mainnet
+
+image:
+  repository: ghcr.io/txpipe/dolos
+  tag: 2.0.0-beta.2
+  digest: sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
+
+config:
+  compatibility: v2-beta.1
+
+serve:
+  minibf:
+    settings:
+      token_registry_url: https://tokens.cardano.org
+      max_scan_items: 3000
+  trp:
+    settings:
+      max_optimize_rounds: 10
+
+cacheWarm:
+  namespaces: [totals, assets]
+
+probes:
+  maxLagSlots: 300
+
+# A restore peaks at about 290 GB on mainnet before it settles: the volume
+# must hold the peak, not the settled store. Give it a class with sustained
+# throughput (about 500 MB/s restores mainnet in roughly 3.5 hours).
+persistence:
+  size: 340Gi
+  storageClassName: ""
+
+resources:
+  requests:
+    cpu: "1"
+    memory: 10Gi
+  limits:
+    memory: 10Gi
+
+bootstrapResources:
+  requests:
+    cpu: "2"
+    memory: 8Gi
+  limits:
+    memory: 8Gi

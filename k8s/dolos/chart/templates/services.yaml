@@ -1,0 +1,30 @@
+{{- range $api := include "dolos.apis" . | fromJsonArray }}
+{{- $serve := index $.Values.serve $api }}
+{{- $service := index $.Values.services $api }}
+{{- if and $serve.enabled $service.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dolos.fullname" $ }}-{{ $api }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "dolos.labels" $ | nindent 4 }}
+  {{- with $.Values.services.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $.Values.services.type }}
+  selector:
+    {{- include "dolos.selectorLabels" $ | nindent 4 }}
+    {{- with $.Values.readyLabel.key }}
+    {{ . }}: {{ $.Values.readyLabel.value | quote }}
+    {{- end }}
+  ports:
+    - name: {{ $api }}
+      port: {{ int $serve.port }}
+      targetPort: {{ $api }}
+      protocol: TCP
+{{- end }}
+{{- end }}

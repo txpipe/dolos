@@ -1,0 +1,155 @@
+# One serving Dolos node per release. These defaults assume no cluster,
+# registry or network: what a release must supply is empty here and
+# `required` in the templates, so a missing value fails at render instead of
+# starting a half-configured node. README.md describes every value, and
+# values.example.yaml is a full mainnet release.
+
+# Names the StatefulSet, its ConfigMap and Services. Empty uses the release
+# name.
+fullnameOverride: ""
+
+# The network the node follows: mainnet, preprod, preview, or custom with a
+# verbatim dolosToml. The data lives under /var/data/<network>, and the
+# restore and cache-warm markers sit there.
+network: ""
+
+image:
+  repository: ghcr.io/txpipe/dolos
+  # sha256:<64 hex>. Set this or tag; with both, the pod pulls by digest and
+  # the tag is only a label.
+  digest: ""
+  # e.g. 2.0.0-beta.2.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Each replica is an independent node with its own volume, restore and sync.
+replicas: 1
+
+# dolos.toml carried verbatim into the ConfigMap and mounted at
+# /etc/config/dolos.toml. When set, `config` below is ignored; its
+# storage.path must sit under /var/data/<network>, and its listen addresses
+# must match the ports in `serve`.
+dolosToml: ""
+
+# Used when dolosToml is empty: the chart renders dolos.toml from these and
+# from `serve`, with storage.path /var/data/<network>/db.
+config:
+  # The configuration contract the image accepts, e.g. v2-beta.1. Required.
+  compatibility: ""
+  # host:port of the upstream node. Empty follows the network's default peer.
+  upstreamPeer: ""
+  mempoolPersistent: true
+  logLevel: info
+  # Extra TOML appended to the rendered file, for tables the values above do
+  # not cover ([storage.cache], [history], [health], ...).
+  extra: ""
+
+# The APIs the node serves. An enabled API gets its [serve.<api>] table in a
+# rendered dolos.toml, listening on [::]:<port>, and a container port. Under
+# a verbatim dolosToml only the container ports follow from here. `settings`
+# are extra keys of the API's table, rendered as TOML.
+serve:
+  minibf:
+    enabled: true
+    port: 3000
+    settings: {}
+  minikupo:
+    enabled: true
+    port: 1442
+    settings: {}
+  grpc:
+    enabled: true
+    port: 50051
+    settings: {}
+  trp:
+    enabled: true
+    port: 8000
+    settings: {}
+
+# One Service per API that is both served and enabled here, each selecting
+# this release's pods.
+services:
+  type: ClusterIP
+  annotations: {}
+  minibf:
+    enabled: true
+  minikupo:
+    enabled: true
+  grpc:
+    enabled: true
+  trp:
+    enabled: true
+
+# A pod label the Services also select on, when key is set. Nothing in the
+# chart adds it to a pod: something outside the chart (an operator's
+# controller, a rollout tool) labels a pod to admit it to traffic, and
+# removes the label to drain it. Pooled Services managed outside the chart
+# can select on the same label across releases.
+readyLabel:
+  key: ""
+  value: "true"
+
+# The stele the init container restores, once per volume.
+stele:
+  # oci://HOST/PATH or file://DIR. Empty uses the network's official root;
+  # a custom network needs one.
+  source: ""
+  # latest, or epoch-N. Registry sources only.
+  point: latest
+  # Plain HTTP to the registry; for a mirror inside the cluster only.
+  insecure: false
+  # Skip the restore's disk-space preflight. Only with a measured store size
+  # that justifies the volume.
+  skipSpaceCheck: false
+
+# Cache namespaces the init container warms with `dolos cache warm --scan`
+# after the restore and before the daemon starts, each once per volume. Set
+# [] when dolos.toml turns the cache off or sets rolling history: the render
+# refuses a non-empty list then, since `cache warm` would fail.
+cacheWarm:
+  namespaces: [totals, assets]
+
+probes:
+  # The readiness lag bound, in slots. Empty: 300 on mainnet, 600 elsewhere.
+  maxLagSlots: null
+  # Readiness also connects to each serving port. Keep the readiness timeout
+  # above 2 seconds per listener when on.
+  checkPorts: false
+  startup:
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 90
+  readiness:
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  liveness:
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+persistence:
+  # Size of the data volume, e.g. 340Gi on mainnet. Required.
+  size: ""
+  # Empty uses the cluster's default storage class.
+  storageClassName: ""
+
+# The daemon's resources.
+resources: {}
+# The init container's: the restore and the cache warm.
+bootstrapResources: {}
+
+# Extra environment for both containers, as a Kubernetes env list, e.g. the
+# DOLOS_STELAE_* registry credentials from a Secret.
+extraEnv: []
+envFrom: []
+
+podLabels: {}
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+terminationGracePeriodSeconds: 180

@@ -1,0 +1,188 @@
+{{- $network := include "dolos.network" . -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" $network) -}}
+{{- fail (printf "network must be lowercase letters, digits and dashes, got %q" $network) -}}
+{{- end -}}
+{{- $image := include "dolos.image" . -}}
+{{- $config := include "dolos.config" . -}}
+{{- $data := printf "/var/data/%s" $network -}}
+{{- $stele := include "dolos.steleFlags" . -}}
+{{- $store := include "dolos.storagePath" $config -}}
+{{- include "dolos.checkCacheWarm" (dict "config" $config "namespaces" .Values.cacheWarm.namespaces) -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "dolos.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dolos.labels" . | nindent 4 }}
+spec:
+  replicas: {{ int .Values.replicas }}
+  podManagementPolicy: Parallel
+  revisionHistoryLimit: 2
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  serviceName: {{ include "dolos.fullname" . }}
+  selector:
+    matchLabels:
+      {{- include "dolos.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "dolos.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ $config | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ int .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /*
+      The restore runs with --continue: an empty volume restores from scratch
+      and a partial one resumes. A failed --continue over a restore's records
+      stops there, to be resumed on the next start. Without records, a stop
+      after a restore finished but before its marker leaves a node --continue
+      refuses as nothing to resume, so the script falls back to --skip-if-data,
+      which exits 0 over a node, then `sync recover` seeds a WAL the stop left
+      empty. `sh -e` stops before a marker unless its step exits 0, and a
+      refusal crash-loops the pod until someone looks. Never --force.
+      */}}
+      initContainers:
+        - name: bootstrap
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              CONFIG=/etc/config/dolos.toml
+              DATA={{ $data }}
+              STORE={{ include "dolos.shellQuote" $store }}
+              mkdir -p "$DATA"
+              if [ -f "$DATA/.stele-restored" ]; then
+                echo "stele already restored; skipping the restore"
+              elif dolos -c "$CONFIG" bootstrap stelae --continue {{ $stele }}; then
+                touch "$DATA/.stele-restored"
+              elif [ -e "$STORE/.snapshot-restore-source.json" ] || [ -e "$STORE/.snapshot-restore.json" ]; then
+                echo "the restore stopped part-way and its records remain in $STORE; the next start resumes it"
+                echo "do not pass --force: it discards what the restore has written"
+                exit 1
+              else
+                echo "the restore left no records; checking for a finished node"
+                dolos -c "$CONFIG" bootstrap --skip-if-data stelae {{ $stele }}
+                dolos -c "$CONFIG" sync recover
+                touch "$DATA/.stele-restored"
+              fi
+              {{- range .Values.cacheWarm.namespaces }}
+              {{- if not (regexMatch "^[a-z0-9_-]+$" .) }}
+              {{- fail (printf "cacheWarm.namespaces: %q is not a namespace name" .) }}
+              {{- end }}
+              if [ -f "$DATA/.cache-warmed-{{ . }}" ]; then
+                echo "cache namespace {{ . }} already warmed; skipping it"
+              else
+                dolos -c "$CONFIG" cache warm --namespace {{ . }} --scan
+                touch "$DATA/.cache-warmed-{{ . }}"
+              fi
+              {{- end }}
+              dolos -c "$CONFIG" sync status || true
+          workingDir: /var/data
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.bootstrapResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/data
+            - name: config
+              mountPath: /etc/config
+              readOnly: true
+      containers:
+        - name: dolos
+          image: {{ $image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [dolos]
+          args: [-c, /etc/config/dolos.toml, daemon]
+          workingDir: /var/data
+          {{- with .Values.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            {{- range $api := include "dolos.apis" . | fromJsonArray }}
+            {{- $serve := index $.Values.serve $api }}
+            {{- if $serve.enabled }}
+            - name: {{ $api }}
+              containerPort: {{ int $serve.port }}
+              protocol: TCP
+            {{- end }}
+            {{- end }}
+          startupProbe:
+            {{- include "dolos.health" (dict "args" (list "--live")) | nindent 12 }}
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          readinessProbe:
+            {{- $ready := list "--ready" "--max-lag-slots" (include "dolos.maxLagSlots" .) }}
+            {{- if .Values.probes.checkPorts }}
+            {{- $ready = append $ready "--check-ports" }}
+            {{- end }}
+            {{- include "dolos.health" (dict "args" $ready) | nindent 12 }}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          livenessProbe:
+            {{- include "dolos.health" (dict "args" (list "--live")) | nindent 12 }}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/data
+            - name: config
+              mountPath: /etc/config
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "dolos.fullname" . }}-config
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        volumeMode: Filesystem
+        resources:
+          requests:
+            storage: {{ required "persistence.size is required" .Values.persistence.size }}
