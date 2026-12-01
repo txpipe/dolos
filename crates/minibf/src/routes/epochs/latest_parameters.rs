@@ -3,7 +3,7 @@ use dolos_core::Domain;
 
 use crate::{
     error::Error,
-    mapping::{epochs::ParametersModelBuilder, sorted_json, IntoModel as _},
+    mapping::{epochs::ParametersModelBuilder, integral_json, IntoModel as _},
     Facade,
 };
 
@@ -24,7 +24,7 @@ pub async fn latest_parameters<D: Domain>(
         nonce: state.nonces.map(|x| x.active.to_string()),
     };
 
-    Ok(sorted_json(model.into_model()?)?)
+    Ok(integral_json(model.into_model()?)?)
 }
 
 #[cfg(test)]
