@@ -118,7 +118,13 @@ impl ByDelegationQuery {
 
 impl IntoSet for ByDelegationQuery {
     fn into_set<S: CardanoStateIndexExt>(self, state: &S) -> Result<HashSet<TxoRef>, Status> {
-        state.utxos_by_stake(&self.0).map_err(into_status)
+        let mut set = HashSet::new();
+
+        for key in crate::serve::grpc::delegation::stake_index_keys(&self.0) {
+            set.extend(state.utxos_by_stake(&key).map_err(into_status)?);
+        }
+
+        Ok(set)
     }
 }
 
@@ -1309,5 +1315,84 @@ mod tests {
             }
             _ => panic!("missing cardano era summaries"),
         }
+    }
+
+    async fn search_by_delegation(
+        service: &QueryServiceImpl<ToyDomain>,
+        payment_part: &[u8],
+        delegation_part: &[u8],
+    ) -> HashSet<TxoRef> {
+        let pattern = u5c::cardano::AddressPattern {
+            payment_part: payment_part.to_vec().into(),
+            delegation_part: delegation_part.to_vec().into(),
+            ..Default::default()
+        };
+
+        let request = u5c::query::SearchUtxosRequest {
+            predicate: Some(u5c::query::UtxoPredicate {
+                r#match: Some(u5c::query::AnyUtxoPattern {
+                    utxo_pattern: Some(UtxoPattern::Cardano(u5c::cardano::TxOutputPattern {
+                        address: Some(pattern),
+                        ..Default::default()
+                    })),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        QueryService::search_utxos(service, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
+            .items
+            .into_iter()
+            .map(|item| {
+                let txo = item.txo_ref.unwrap();
+                TxoRef(txo.hash.as_ref().into(), txo.index)
+            })
+            .collect()
+    }
+
+    /// `delegation_part` is the delegation part of the address, as the spec
+    /// has it and `WatchTx` matches it: the stake credential's hash, key or
+    /// script, finds the UTxOs delegated to it, alone or with the payment
+    /// part.
+    #[tokio::test]
+    async fn search_utxos_matches_the_delegation_part_of_the_address() {
+        use crate::serve::grpc::delegation::fixture::*;
+
+        let fixture = fixture();
+        let service = QueryServiceImpl::new(fixture.domain.clone());
+
+        let by_key = search_by_delegation(&service, &[], &STAKE_KEY).await;
+        assert_eq!(by_key, HashSet::from([fixture.by_key.clone()]));
+
+        let by_script = search_by_delegation(&service, &[], &STAKE_SCRIPT).await;
+        assert_eq!(by_script, HashSet::from([fixture.by_script.clone()]));
+
+        let both = search_by_delegation(&service, &PAYMENT, &STAKE_KEY).await;
+        assert_eq!(both, HashSet::from([fixture.by_key.clone()]));
+
+        let other = search_by_delegation(&service, &[], &[0x77; 28]).await;
+        assert!(other.is_empty());
+
+        assert!(!by_key.contains(&fixture.undelegated));
+    }
+
+    /// A client that sends the reward address, the key the stake index uses,
+    /// keeps the answer it had.
+    #[tokio::test]
+    async fn search_utxos_still_matches_a_reward_address() {
+        use crate::serve::grpc::delegation::fixture::*;
+        use pallas::ledger::addresses::StakePayload;
+
+        let fixture = fixture();
+        let service = QueryServiceImpl::new(fixture.domain.clone());
+
+        let reward = reward_address(StakePayload::Stake(STAKE_KEY.into()));
+        let found = search_by_delegation(&service, &[], &reward).await;
+
+        assert_eq!(found, HashSet::from([fixture.by_key.clone()]));
     }
 }
