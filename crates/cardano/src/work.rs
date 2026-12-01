@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use dolos_core::{Block as _, BlockSlot, ChainPoint};
 use pallas::ledger::primitives::Epoch;
 
@@ -23,6 +25,45 @@ pub(crate) enum InternalWorkUnit {
     ForcedStop,
 }
 
+/// The epochs a block opens, oldest first: every epoch after the one of the
+/// last point seen, up to the block's own.
+///
+/// Each comes with the slot its boundary work units run at. The block's own
+/// epoch runs at the block's slot, as a single boundary always has. An epoch
+/// no block falls in runs at its first slot, so a restart from the cursor its
+/// Estart leaves resumes with the epochs still to open.
+pub(crate) struct Crossing(VecDeque<(Epoch, BlockSlot)>);
+
+impl Crossing {
+    fn new(eras: &ChainSummary, prev_slot: BlockSlot, block_slot: BlockSlot) -> Option<Self> {
+        let (prev_epoch, _) = eras.slot_epoch(prev_slot);
+        let (block_epoch, _) = eras.slot_epoch(block_slot);
+
+        if block_epoch <= prev_epoch {
+            return None;
+        }
+
+        let epochs = (prev_epoch + 1..=block_epoch)
+            .map(|epoch| {
+                let slot = if epoch == block_epoch {
+                    block_slot
+                } else {
+                    eras.epoch_start(epoch)
+                };
+
+                (epoch, slot)
+            })
+            .collect();
+
+        Some(Self(epochs))
+    }
+
+    /// The epoch to open next and the slot its boundary runs at.
+    fn next(&self) -> (Epoch, BlockSlot) {
+        *self.0.front().expect("a crossing opens at least one epoch")
+    }
+}
+
 pub(crate) enum WorkBuffer {
     Empty,
     Restart(ChainPoint),
@@ -33,16 +74,17 @@ pub(crate) enum WorkBuffer {
     /// Pre-flushed state when crossing the epoch boundary with a buffered
     /// `WorkBatch`. `pop_work` yields the batch as `InternalWorkUnit::Blocks`
     /// and advances to `EwrapBoundary`.
-    PreEwrapBoundary(WorkBatch, OwnedMultiEraBlock, Epoch),
-    /// Close half of the epoch boundary. Emits a single `Ewrap` work
-    /// unit — its `finalize()` runs the global Ewrap pass — and advances
-    /// to `EstartBoundary(block, epoch + 1)`.
-    EwrapBoundary(OwnedMultiEraBlock, Epoch),
-    /// Open half of the epoch boundary. Emits a single `Estart` work
-    /// unit — its `finalize()` runs the global Estart pass and advances
-    /// the cursor — then advances based on stop_epoch (PreForcedStop or
-    /// next OpenBatch).
-    EstartBoundary(OwnedMultiEraBlock, Epoch),
+    PreEwrapBoundary(WorkBatch, OwnedMultiEraBlock, Crossing),
+    /// Close half of the boundary into the crossing's next epoch. Emits a
+    /// single `Ewrap` work unit — its `finalize()` runs the global Ewrap
+    /// pass — and advances to `EstartBoundary`.
+    EwrapBoundary(OwnedMultiEraBlock, Crossing),
+    /// Open half of the boundary into the crossing's next epoch. Emits a
+    /// single `Estart` work unit — its `finalize()` runs the global Estart
+    /// pass and advances the cursor — then closes the next epoch of the
+    /// crossing if one is left (`EwrapBoundary`), or advances based on
+    /// stop_epoch (PreForcedStop or next OpenBatch).
+    EstartBoundary(OwnedMultiEraBlock, Crossing),
     PreForcedStop(OwnedMultiEraBlock),
     ForcedStop,
 }
@@ -111,10 +153,12 @@ impl WorkBuffer {
         }
     }
 
-    fn on_ewrap_boundary(self, next_block: OwnedMultiEraBlock, epoch: Epoch) -> Self {
+    fn on_ewrap_boundary(self, next_block: OwnedMultiEraBlock, crossing: Crossing) -> Self {
         match self {
-            WorkBuffer::Restart(..) => WorkBuffer::EwrapBoundary(next_block, epoch),
-            WorkBuffer::OpenBatch(batch) => WorkBuffer::PreEwrapBoundary(batch, next_block, epoch),
+            WorkBuffer::Restart(..) => WorkBuffer::EwrapBoundary(next_block, crossing),
+            WorkBuffer::OpenBatch(batch) => {
+                WorkBuffer::PreEwrapBoundary(batch, next_block, crossing)
+            }
             _ => unreachable!(),
         }
     }
@@ -138,10 +182,11 @@ impl WorkBuffer {
 
         let next_slot = block.slot();
 
-        let boundary = pallas_extras::epoch_boundary(eras, prev_slot, next_slot);
-
-        if let Some((epoch, _, _)) = boundary {
-            return self.on_ewrap_boundary(block, epoch);
+        // One boundary per epoch the block opens: a gap of several epochs
+        // closes and opens each of them, so every epoch-keyed entity
+        // transitions as many times as the epoch number moves.
+        if let Some(crossing) = Crossing::new(eras, prev_slot, next_slot) {
+            return self.on_ewrap_boundary(block, crossing);
         }
 
         let rupd_boundary =
@@ -179,33 +224,43 @@ impl WorkBuffer {
                 Some(InternalWorkUnit::Rupd(block.slot())),
                 Self::OpenBatch(WorkBatch::for_single_block(WorkBlock::new(block))),
             ),
-            WorkBuffer::PreEwrapBoundary(batch, block, epoch) => (
+            WorkBuffer::PreEwrapBoundary(batch, block, crossing) => (
                 Some(InternalWorkUnit::Blocks(Box::new(batch))),
-                Self::EwrapBoundary(block, epoch),
+                Self::EwrapBoundary(block, crossing),
             ),
-            WorkBuffer::EwrapBoundary(block, epoch) => {
-                let slot = block.slot();
+            WorkBuffer::EwrapBoundary(block, crossing) => {
+                let (_, slot) = crossing.next();
                 (
                     Some(InternalWorkUnit::Ewrap(slot)),
                     // The Ewrap work unit's `finalize()` closes the
                     // ending epoch (Ewrap pass); the next phase opens
-                    // epoch + 1 via Estart.
-                    Self::EstartBoundary(block, epoch + 1),
+                    // the crossing's next epoch via Estart.
+                    Self::EstartBoundary(block, crossing),
                 )
             }
-            WorkBuffer::EstartBoundary(block, epoch) => {
-                let slot = block.slot();
-                (
-                    Some(InternalWorkUnit::Estart(slot)),
-                    // Estart's `finalize()` runs the global Estart
-                    // pass (epoch transition + cursor advance). Stopping
-                    // logic moves here from the old EstartBoundary state.
-                    if stop_epoch.is_some_and(|x| x == epoch) {
-                        Self::PreForcedStop(block)
-                    } else {
+            WorkBuffer::EstartBoundary(block, mut crossing) => {
+                let (epoch, slot) = crossing.next();
+                crossing.0.pop_front();
+
+                let stop = stop_epoch.is_some_and(|x| x == epoch);
+
+                // Estart's `finalize()` runs the global Estart pass (epoch
+                // transition + cursor advance).
+                let next = match (crossing.0.is_empty(), stop) {
+                    // The block's own epoch is open: roll the block.
+                    (true, false) => {
                         Self::OpenBatch(WorkBatch::for_single_block(WorkBlock::new(block)))
-                    },
-                )
+                    }
+                    (true, true) => Self::PreForcedStop(block),
+                    // An epoch no block falls in is open: close it next.
+                    (false, false) => Self::EwrapBoundary(block, crossing),
+                    // Stopping at an epoch no block falls in: the block
+                    // belongs to a later epoch, so it isn't rolled. The
+                    // cursor at this epoch's first slot replays it.
+                    (false, true) => Self::ForcedStop,
+                };
+
+                (Some(InternalWorkUnit::Estart(slot)), next)
             }
             WorkBuffer::PreForcedStop(block) => (
                 Some(InternalWorkUnit::Blocks(Box::new(
@@ -746,6 +801,174 @@ mod tests {
                 "Boundary block 110 should be the start of a Blocks unit after restart from EStart. Got: {:?}",
                 restart_tags
             );
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Gaps of several epochs (#1156)
+    // ---------------------------------------------------------------
+
+    /// A block several epochs after the last one closes and opens every
+    /// epoch in between, each at its first slot, then its own at its slot.
+    #[test]
+    fn a_gap_of_several_epochs_opens_each_of_them() {
+        let eras = test_chain_summary();
+
+        let tags = feed_and_drain(
+            WorkBuffer::Restart(ChainPoint::Slot(80)),
+            &[90, 350],
+            &eras,
+            40,
+            None,
+        );
+
+        assert_eq!(
+            tags,
+            vec![
+                WorkTag::Blocks {
+                    first: 90,
+                    last: 90
+                },
+                WorkTag::EWrap(100),
+                WorkTag::EStart(100),
+                WorkTag::EWrap(200),
+                WorkTag::EStart(200),
+                WorkTag::EWrap(350),
+                WorkTag::EStart(350),
+                WorkTag::Blocks {
+                    first: 350,
+                    last: 350
+                },
+            ]
+        );
+    }
+
+    /// The first block after genesis opens every epoch before its own, the
+    /// same as any other gap.
+    #[test]
+    fn a_first_block_past_epoch_zero_opens_the_epochs_before_it() {
+        let eras = test_chain_summary();
+
+        let tags = feed_and_drain(
+            WorkBuffer::Restart(ChainPoint::Origin),
+            &[250],
+            &eras,
+            40,
+            None,
+        );
+
+        assert_eq!(
+            tags,
+            vec![
+                WorkTag::EWrap(100),
+                WorkTag::EStart(100),
+                WorkTag::EWrap(250),
+                WorkTag::EStart(250),
+                WorkTag::Blocks {
+                    first: 250,
+                    last: 250
+                },
+            ]
+        );
+    }
+
+    /// Stopping at an epoch no block falls in stops once it is open, before
+    /// the later block rolls; restarting from the cursor its Estart left
+    /// opens the epochs still to open, then rolls the block.
+    #[test]
+    fn stopping_inside_a_gap_resumes_with_the_epochs_left() {
+        let eras = test_chain_summary();
+
+        let full = feed_drain_with_cursors(
+            WorkBuffer::Restart(ChainPoint::Slot(80)),
+            &[90, 350],
+            &eras,
+            40,
+            Some(2),
+        );
+
+        let tags: Vec<_> = full.iter().map(|(tag, _)| tag.clone()).collect();
+
+        assert_eq!(
+            tags,
+            vec![
+                WorkTag::Blocks {
+                    first: 90,
+                    last: 90
+                },
+                WorkTag::EWrap(100),
+                WorkTag::EStart(100),
+                WorkTag::EWrap(200),
+                WorkTag::EStart(200),
+                WorkTag::ForcedStop,
+            ]
+        );
+
+        let (_, cursor) = full.last().unwrap();
+        assert_eq!(cursor, &ChainPoint::Slot(200));
+
+        let resumed = feed_and_drain(WorkBuffer::Restart(cursor.clone()), &[350], &eras, 40, None);
+
+        assert_eq!(
+            resumed,
+            vec![
+                WorkTag::EWrap(350),
+                WorkTag::EStart(350),
+                WorkTag::Blocks {
+                    first: 350,
+                    last: 350
+                },
+            ]
+        );
+    }
+
+    /// Restarting from any cursor of a run with a gap of several epochs
+    /// replays every work unit after it.
+    #[test]
+    fn restart_safety_across_a_gap_of_several_epochs() {
+        let eras = test_chain_summary();
+        let stability_window = 40;
+        let slots: Vec<BlockSlot> = vec![10, 50, 90, 350, 360, 390];
+
+        let full = feed_drain_with_cursors(
+            WorkBuffer::Restart(ChainPoint::Slot(5)),
+            &slots,
+            &eras,
+            stability_window,
+            None,
+        );
+
+        let full_tags: Vec<_> = full.iter().map(|(t, _)| t.clone()).collect();
+
+        for i in 0..full.len().saturating_sub(1) {
+            let (_, ref cursor) = full[i];
+
+            let replay_slots: Vec<_> = match cursor {
+                ChainPoint::Specific(s, _) => {
+                    slots.iter().copied().filter(|&slot| slot > *s).collect()
+                }
+                _ => slots
+                    .iter()
+                    .copied()
+                    .filter(|&slot| slot >= cursor.slot())
+                    .collect(),
+            };
+
+            let restart_tags = feed_and_drain(
+                WorkBuffer::Restart(cursor.clone()),
+                &replay_slots,
+                &eras,
+                stability_window,
+                None,
+            );
+
+            for expected in &full_tags[i + 1..] {
+                assert!(
+                    restart_tags.contains(expected),
+                    "after restart from {cursor:?}, missing {expected:?}.\n\
+                     full: {full_tags:?}\nrestart: {restart_tags:?}",
+                );
+            }
         }
     }
 }
