@@ -720,6 +720,9 @@ pub enum ChainError {
     #[error("the genesis starts at protocol version {0}, which this dolos can't fast-forward to")]
     UnsupportedStartingProtocol(u64),
 
+    #[error("the chain moves from protocol version {from} to {to} at this epoch boundary, which this dolos can't follow; a newer dolos release may support it")]
+    UnsupportedProtocolBump { from: u16, to: u16 },
+
     #[error("no active epoch")]
     NoActiveEpoch,
 
