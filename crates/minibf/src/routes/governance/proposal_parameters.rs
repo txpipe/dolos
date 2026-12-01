@@ -11,7 +11,7 @@ use pallas::crypto::hash::Hash;
 use crate::{
     error::Error,
     mapping::{
-        governance::proposals::ProposalParametersBuilder, parse_gov_action_id, sorted_json,
+        governance::proposals::ProposalParametersBuilder, integral_json, parse_gov_action_id,
         IntoModel,
     },
     Facade,
@@ -68,7 +68,7 @@ where
         .parse::<Hash<32>>()
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
-    Ok(sorted_json(read_parameters(&domain, tx, cert_index)?)?)
+    Ok(integral_json(read_parameters(&domain, tx, cert_index)?)?)
 }
 
 /// `GET /governance/proposals/{gov_action_id}/parameters`: the same change,
@@ -82,7 +82,7 @@ where
 {
     let (tx, idx) = parse_gov_action_id(&gov_action_id).map_err(|_| Error::InvalidGovActionId)?;
 
-    Ok(sorted_json(read_parameters(&domain, tx, idx)?)?)
+    Ok(integral_json(read_parameters(&domain, tx, idx)?)?)
 }
 
 #[cfg(test)]
@@ -286,6 +286,7 @@ mod tests {
             "gov_action_deposit": "1000000",
             "drep_deposit": "99999000000",
             "drep_activity": "13",
+            // decoded as `f64`; the raw body writes `999`
             "min_fee_ref_script_cost_per_byte": 999.0,
         });
 
@@ -298,6 +299,91 @@ mod tests {
             .collect();
 
         assert_eq!(set_fields(&model), expected);
+    }
+
+    /// The literal a raw body spells `field` with, up to the next `,` or `}`.
+    fn raw_token<'a>(body: &'a str, field: &str) -> &'a str {
+        let key = format!("\"{field}\":");
+        let start = body
+            .find(&key)
+            .unwrap_or_else(|| panic!("no {field} in {body}"))
+            + key.len();
+        let len = body[start..].find([',', '}']).expect("unterminated value");
+        &body[start..start + len]
+    }
+
+    /// Integral ratios are written as db-sync writes them, `999` and `0`, on
+    /// both addressings; fractional ones keep their decimals. Preview's
+    /// `608037b7…e09b#0` sets the cost per byte to 999 and `8db9c91a…7a16#0`
+    /// sets it to 0.
+    #[tokio::test]
+    async fn governance_proposal_parameters_write_integral_ratios_as_integers() {
+        let change = |update| GovAction::ParameterChange(None, Box::new(update), None);
+        let integral = ratio(1, 1);
+        let fractional = ratio(51, 100);
+
+        let app = TestApp::new_with_cfg(SyntheticBlockConfig {
+            block_count: 1,
+            txs_per_block: 1,
+            gov_actions_by_block: vec![vec![vec![
+                change(wide_update()),
+                change(ProtocolParamUpdate {
+                    minfee_refscript_cost_per_byte: Some(ratio(0, 1)),
+                    treasury_growth_rate: Some(ratio(1, 6)),
+                    pool_voting_thresholds: Some(PoolVotingThresholds {
+                        motion_no_confidence: integral.clone(),
+                        committee_normal: fractional.clone(),
+                        committee_no_confidence: fractional.clone(),
+                        hard_fork_initiation: fractional.clone(),
+                        security_voting_threshold: fractional,
+                    }),
+                    ..empty_update()
+                }),
+            ]]],
+            ..Default::default()
+        });
+
+        let tx: Hash<32> = tx_hash_of_block(&app, 0).parse().unwrap();
+        let cases: [(u32, &[(&str, &str)]); 2] = [
+            (
+                0,
+                &[
+                    ("min_fee_ref_script_cost_per_byte", "999"),
+                    ("a0", "0.1"),
+                    ("price_step", "0.0002"),
+                ],
+            ),
+            (
+                1,
+                &[
+                    ("min_fee_ref_script_cost_per_byte", "0"),
+                    ("pvt_motion_no_confidence", "1"),
+                    ("pvt_committee_normal", "0.51"),
+                    ("tau", "0.16666666666666666"),
+                ],
+            ),
+        ];
+
+        for (idx, tokens) in cases {
+            let id = bech32_gov_action(&tx, idx).unwrap();
+
+            for path in [
+                format!("/governance/proposals/{tx}/{idx}/parameters"),
+                format!("/governance/proposals/{id}/parameters"),
+            ] {
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::OK);
+                let body = std::str::from_utf8(&bytes).unwrap();
+
+                for (field, literal) in tokens {
+                    assert_eq!(raw_token(body, field), *literal, "{field} in {path}");
+                }
+
+                // Still the same model to a client that decodes it as `f64`.
+                let model: ProposalParameters = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(model.cert_index, idx as i32);
+            }
+        }
     }
 
     /// The two names Blockfrost renders one db-sync column under have to move
