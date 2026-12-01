@@ -7,7 +7,7 @@ use dolos_core::Domain;
 
 use crate::{
     error::Error,
-    mapping::{epochs::ParametersModelBuilder, sorted_json, IntoModel as _},
+    mapping::{epochs::ParametersModelBuilder, integral_json, IntoModel as _},
     Facade,
 };
 
@@ -34,7 +34,7 @@ where
         nonce: state.nonces.map(|x| x.active.to_string()),
     };
 
-    Ok(sorted_json(model.into_model()?)?)
+    Ok(integral_json(model.into_model()?)?)
 }
 
 #[cfg(test)]
@@ -98,6 +98,65 @@ mod tests {
         let epoch = app.tip_epoch();
         let params: EpochParamContent = get_ok(&app, &format!("/epochs/{epoch}/parameters")).await;
         assert_eq!(params.epoch as u64, epoch);
+    }
+
+    /// Integral ratios are written as db-sync writes them, `15` and `0`,
+    /// while a fractional one keeps its decimals.
+    #[tokio::test]
+    async fn epochs_parameters_write_integral_ratios_as_integers() {
+        use dolos_cardano::{EpochValue, PParamValue};
+        use dolos_core::{StateStore as _, StateWriter as _};
+        use dolos_testing::{synthetic::SyntheticBlockConfig, toy_domain::ToyDomain};
+        use pallas::ledger::primitives::{ExUnitPrices, RationalNumber};
+
+        let ratio = |numerator, denominator| RationalNumber {
+            numerator,
+            denominator,
+        };
+
+        let app = TestApp::new_with_cfg_and_setup(SyntheticBlockConfig::default(), |domain, _| {
+            let mut state = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+            let params = state
+                .pparams
+                .live()
+                .cloned()
+                .unwrap_or_default()
+                .with(PParamValue::MinFeeRefScriptCostPerByte(ratio(15, 1)))
+                .with(PParamValue::DecentralizationConstant(ratio(0, 1)))
+                .with(PParamValue::ExecutionCosts(ExUnitPrices {
+                    mem_price: ratio(577, 10_000),
+                    step_price: ratio(721, 10_000_000),
+                }));
+            state.pparams = EpochValue::with_live(state.number, params);
+            let writer = domain.state().start_writer().unwrap();
+            writer.write_entity_typed(&(), &state).unwrap();
+            writer.commit().unwrap();
+        });
+        let epoch = app.tip_epoch();
+
+        for path in [
+            "/epochs/latest/parameters".to_string(),
+            format!("/epochs/{epoch}/parameters"),
+        ] {
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(status, StatusCode::OK);
+            let body = std::str::from_utf8(&bytes).unwrap();
+
+            for token in [
+                r#""min_fee_ref_script_cost_per_byte":15,"#,
+                r#""decentralisation_param":0,"#,
+                r#""price_mem":0.0577,"#,
+                r#""price_step":0.0000721,"#,
+            ] {
+                assert!(body.contains(token), "{path} lacks {token} in {body}");
+            }
+
+            // Still the same model to a client that decodes it as `f64`.
+            let model: EpochParamContent = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(model.min_fee_ref_script_cost_per_byte, Some(15.0));
+            assert_eq!(model.decentralisation_param, 0.0);
+            assert_eq!(model.price_mem, Some(0.0577));
+        }
     }
 
     #[tokio::test]

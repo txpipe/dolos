@@ -1808,6 +1808,38 @@ pub fn sorted_json<T: Serialize>(model: T) -> Result<Json<serde_json::Value>, St
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+/// [`sorted_json`], with every integral number written as an integer.
+///
+/// The models type ratios as `f64`, which serde_json writes as `15.0` when
+/// the value is integral, where db-sync-backed Blockfrost writes `15`. A
+/// client decoding such a field into an integer type rejects the decimal
+/// form. Numbers with a fractional part keep their value and encoding.
+pub fn integral_json<T: Serialize>(model: T) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Json(mut value) = sorted_json(model)?;
+    write_integral_as_int(&mut value);
+    Ok(Json(value))
+}
+
+/// Above 2^53 an `f64` no longer holds every integer, so it stays a float.
+const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+fn write_integral_as_int(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(number) => {
+            let Some(float) = number.as_f64().filter(|_| number.is_f64()) else {
+                return;
+            };
+
+            if float.fract() == 0.0 && float.abs() <= MAX_EXACT_F64_INT {
+                *number = (float as i64).into();
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(write_integral_as_int),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(write_integral_as_int),
+        _ => (),
+    }
+}
+
 #[derive(Default)]
 pub struct AssetTotals {
     lovelace: u128,
@@ -2602,6 +2634,33 @@ impl IntoModel<HashMap<String, serde_json::Value>> for PlutusDataWrapper {
 mod tests {
     use super::*;
     use crate::test_support::{mixed_metadatum, nested_metadatum};
+
+    /// Integral floats lose their fraction; fractional floats, integers, huge
+    /// floats and the rest of the tree stay as they were.
+    #[test]
+    fn integral_json_writes_integral_floats_as_integers() {
+        let model = serde_json::json!({
+            "fifteen": 15.0,
+            "zero": 0.0,
+            "negative_zero": -0.0,
+            "negative": -3.0,
+            "fraction": 0.0577,
+            "tiny": 7.21e-5,
+            "huge": 1e300,
+            "past_exact": 18446744073709551616.0,
+            "integer": 42,
+            "past_i64": u64::MAX,
+            "text": "15.0",
+            "nested": {"list": [1.0, 0.5, null, true]},
+        });
+
+        let Json(value) = integral_json(model).unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&value).unwrap(),
+            r#"{"fifteen":15,"fraction":0.0577,"huge":1e+300,"integer":42,"negative":-3,"negative_zero":0,"nested":{"list":[1,0.5,null,true]},"past_exact":1.8446744073709552e+19,"past_i64":18446744073709551615,"text":"15.0","tiny":0.0000721,"zero":0}"#
+        );
+    }
 
     /// The JSON of a metadatum with every variant, structured and duplicate
     /// keys, and an integer outside the `i64` range.
