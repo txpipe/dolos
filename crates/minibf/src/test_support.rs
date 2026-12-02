@@ -410,6 +410,30 @@ pub fn stake_address_chain() -> SyntheticBlockConfig {
     }
 }
 
+/// [`TestApp::new`]'s chain, five blocks of three txs, with the first tx of
+/// block 2 phase-2-invalid, and that tx's hash. Every synthetic tx registers
+/// and delegates the vector account and registers the vector pool, and the
+/// first tx of a block also withdraws from the account and carries the
+/// metadata label: the invalid one does all of that, and none of it took
+/// effect.
+pub fn invalid_tx_app() -> (TestApp, String) {
+    let (block, tx) = (2, 0);
+
+    let mut invalid_txs_by_block = vec![vec![]; 5];
+    invalid_txs_by_block[block] = vec![tx as u32];
+
+    let app = TestApp::new_with_cfg(SyntheticBlockConfig {
+        block_count: 5,
+        txs_per_block: 3,
+        invalid_txs_by_block,
+        ..Default::default()
+    });
+
+    let hash = app.vectors().blocks[block].tx_hashes[tx].clone();
+
+    (app, hash)
+}
+
 pub struct TestDomainBuilder<B: ToyStores = MemoryStores> {
     domain: ToyDomain<B>,
     vectors: SyntheticVectors,

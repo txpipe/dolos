@@ -57,7 +57,8 @@ mod tests {
     use super::*;
     use crate::{
         routes::pools::testing::{
-            assert_retirement_order, assert_status, retirement_order_app, retiring_pool,
+            assert_retirement_order, assert_status, retirement_order_app,
+            retirement_order_app_with_invalid_retirement, retiring_pool,
         },
         test_support::{TestApp, TestFault},
     };
@@ -111,6 +112,14 @@ mod tests {
     #[tokio::test]
     async fn pools_retiring_orders_an_epoch_by_retirement_position() {
         let app = retirement_order_app(false);
+        assert_retirement_order(&app, "/pools/retiring").await;
+    }
+
+    /// A retirement in a phase-2-invalid transaction never took effect, so it
+    /// does not move the pool within its epoch.
+    #[tokio::test]
+    async fn pools_retiring_order_skips_invalid_retirements() {
+        let app = retirement_order_app_with_invalid_retirement(false);
         assert_retirement_order(&app, "/pools/retiring").await;
     }
 

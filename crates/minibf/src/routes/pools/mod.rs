@@ -12,9 +12,9 @@ use blockfrost_openapi::models::{
 };
 use dolos_cardano::{
     final_rows::newest_final_row,
-    indexes::CardanoArchiveIndexExt,
+    indexes::{pool_certs_in, CardanoArchiveIndexExt, PoolCert},
     model::{AccountState, FixedNamespace as _, PoolState},
-    pallas_extras, pool_history, AccountKey, CertPosition, PoolHash, PoolKey,
+    pool_history, AccountKey, CertPosition, PoolHash, PoolKey,
 };
 use dolos_core::{
     keys, ArchiveStore as _, BlockSlot, Domain, Entity as _, KeyRange, StateStore as _,
@@ -673,9 +673,10 @@ fn tied_epochs_on_page(list: &[(u64, PoolHash)], pagination: &Pagination) -> Has
 ///
 /// A registration cancels an earlier retirement. So the newest certificate of
 /// a retiring or retired pool is its latest retirement. The pool certificate
-/// index gives the slot of that certificate without a block read. Pools with
-/// the same slot also need the transaction index, so the function reads that
-/// block once.
+/// index tags the blocks of phase-2-invalid transactions too, whose
+/// certificates never took effect, so the tagged blocks are read newest first
+/// until one holds a retirement of the pool in a valid transaction. That is
+/// normally the newest tagged block.
 ///
 /// The lookup has no upper slot bound. So it also finds a certificate from a
 /// block that the state store applied after the request started.
@@ -683,31 +684,33 @@ fn retirement_positions<D: Domain>(
     domain: &D,
     pools: &[PoolHash],
 ) -> Result<HashMap<PoolHash, RetirementPosition>, StatusCode> {
-    let archive = domain.archive();
-    let mut by_slot: HashMap<BlockSlot, Vec<PoolHash>> = HashMap::new();
+    let mut out = HashMap::new();
 
     for pool in pools {
-        let slot = archive
-            .slots_by_pool_certs(pool.as_slice(), 0, BlockSlot::MAX)
-            .map_err(log_and_500("failed to read the pool certs index"))?
-            .next_back()
-            .transpose()
-            .map_err(log_and_500("failed to read the pool certs index"))?;
-
         // A pruned archive can lack the certificate. Then the pool gets no
         // position.
-        if let Some(slot) = slot {
-            by_slot.entry(slot).or_default().push(*pool);
+        if let Some(at) = newest_retirement(domain, pool)? {
+            out.insert(*pool, at);
         }
     }
 
-    let mut out = HashMap::new();
+    Ok(out)
+}
 
-    for (slot, shared) in by_slot {
-        if let [pool] = shared.as_slice() {
-            out.insert(*pool, (slot, 0, 0));
-            continue;
-        }
+/// The position of `pool`'s newest retirement in a valid transaction the
+/// archive holds.
+fn newest_retirement<D: Domain>(
+    domain: &D,
+    pool: &PoolHash,
+) -> Result<Option<RetirementPosition>, StatusCode> {
+    let archive = domain.archive();
+
+    let slots = archive
+        .slots_by_pool_certs(pool.as_slice(), 0, BlockSlot::MAX)
+        .map_err(log_and_500("failed to read the pool certs index"))?;
+
+    for slot in slots.rev() {
+        let slot = slot.map_err(log_and_500("failed to read the pool certs index"))?;
 
         let Some(body) = archive
             .get_block_by_slot(&slot)
@@ -719,22 +722,19 @@ fn retirement_positions<D: Domain>(
         let block = MultiEraBlock::decode(&body)
             .map_err(log_and_500("failed to decode a pool certs block"))?;
 
-        for (tx_index, tx) in block.txs().iter().enumerate() {
-            for (cert_index, cert) in tx.certs().iter().enumerate() {
-                let Some(cert) = pallas_extras::cert_as_pool_retirement(cert) else {
-                    continue;
-                };
+        // A later certificate replaces an earlier one. So the block's latest
+        // retirement counts.
+        let newest = pool_certs_in(&block, pool)
+            .into_iter()
+            .rev()
+            .find_map(|(at, cert)| matches!(cert, PoolCert::Retirement(_)).then_some(at));
 
-                // A later certificate replaces an earlier one. So the map
-                // keeps the latest retirement in the block.
-                if shared.contains(&cert.operator) {
-                    out.insert(cert.operator, (slot, tx_index, cert_index));
-                }
-            }
+        if newest.is_some() {
+            return Ok(newest);
         }
     }
 
-    Ok(out)
+    Ok(None)
 }
 
 /// Sorts the list by epoch, then by retirement position, then by operator.
@@ -956,10 +956,27 @@ pub(super) mod testing {
     /// D, A in either direction. So only the retirement position gives the
     /// expected order.
     pub fn retirement_order_app(is_retired: bool) -> TestApp {
+        retirement_order_chain(is_retired, false)
+    }
+
+    /// [`retirement_order_app`]'s chain, where a phase-2-invalid transaction,
+    /// the second of block 2, retires pool B again. Its certificate never
+    /// took effect, so the order stays B, C, D, A.
+    pub fn retirement_order_app_with_invalid_retirement(is_retired: bool) -> TestApp {
+        retirement_order_chain(is_retired, true)
+    }
+
+    fn retirement_order_chain(is_retired: bool, invalid_retirement: bool) -> TestApp {
         use pallas::ledger::primitives::conway::Certificate;
 
         let [a, b, c, d] = RETIRE_ORDER_POOLS;
         let retire = |pool: [u8; 28]| Certificate::PoolRetirement(Hash::from(pool), 100);
+
+        let (late, invalid) = if invalid_retirement {
+            (vec![retire(b)], vec![vec![], vec![], vec![1]])
+        } else {
+            (vec![], vec![])
+        };
 
         let cfg = SyntheticBlockConfig {
             block_count: 3,
@@ -967,8 +984,9 @@ pub(super) mod testing {
             extra_certs_by_block: vec![
                 vec![vec![retire(a)], vec![]],
                 vec![vec![retire(b)], vec![retire(c)]],
-                vec![vec![retire(d), retire(a)], vec![]],
+                vec![vec![retire(d), retire(a)], late],
             ],
+            invalid_txs_by_block: invalid,
             ..Default::default()
         };
 
