@@ -420,6 +420,7 @@ fn collect_block_rows<T>(
 #[cfg(test)]
 pub(super) mod testing {
     use super::*;
+    pub use crate::test_support::assert_status;
     use crate::test_support::TestApp;
     use bech32::{Bech32, Hrp};
     use blockfrost_openapi::models::drep::Drep as DrepModel;
@@ -457,11 +458,6 @@ pub(super) mod testing {
     pub fn missing_drep() -> String {
         let payload = [vec![pallas_extras::DREP_KEY_PREFIX], vec![8u8; 28]].concat();
         encode_id("drep", &payload)
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, _body) = app.get_bytes(path).await;
-        assert_eq!(status, expected);
     }
 
     pub async fn get_drep(app: &TestApp, drep_id: &str) -> DrepModel {

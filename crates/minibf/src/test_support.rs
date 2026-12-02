@@ -865,6 +865,30 @@ impl TestApp {
     }
 }
 
+/// Checks that `path` answers `expected`, showing the body when it does not.
+pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
+    let (status, bytes) = app.get_bytes(path).await;
+    assert_eq!(
+        status,
+        expected,
+        "unexpected status {status} for {path} with body: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+/// The body of a `200` response to `path`.
+pub async fn get_ok<T: serde::de::DeserializeOwned>(app: &TestApp, path: &str) -> T {
+    let (status, bytes) = app.get_bytes(path).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status {status} for {path} with body: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    serde_json::from_slice(&bytes).expect("failed to parse response")
+}
+
 /// App whose address holds `assets` assets of one policy, minted in its first
 /// block, on a query limiter of `permits`.
 pub fn many_assets_app(assets: usize, permits: usize) -> TestApp {

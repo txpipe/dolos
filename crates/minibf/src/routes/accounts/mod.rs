@@ -434,7 +434,8 @@ fn address_belongs_to_account(address: &Address, account: &[u8]) -> bool {
 #[cfg(test)]
 pub(super) mod testing {
     use super::*;
-    use crate::test_support::TestApp;
+
+    pub use crate::test_support::assert_status;
 
     pub fn invalid_stake_address() -> &'static str {
         "not-a-stake"
@@ -442,16 +443,6 @@ pub(super) mod testing {
 
     pub fn missing_stake_address() -> &'static str {
         "stake_test1uqysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgeeww5k"
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 
     /// A pool state whose only link to an account is its reward account.
