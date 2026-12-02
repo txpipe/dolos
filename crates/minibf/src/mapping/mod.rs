@@ -26,15 +26,11 @@ use std::{
 };
 
 use blockfrost_openapi::models::{
-    address_content::{AddressContent, Type as AddressType},
-    address_content_extended::{AddressContentExtended, Type as AddressExtendedType},
-    address_content_extended_amount_inner::AddressContentExtendedAmountInner,
     address_utxo_content_inner::AddressUtxoContentInner,
     asset_utxo_content_inner::AssetUtxoContentInner,
     dreps_inner_metadata_error::{Code, DrepsInnerMetadataError},
     script_redeemers_inner::Purpose as ScriptRedeemerPurpose,
     script_utxos_inner::ScriptUtxosInner,
-    tx_content_output_amount_inner::TxContentOutputAmountInner,
     tx_content_pool_certs_inner_relays_inner::TxContentPoolCertsInnerRelaysInner,
     tx_content_utxo_outputs_inner::TxContentUtxoOutputsInner,
 };
@@ -44,6 +40,7 @@ use dolos_core::{async_query::BlockRefMeta, TxHash, TxoIdx, TxoRef};
 
 pub mod accounts;
 pub mod address_stats;
+pub mod addresses;
 pub mod amounts;
 pub mod assets;
 pub mod blocks;
@@ -61,6 +58,7 @@ pub mod txs;
 
 // The items moved out of this file keep their `crate::mapping::` path.
 pub use accounts::{add_account_assets, AssetAggregate};
+pub use addresses::{AddressExtendedModelBuilder, AddressKind, AddressModelBuilder};
 pub use amounts::{list_assets, AssetTotals};
 pub use ids::{
     asset_fingerprint, bech32, bech32_calidus, bech32_committee_cold, bech32_committee_hot,
@@ -1551,89 +1549,6 @@ fn write_integral_as_int(value: &mut serde_json::Value) {
         serde_json::Value::Array(items) => items.iter_mut().for_each(write_integral_as_int),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(write_integral_as_int),
         _ => (),
-    }
-}
-
-pub enum AddressKind {
-    Payment {
-        script: bool,
-    },
-    Shelley {
-        stake_address: Option<String>,
-        script: bool,
-    },
-    Byron,
-}
-
-impl AddressKind {
-    /// Every address model shares these three response fields:
-    /// - the stake address that controls the key
-    /// - whether the address is from the Byron era
-    /// - whether the payment part is a script
-    ///
-    /// A bare payment credential has no stake part. As a result, it reports no
-    /// stake address.
-    fn parts(self) -> (Option<String>, bool, bool) {
-        match self {
-            AddressKind::Payment { script } => (None, false, script),
-            AddressKind::Shelley {
-                stake_address,
-                script,
-            } => (stake_address, false, script),
-            AddressKind::Byron => (None, true, false),
-        }
-    }
-}
-
-pub struct AddressModelBuilder {
-    pub address: String,
-    pub amount: Vec<TxContentOutputAmountInner>,
-    pub kind: AddressKind,
-}
-
-impl IntoModel<AddressContent> for AddressModelBuilder {
-    type SortKey = ();
-
-    fn into_model(self) -> Result<AddressContent, StatusCode> {
-        let (stake_address, byron, script) = self.kind.parts();
-
-        Ok(AddressContent {
-            address: self.address,
-            amount: self.amount,
-            stake_address,
-            r#type: if byron {
-                AddressType::Byron
-            } else {
-                AddressType::Shelley
-            },
-            script,
-        })
-    }
-}
-
-pub struct AddressExtendedModelBuilder {
-    pub address: String,
-    pub amount: Vec<AddressContentExtendedAmountInner>,
-    pub kind: AddressKind,
-}
-
-impl IntoModel<AddressContentExtended> for AddressExtendedModelBuilder {
-    type SortKey = ();
-
-    fn into_model(self) -> Result<AddressContentExtended, StatusCode> {
-        let (stake_address, byron, script) = self.kind.parts();
-
-        Ok(AddressContentExtended {
-            address: self.address,
-            amount: self.amount,
-            stake_address,
-            r#type: if byron {
-                AddressExtendedType::Byron
-            } else {
-                AddressExtendedType::Shelley
-            },
-            script,
-        })
     }
 }
 
