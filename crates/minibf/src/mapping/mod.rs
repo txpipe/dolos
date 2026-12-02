@@ -8,10 +8,7 @@ use std::{
     time::Duration,
 };
 
-use blockfrost_openapi::models::{
-    dreps_inner_metadata_error::{Code, DrepsInnerMetadataError},
-    tx_content_pool_certs_inner_relays_inner::TxContentPoolCertsInnerRelaysInner,
-};
+use blockfrost_openapi::models::dreps_inner_metadata_error::{Code, DrepsInnerMetadataError};
 
 pub mod accounts;
 pub mod address_stats;
@@ -1529,56 +1526,6 @@ fn write_integral_as_int(value: &mut serde_json::Value) {
         serde_json::Value::Array(items) => items.iter_mut().for_each(write_integral_as_int),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(write_integral_as_int),
         _ => (),
-    }
-}
-
-impl IntoModel<TxContentPoolCertsInnerRelaysInner> for alonzo::Relay {
-    type SortKey = ();
-
-    fn into_model(self) -> Result<TxContentPoolCertsInnerRelaysInner, StatusCode> {
-        let out = match self {
-            alonzo::Relay::SingleHostAddr(port, ipv4, ipv6) => TxContentPoolCertsInnerRelaysInner {
-                ipv4: ipv4.map(|ipv4| {
-                    if let Ok(slice) = <[u8; 4]>::try_from(ipv4.as_slice()) {
-                        std::net::Ipv4Addr::from(slice).to_string()
-                    } else {
-                        Default::default()
-                    }
-                }),
-                ipv6: ipv6.map(|ipv6| {
-                    if let Ok(mut bytes) = <[u8; 16]>::try_from(ipv6.as_slice()) {
-                        // cardano-ledger serializes relay IPv6 addresses as
-                        // four 32-bit words in little-endian order; swap each
-                        // word back to network order (same as dbsync).
-                        for word in bytes.chunks_exact_mut(4) {
-                            word.reverse();
-                        }
-                        std::net::Ipv6Addr::from(bytes).to_string()
-                    } else {
-                        Default::default()
-                    }
-                }),
-                dns: None,
-                dns_srv: None,
-                port: port.unwrap_or_default() as i32,
-            },
-            alonzo::Relay::SingleHostName(port, dns) => TxContentPoolCertsInnerRelaysInner {
-                ipv4: None,
-                ipv6: None,
-                dns: Some(dns.to_string()),
-                dns_srv: None,
-                port: port.unwrap_or_default() as i32,
-            },
-            alonzo::Relay::MultiHostName(dns) => TxContentPoolCertsInnerRelaysInner {
-                ipv4: None,
-                ipv6: None,
-                dns: None,
-                dns_srv: Some(dns.to_string()),
-                port: Default::default(),
-            },
-        };
-
-        Ok(out)
     }
 }
 

@@ -5,13 +5,14 @@
 use axum::http::StatusCode;
 use blockfrost_openapi::models::{
     dreps_inner_metadata_error::Code, pool_delegators_inner::PoolDelegatorsInner,
-    pool_list_retire_inner::PoolListRetireInner, pool_votes_inner, DrepsInnerMetadataError,
-    PoolListExtendedInnerMetadata, PoolMetadata as PoolMetadataModel,
+    pool_list_retire_inner::PoolListRetireInner, pool_votes_inner,
+    tx_content_pool_certs_inner_relays_inner::TxContentPoolCertsInnerRelaysInner,
+    DrepsInnerMetadataError, PoolListExtendedInnerMetadata, PoolMetadata as PoolMetadataModel,
 };
 use dolos_cardano::{PoolEpochLog, PoolHash};
 use pallas::ledger::{
     addresses::Network,
-    primitives::{conway::Vote, StakeCredential},
+    primitives::{alonzo, conway::Vote, StakeCredential},
 };
 use serde::Serialize;
 
@@ -302,6 +303,56 @@ pub(crate) fn pool_vote_model(vote: &Vote) -> pool_votes_inner::Vote {
         Vote::Yes => pool_votes_inner::Vote::Yes,
         Vote::No => pool_votes_inner::Vote::No,
         Vote::Abstain => pool_votes_inner::Vote::Abstain,
+    }
+}
+
+impl IntoModel<TxContentPoolCertsInnerRelaysInner> for alonzo::Relay {
+    type SortKey = ();
+
+    fn into_model(self) -> Result<TxContentPoolCertsInnerRelaysInner, StatusCode> {
+        let out = match self {
+            alonzo::Relay::SingleHostAddr(port, ipv4, ipv6) => TxContentPoolCertsInnerRelaysInner {
+                ipv4: ipv4.map(|ipv4| {
+                    if let Ok(slice) = <[u8; 4]>::try_from(ipv4.as_slice()) {
+                        std::net::Ipv4Addr::from(slice).to_string()
+                    } else {
+                        Default::default()
+                    }
+                }),
+                ipv6: ipv6.map(|ipv6| {
+                    if let Ok(mut bytes) = <[u8; 16]>::try_from(ipv6.as_slice()) {
+                        // cardano-ledger serializes relay IPv6 addresses as
+                        // four 32-bit words in little-endian order; swap each
+                        // word back to network order (same as dbsync).
+                        for word in bytes.chunks_exact_mut(4) {
+                            word.reverse();
+                        }
+                        std::net::Ipv6Addr::from(bytes).to_string()
+                    } else {
+                        Default::default()
+                    }
+                }),
+                dns: None,
+                dns_srv: None,
+                port: port.unwrap_or_default() as i32,
+            },
+            alonzo::Relay::SingleHostName(port, dns) => TxContentPoolCertsInnerRelaysInner {
+                ipv4: None,
+                ipv6: None,
+                dns: Some(dns.to_string()),
+                dns_srv: None,
+                port: port.unwrap_or_default() as i32,
+            },
+            alonzo::Relay::MultiHostName(dns) => TxContentPoolCertsInnerRelaysInner {
+                ipv4: None,
+                ipv6: None,
+                dns: None,
+                dns_srv: Some(dns.to_string()),
+                port: Default::default(),
+            },
+        };
+
+        Ok(out)
     }
 }
 
