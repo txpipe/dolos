@@ -16,7 +16,7 @@ use pallas::{
             conway::{DatumOption, RedeemerTag, ScriptRef},
             ExUnitPrices, ExUnits, PlutusData,
         },
-        traverse::{MultiEraOutput, MultiEraValue, OriginalHash},
+        traverse::{MultiEraOutput, OriginalHash},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,7 @@ use dolos_core::{async_query::BlockRefMeta, TxHash, TxoIdx, TxoRef, UtxoValue};
 
 pub mod accounts;
 pub mod address_stats;
+pub mod amounts;
 pub mod assets;
 pub mod blocks;
 pub mod cost_models;
@@ -63,6 +64,7 @@ pub mod protocol_params;
 pub mod txs;
 
 // The items moved out of this file keep their `crate::mapping::` path.
+pub use amounts::{list_assets, AssetTotals};
 pub use ids::{
     asset_fingerprint, bech32, bech32_calidus, bech32_committee_cold, bech32_committee_hot,
     bech32_drep, bech32_gov_action, bech32_pool, parse_committee_id, parse_gov_action_id,
@@ -1688,85 +1690,6 @@ impl serde_json::ser::Formatter for IntegralFormatter {
     }
 }
 
-#[derive(Default)]
-pub struct AssetTotals {
-    lovelace: u128,
-    by_asset: HashMap<String, u128>,
-}
-
-impl AssetTotals {
-    pub fn add_output(&mut self, txout: &MultiEraOutput) {
-        let value = txout.value();
-
-        // Add lovelace amount
-        self.lovelace += value.coin() as u128;
-
-        // Add other assets
-        for ma in value.assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let amount = asset.output_coin().unwrap_or_default() as u128;
-                *self.by_asset.entry(unit).or_insert(0) += amount;
-            }
-        }
-    }
-
-    pub fn into_amounts(self) -> Vec<TxContentOutputAmountInner> {
-        let lovelace = TxContentOutputAmountInner {
-            unit: "lovelace".to_string(),
-            quantity: self.lovelace.to_string(),
-        };
-
-        let mut assets: Vec<_> = self
-            .by_asset
-            .into_iter()
-            .map(|(unit, quantity)| TxContentOutputAmountInner {
-                unit,
-                quantity: quantity.to_string(),
-            })
-            .collect();
-
-        assets.sort_by_key(|a| a.unit.clone());
-
-        std::iter::once(lovelace).chain(assets).collect()
-    }
-}
-
-pub fn list_assets<'a>(
-    txouts: impl Iterator<Item = &'a MultiEraOutput<'a>>,
-) -> Vec<TxContentOutputAmountInner> {
-    let mut lovelace = 0;
-    let mut assets: Vec<TxContentOutputAmountInner> = vec![];
-
-    for txout in txouts {
-        let value = txout.value();
-
-        // Add lovelace amount
-        lovelace += value.coin();
-
-        // Add other assets
-        for ma in value.assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let amount = asset.output_coin().unwrap_or_default();
-                assets.push(TxContentOutputAmountInner {
-                    unit,
-                    quantity: amount.to_string(),
-                });
-            }
-        }
-    }
-
-    let lovelace = TxContentOutputAmountInner {
-        unit: "lovelace".to_string(),
-        quantity: lovelace.to_string(),
-    };
-
-    assets.sort_by_key(|a| a.unit.clone());
-
-    std::iter::once(lovelace).chain(assets).collect()
-}
-
 pub struct AssetAggregate {
     pub quantity: u128,
     pub oldest: Option<(u64, usize, TxoIdx)>,
@@ -1895,33 +1818,6 @@ impl IntoModel<AddressContentExtended> for AddressExtendedModelBuilder {
             },
             script,
         })
-    }
-}
-
-impl IntoModel<Vec<TxContentOutputAmountInner>> for MultiEraValue<'_> {
-    type SortKey = ();
-
-    fn into_model(self) -> Result<Vec<TxContentOutputAmountInner>, StatusCode> {
-        let mut out = vec![];
-
-        out.push(TxContentOutputAmountInner {
-            unit: "lovelace".to_string(),
-            quantity: self.coin().to_string(),
-        });
-
-        for ma in self.assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let amount = asset.output_coin().unwrap_or_default();
-
-                out.push(TxContentOutputAmountInner {
-                    unit,
-                    quantity: amount.to_string(),
-                });
-            }
-        }
-
-        Ok(out)
     }
 }
 
