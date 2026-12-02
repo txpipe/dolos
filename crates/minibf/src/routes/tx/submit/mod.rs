@@ -51,8 +51,8 @@ fn reason(error: &DomainError) -> String {
 }
 
 /// The answer to a transaction the node did not take: `400` with the reason
-/// when the transaction is at fault, `409` when the mempool holds it already,
-/// and `500` when the node is.
+/// when the transaction is at fault, `409` when the mempool's own check finds
+/// it there already, and `500` when the node is.
 fn not_taken(error: DomainError) -> Error {
     let rejected = match &error {
         DomainError::ChainError(x) => matches!(
