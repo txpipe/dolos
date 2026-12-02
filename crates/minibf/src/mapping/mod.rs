@@ -22,7 +22,7 @@ use pallas::{
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, LazyLock},
@@ -44,7 +44,7 @@ use blockfrost_openapi::models::{
 };
 
 use dolos_cardano::pallas_extras;
-use dolos_core::{async_query::BlockRefMeta, TxHash, TxoIdx, TxoRef, UtxoValue};
+use dolos_core::{async_query::BlockRefMeta, TxHash, TxoIdx, TxoRef};
 
 pub mod accounts;
 pub mod address_stats;
@@ -64,6 +64,7 @@ pub mod protocol_params;
 pub mod txs;
 
 // The items moved out of this file keep their `crate::mapping::` path.
+pub use accounts::{add_account_assets, AssetAggregate};
 pub use amounts::{list_assets, AssetTotals};
 pub use ids::{
     asset_fingerprint, bech32, bech32_calidus, bech32_committee_cold, bech32_committee_hot,
@@ -1688,54 +1689,6 @@ impl serde_json::ser::Formatter for IntegralFormatter {
             None => serde_json::ser::CompactFormatter.write_f64(writer, value),
         }
     }
-}
-
-pub struct AssetAggregate {
-    pub quantity: u128,
-    pub oldest: Option<(u64, usize, TxoIdx)>,
-    pub newest: Option<(u64, usize, TxoIdx)>,
-}
-
-/// Adds the asset quantities of `utxos` to `by_unit`, tracking the chain
-/// position of the oldest and newest utxo holding each asset — Blockfrost
-/// orders account assets by these. The BTreeMap keeps units sorted,
-/// providing the tie-break order for assets sharing a position.
-pub fn add_account_assets(
-    by_unit: &mut BTreeMap<String, AssetAggregate>,
-    utxos: &HashMap<TxoRef, Arc<UtxoValue>>,
-) -> Result<(), StatusCode> {
-    for (txo_ref, cbor) in utxos.iter() {
-        let output = MultiEraOutput::try_from(cbor.as_ref())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        // the stored creation position, so no block is read to locate the tx;
-        // a UTxO no block produced (genesis, AVVM, configured) has none
-        let position = cbor
-            .position()
-            .map(|at| (at.slot, usize::from(at.tx_index), txo_ref.1));
-
-        for ma in output.value().assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let quantity = asset.output_coin().unwrap_or_default() as u128;
-
-                let agg = by_unit.entry(unit).or_insert(AssetAggregate {
-                    quantity: 0,
-                    oldest: None,
-                    newest: None,
-                });
-
-                agg.quantity += quantity;
-
-                if let Some(position) = position {
-                    agg.oldest = Some(agg.oldest.map_or(position, |x| x.min(position)));
-                    agg.newest = Some(agg.newest.map_or(position, |x| x.max(position)));
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 pub enum AddressKind {
