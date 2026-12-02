@@ -50,7 +50,7 @@ fn parse_datum_hash(datum_hash: &str) -> Result<Hash<32>, StatusCode> {
 
 #[cfg(test)]
 pub(super) mod testing {
-    use super::*;
+    pub use crate::test_support::assert_status;
     use crate::test_support::TestApp;
 
     pub fn fixture_app() -> TestApp {
@@ -71,15 +71,5 @@ pub(super) mod testing {
 
     pub fn missing_datum_hash() -> &'static str {
         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 }
