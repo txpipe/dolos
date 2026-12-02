@@ -221,18 +221,20 @@ impl<'a> InputResolver<'a> {
         }
     }
 
-    /// The fee `tx` paid: an invalid tx forfeits its total collateral and a
-    /// later-era tx states its fee. A Byron tx states none, so it paid what
-    /// its inputs carry beyond its outputs, read off the archive and the
-    /// genesis. When pruned history leaves a source output unknown, the
-    /// policy minimum stands in, with a warning.
+    /// The fee `tx` paid: a later-era tx states its fee and an invalid one
+    /// forfeits its total collateral. A Byron tx states no fee, and an
+    /// invalid tx states no total collateral before Babbage and may omit it
+    /// after, so it paid what its inputs (collateral) carry beyond its
+    /// outputs (collateral return), read off the archive and the genesis, as
+    /// the ledger and db-sync count it. When pruned history leaves a source
+    /// output unknown, the policy minimum stands in for a Byron fee and 0 for
+    /// forfeited collateral, with a warning.
     pub fn fee(&mut self, tx: &MultiEraTx<'_>) -> Result<u64, StatusCode> {
-        if !tx.is_valid() {
-            return Ok(tx.total_collateral().unwrap_or_default());
-        }
-
-        if tx.as_byron().is_none() {
-            return Ok(tx.fee_or_compute());
+        if !fee_reads_inputs(tx) {
+            return Ok(match tx.is_valid() {
+                true => tx.fee_or_compute(),
+                false => tx.total_collateral().unwrap_or_default(),
+            });
         }
 
         let paid = dolos_cardano::roll::epochs::consumed_minus_produced(tx, |input| {
@@ -246,18 +248,22 @@ impl<'a> InputResolver<'a> {
         match paid {
             Ok(Some(fee)) => Ok(fee),
             Ok(None) => {
-                tracing::error!(tx = %tx.hash(), "byron tx produces more than it consumes");
+                tracing::error!(tx = %tx.hash(), "tx produces more than it consumes");
                 Err(StatusCode::INTERNAL_SERVER_ERROR)
             }
             Err(Unspendable::Unknown(input)) => {
-                let minimum = tx.fee_or_compute();
+                let stand_in = if tx.is_valid() {
+                    tx.fee_or_compute()
+                } else {
+                    0
+                };
                 tracing::warn!(
                     tx = %tx.hash(),
                     input,
-                    minimum,
-                    "byron tx spends an output neither the archive nor the genesis holds; reporting the minimum fee"
+                    stand_in,
+                    "tx spends an output neither the archive nor the genesis holds; reporting a stand-in fee"
                 );
-                Ok(minimum)
+                Ok(stand_in)
             }
             Err(Unspendable::Failed(status)) => Err(status),
         }
@@ -361,6 +367,13 @@ impl<'a> InputResolver<'a> {
 
         Ok(output)
     }
+}
+
+/// Whether the fee of `tx` is read off the outputs its inputs spend: a Byron
+/// tx states no fee, and an invalid tx without a total collateral forfeits
+/// what its collateral carries beyond its collateral return.
+pub fn fee_reads_inputs(tx: &MultiEraTx<'_>) -> bool {
+    tx.as_byron().is_some() || (!tx.is_valid() && tx.total_collateral().is_none())
 }
 
 /// Call `visit` on every output that the tx touches. A touched output is one
@@ -540,7 +553,6 @@ mod tests {
     fn later_era_fees_need_no_dependencies() {
         use dolos_core::TxoRef;
         use dolos_testing::{synthetic::build_phase2_invalid_tx_cbor, TestAddress};
-        use pallas::{codec::minicbor, ledger::primitives::conway};
 
         let store = InputTxMap::new();
         let mut resolver = InputResolver::new(&store);
@@ -557,13 +569,46 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Conway, &raw).unwrap();
         assert_ne!(tx.fee_or_compute(), 500_000);
         assert_eq!(resolver.fee(&tx).unwrap(), 500_000);
+        assert_eq!(resolver.decodes(), 0);
+    }
 
+    /// An invalid tx without a total collateral, as every Alonzo one, forfeits
+    /// what its collateral carries beyond its collateral return; 0 stands in
+    /// when the archive no longer holds the collateral's source.
+    #[test]
+    fn invalid_fees_without_total_collateral_are_collateral_minus_return() {
+        use dolos_core::TxoRef;
+        use dolos_testing::{synthetic::build_phase2_invalid_tx_cbor, TestAddress};
+        use pallas::{codec::minicbor, ledger::primitives::conway};
+
+        let vectors = vectors();
+        let source = MultiEraTx::decode_for_era(Era::Conway, &vectors.tx_cbor).unwrap();
+        let collateral = source.outputs()[0].value().coin();
+        assert!(collateral > 300_000);
+
+        let raw = build_phase2_invalid_tx_cbor(
+            TxoRef([1; 32].into(), 0),
+            TxoRef(source.hash(), 0),
+            TestAddress::Alice,
+            collateral - 300_000,
+        );
         let mut tx: conway::Tx<'_> = minicbor::decode(&raw).unwrap();
         tx.transaction_body.total_collateral = None;
         let raw = minicbor::to_vec(tx).unwrap();
         let tx = MultiEraTx::decode_for_era(Era::Conway, &raw).unwrap();
+        assert!(fee_reads_inputs(&tx));
+
+        let store = InputTxMap::from([(
+            source.hash(),
+            Some((dep_cbor(&vectors), UtxoPosition::new(1, 0))),
+        )]);
+        let mut resolver = InputResolver::new(&store);
+        assert_eq!(resolver.fee(&tx).unwrap(), 300_000);
+        assert_eq!(resolver.decodes(), 1);
+
+        let pruned = InputTxMap::from([(source.hash(), None)]);
+        let mut resolver = InputResolver::new(&pruned);
         assert_eq!(resolver.fee(&tx).unwrap(), 0);
-        assert_eq!(resolver.decodes(), 0);
     }
 
     #[tokio::test]

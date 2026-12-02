@@ -12,7 +12,7 @@ use itertools::Itertools as _;
 use pallas::{
     codec::minicbor,
     crypto::hash::{Hash, Hasher},
-    ledger::traverse::{Era, MultiEraBlock, MultiEraHeader, MultiEraTx},
+    ledger::traverse::{MultiEraBlock, MultiEraHeader, MultiEraTx},
 };
 
 use super::{bech32_pool, collated, IntoModel};
@@ -43,10 +43,6 @@ impl<'a> BlockModelBuilder<'a> {
             genesis_delegates: None,
             fees: None,
         })
-    }
-
-    pub fn era(&self) -> Era {
-        self.block.era()
     }
 
     pub fn txs(&self) -> Vec<MultiEraTx<'_>> {

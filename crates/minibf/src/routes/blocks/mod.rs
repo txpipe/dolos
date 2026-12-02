@@ -4,11 +4,11 @@ use dolos_cardano::ChainSummary;
 use dolos_core::{ArchiveStore, BlockBody, ChainPoint, Domain};
 use futures::future::try_join_all;
 use itertools::{Either, Itertools as _};
-use pallas::ledger::traverse::{Era, MultiEraBlock};
+use pallas::ledger::traverse::MultiEraBlock;
 
 use crate::{
     error::Error,
-    inputs::InputDeps,
+    inputs::{fee_reads_inputs, InputDeps},
     mapping::IntoModel,
     pagination::{Order, Pagination, PaginationParameters},
     Facade,
@@ -229,9 +229,10 @@ fn tip_block<D: Domain>(domain: &Facade<D>) -> Result<BlockBody, StatusCode> {
     Ok(tip)
 }
 
-/// The txs whose outputs the Byron txs of `bodies` spend, in one batched read,
-/// which every block model of a page resolves its paid fees against. Later
-/// eras state their fees and add nothing to it.
+/// The txs whose outputs the Byron txs of `bodies` spend, and the invalid txs
+/// that state no total collateral, in one batched read, which every block
+/// model of a page resolves its paid fees against. The other txs state their
+/// fees and add nothing to it.
 async fn fee_deps<D>(domain: &Facade<D>, bodies: &[BlockBody]) -> Result<InputDeps, StatusCode>
 where
     D: Domain + Clone + Send + Sync + 'static,
@@ -241,14 +242,13 @@ where
     for body in bodies {
         let block = MultiEraBlock::decode(body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        if block.era() == Era::Byron {
-            required.extend(
-                block
-                    .txs()
-                    .iter()
-                    .flat_map(|tx| tx.consumes().into_iter().map(|input| *input.hash())),
-            );
-        }
+        required.extend(
+            block
+                .txs()
+                .iter()
+                .filter(|tx| fee_reads_inputs(tx))
+                .flat_map(|tx| tx.consumes().into_iter().map(|input| *input.hash())),
+        );
     }
 
     let mut deps = InputDeps::default();
@@ -273,7 +273,7 @@ where
 }
 
 /// The models of a page of blocks, in order, over one read of the txs their
-/// Byron inputs spend.
+/// fees are read off.
 async fn build_block_models<D>(
     domain: &Facade<D>,
     bodies: &[BlockBody],
@@ -305,7 +305,7 @@ where
     let block = MultiEraBlock::decode(body).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut builder = BlockModelBuilder::new(body)?;
 
-    if builder.era() == Era::Byron {
+    if builder.txs().iter().any(fee_reads_inputs) {
         let mut resolver = deps.resolver().with_genesis(domain.genesis());
         builder = builder.with_resolved_fees(&mut resolver)?;
     }
@@ -589,6 +589,7 @@ mod testing {
 #[cfg(test)]
 mod tests {
     use super::{testing::*, *};
+    use pallas::ledger::traverse::Era;
 
     /// A block the archive no longer holds, as after a prune or a rollback
     /// since the request read it, is refused at its slot, not searched for
@@ -794,6 +795,22 @@ mod tests {
         let (status, _) = app.get_bytes(&format!("/blocks/{first}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(facade.inner.tx_lookups(), 0);
+    }
+
+    /// An invalid tx without a total collateral forfeits what its
+    /// collateral carries beyond its collateral return, so the block's fees
+    /// add up with the epoch's.
+    #[tokio::test]
+    async fn invalid_tx_without_total_collateral_adds_its_collateral_to_block_fees() {
+        let (mut blocks, _) =
+            crate::test_support::invalid_tx_without_total_collateral(170_000, 5_000_000, 4_200_000);
+        let raw = blocks.pop().unwrap();
+        let block = MultiEraBlock::decode(&raw).unwrap();
+        assert_eq!(block.txs()[1].total_collateral(), None);
+
+        let model = byron_model(blocks, raw).await;
+        assert_eq!(model.tx_count, 2);
+        assert_eq!(model.fees, Some((170_000 + 800_000).to_string()));
     }
 
     #[tokio::test]

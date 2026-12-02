@@ -1395,3 +1395,89 @@ pub fn byron_app(blocks: Vec<dolos_core::BlockBody>) -> TestApp {
         writer.commit().unwrap();
     })
 }
+
+/// A Conway funding block whose one tx has an output of `collateral` lovelace,
+/// and a block after it holding a valid tx that states a fee of `stated` and
+/// a phase-2-invalid tx that puts that output up as collateral, returns
+/// `collateral_return` of it and states no total collateral. Returns the two
+/// blocks and the invalid tx's hash.
+pub fn invalid_tx_without_total_collateral(
+    stated: u64,
+    collateral: u64,
+    collateral_return: u64,
+) -> (Vec<dolos_core::BlockBody>, dolos_core::TxHash) {
+    use dolos_testing::{blocks::make_conway_block_with_txs_at, TestAddress};
+    use pallas::{
+        codec::utils::{Bytes, KeepRaw, NonEmptySet, Set},
+        ledger::primitives::{
+            conway::{PostAlonzoTransactionOutput, TransactionBody, TransactionOutput, Value},
+            TransactionInput,
+        },
+    };
+
+    let output = |amount| {
+        TransactionOutput::PostAlonzo(KeepRaw::from(PostAlonzoTransactionOutput {
+            address: Bytes::from(TestAddress::Alice.to_bytes()),
+            value: Value::Coin(amount),
+            datum_option: None,
+            script_ref: None,
+        }))
+    };
+
+    let body = |fee, outputs| TransactionBody {
+        inputs: Set::from(vec![]),
+        outputs,
+        fee,
+        ttl: None,
+        certificates: None,
+        withdrawals: None,
+        auxiliary_data_hash: None,
+        validity_interval_start: None,
+        mint: None,
+        script_data_hash: None,
+        collateral: None,
+        required_signers: None,
+        network_id: None,
+        collateral_return: None,
+        total_collateral: None,
+        reference_inputs: None,
+        voting_procedures: None,
+        proposal_procedures: None,
+        treasury_value: None,
+        donation: None,
+    };
+
+    let (_, funding) = make_conway_block_with_txs_at(
+        100,
+        100,
+        None,
+        vec![(body(0, vec![output(collateral)]), true)],
+        None,
+    );
+    let source = MultiEraBlock::decode(&funding).unwrap().txs()[0].hash();
+
+    let mut invalid = body(200_000, vec![output(1_000_000)]);
+    invalid.inputs = Set::from(vec![TransactionInput {
+        transaction_id: [0x77; 32].into(),
+        index: 0,
+    }]);
+    invalid.collateral = Some(
+        NonEmptySet::try_from(vec![TransactionInput {
+            transaction_id: source,
+            index: 0,
+        }])
+        .unwrap(),
+    );
+    invalid.collateral_return = Some(output(collateral_return));
+
+    let (_, raw) = make_conway_block_with_txs_at(
+        101,
+        101,
+        None,
+        vec![(body(stated, vec![]), true), (invalid, false)],
+        None,
+    );
+    let hash = MultiEraBlock::decode(&raw).unwrap().txs()[1].hash();
+
+    (vec![(*funding).clone(), (*raw).clone()], hash)
+}
