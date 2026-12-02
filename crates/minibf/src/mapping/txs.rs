@@ -380,6 +380,12 @@ impl<'a> TxModelBuilder<'a> {
         Option<AccountState>: From<D::Entity>,
         Option<DRepState>: From<D::Entity>,
     {
+        // a phase-2-invalid tx takes no deposit
+        if self.applied_tx()?.is_none() {
+            self.deposit = Some(0);
+            return Ok(());
+        }
+
         let pparms = self.pparams_or_500()?;
 
         let key_deposit = pparms.key_deposit().unwrap_or_default() as i64;
@@ -442,6 +448,15 @@ impl<'a> TxModelBuilder<'a> {
             .clone();
 
         Ok(tx)
+    }
+
+    /// The tx when the ledger applied its body. A phase-2-invalid tx only
+    /// forfeits its collateral, so, as in db-sync, none of its withdrawals,
+    /// certificates, mints, redeemers, metadata or required signers took
+    /// effect.
+    fn applied_tx(&self) -> Result<Option<MultiEraTx<'_>>, StatusCode> {
+        let tx = self.tx()?;
+        Ok(tx.is_valid().then_some(tx))
     }
 
     fn chain_or_500(&self) -> Result<&ChainSummary, StatusCode> {
@@ -535,8 +550,18 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
     fn into_model(self) -> Result<TxContentUtxo, StatusCode> {
         let tx = self.tx()?;
 
-        let mut reference: Vec<_> = tx
-            .reference_inputs()
+        // a phase-2-invalid tx spends its collateral and produces its
+        // collateral return; db-sync lists them as its regular inputs and
+        // outputs, and no reference or collateral ones
+        let applied = tx.is_valid();
+
+        let reference = if applied {
+            tx.reference_inputs()
+        } else {
+            vec![]
+        };
+
+        let mut reference: Vec<_> = reference
             .into_iter()
             .map(|i| self.new_input_builder(i, false, true))
             .map(|b| b.into_model())
@@ -545,7 +570,7 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
         reference.sort_by_key(|i| (i.tx_hash.clone(), i.output_index));
 
         let mut inputs: Vec<_> = tx
-            .inputs()
+            .consumes()
             .into_iter()
             .map(|i| self.new_input_builder(i, false, false))
             .map(|b| b.into_model())
@@ -553,8 +578,9 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
 
         inputs.sort_by_key(|i| (i.tx_hash.clone(), i.output_index));
 
-        let mut collateral_inputs: Vec<_> = tx
-            .collateral()
+        let collateral = if applied { tx.collateral() } else { vec![] };
+
+        let mut collateral_inputs: Vec<_> = collateral
             .into_iter()
             .map(|i| self.new_input_builder(i, true, false))
             .map(|b| b.into_model())
@@ -569,9 +595,8 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
             .collect();
 
         let outputs: Vec<_> = tx
-            .outputs()
+            .produces()
             .into_iter()
-            .enumerate()
             .map(|(i, o)| UtxoOutputModelBuilder::from_output(tx.hash(), i as u32, o))
             .map(|b| {
                 let builder = if let Some(consumed_by) = self.consumed_deps.get(&b.txo_ref()) {
@@ -583,8 +608,13 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
             })
             .try_collect()?;
 
-        let collateral_outputs: Vec<_> = tx
-            .collateral_return()
+        let collateral_return = if applied {
+            tx.collateral_return()
+        } else {
+            None
+        };
+
+        let collateral_outputs: Vec<_> = collateral_return
             .into_iter()
             .enumerate()
             .map(|(i, o)| {
@@ -654,8 +684,10 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
         let tx = self.tx()?;
         let block = &self.block;
         let order = self.order;
-        let txin = tx.inputs();
+        let txin = tx.consumes();
         let txouts = tx.produces();
+        // a phase-2-invalid tx applies none of its body
+        let applied = |count: usize| if tx.is_valid() { count } else { 0 };
         let chain = self.chain_or_500()?;
 
         let block_time = chain.slot_time(block.slot());
@@ -687,20 +719,18 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
             invalid_before: tx.validity_start().map(|v| v.to_string()),
             invalid_hereafter: tx.ttl().map(|v| v.to_string()),
             utxo_count: try_into_or_500!(txin.len() + txouts.len()),
-            redeemer_count: try_into_or_500!(if tx.is_valid() {
-                tx.redeemers().len()
-            } else {
-                0
-            }),
+            redeemer_count: try_into_or_500!(applied(tx.redeemers().len())),
             valid_contract: tx.is_valid(),
             block_time: try_into_or_500!(block_time),
-            withdrawal_count: tx.withdrawals().collect::<Vec<_>>().len() as i32,
-            mir_cert_count: count_certs!(tx, "alonzo", MoveInstantaneousRewardsCert) as i32,
-            delegation_count: count_certs!(tx, StakeDelegation) as i32,
-            stake_cert_count: count_certs!(tx, StakeRegistration) as i32,
-            pool_update_count: count_certs!(tx, PoolRegistration) as i32,
-            pool_retire_count: count_certs!(tx, PoolRetirement) as i32,
-            asset_mint_or_burn_count: tx.mints().iter().flat_map(|x| x.assets()).count() as i32,
+            withdrawal_count: applied(tx.withdrawals().collect::<Vec<_>>().len()) as i32,
+            mir_cert_count: applied(count_certs!(tx, "alonzo", MoveInstantaneousRewardsCert))
+                as i32,
+            delegation_count: applied(count_certs!(tx, StakeDelegation)) as i32,
+            stake_cert_count: applied(count_certs!(tx, StakeRegistration)) as i32,
+            pool_update_count: applied(count_certs!(tx, PoolRegistration)) as i32,
+            pool_retire_count: applied(count_certs!(tx, PoolRetirement)) as i32,
+            asset_mint_or_burn_count: applied(tx.mints().iter().flat_map(|x| x.assets()).count())
+                as i32,
             deposit: self.deposit.unwrap_or_default().to_string(),
             treasury_donation,
         };
@@ -785,7 +815,9 @@ impl IntoModel<Vec<TxMetadataJsonInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxMetadataJsonInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
         let metadata = tx.metadata();
 
         let entries: Vec<_> = metadata.collect();
@@ -806,7 +838,9 @@ impl IntoModel<Vec<TxContentMetadataCborInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentMetadataCborInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
         let metadata = tx.metadata();
 
         let entries: Vec<_> = metadata.collect();
@@ -914,7 +948,9 @@ impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentRedeemersInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
         let redeemers = tx.redeemers();
 
         let pparms = self.pparams_or_500()?;
@@ -937,7 +973,9 @@ impl IntoModel<Vec<TxContentWithdrawalsInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentWithdrawalsInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
         let withdrawals = tx.withdrawals();
         let withdrawals: Vec<_> = withdrawals.collect();
 
@@ -963,7 +1001,9 @@ impl IntoModel<Vec<TxContentRequiredSignersInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentRequiredSignersInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
         let signers = tx.required_signers();
 
         let items = signers
@@ -1010,7 +1050,9 @@ impl IntoModel<Vec<TxContentDelegationsInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentDelegationsInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
 
         let certs = tx.certs();
 
@@ -1105,7 +1147,9 @@ impl IntoModel<Vec<TxContentMirsInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentMirsInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
 
         let network = self.network.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -1124,7 +1168,9 @@ impl IntoModel<Vec<TxContentPoolRetiresInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentPoolRetiresInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
 
         let alonzo = match_certs!(tx, "alonzo", PoolRetirement)
             .filter_map(|(index, cert)| {
@@ -1349,7 +1395,9 @@ impl IntoModel<Vec<TxContentPoolCertsInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentPoolCertsInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
 
         let network = self.network.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
         let chain = self
@@ -1478,7 +1526,9 @@ impl IntoModel<Vec<TxContentStakeAddrInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
     fn into_model(self) -> Result<Vec<TxContentStakeAddrInner>, StatusCode> {
-        let tx = self.tx()?;
+        let Some(tx) = self.applied_tx()? else {
+            return Ok(vec![]);
+        };
 
         let network = self.network.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
