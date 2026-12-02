@@ -163,8 +163,12 @@ impl BlockVisitor for EpochStateVisitor {
         self.stats_delta.as_mut().unwrap().block_fees += fees;
         self.stats_delta.as_mut().unwrap().tx_count += 1;
 
-        if let Some(donation) = pallas_extras::tx_treasury_donation(tx) {
-            self.stats_delta.as_mut().unwrap().treasury_donations += donation;
+        // A phase-2-invalid tx only forfeits its collateral: the ledger moves
+        // its donation to the treasury under `IsValid = True` alone.
+        if tx.is_valid() {
+            if let Some(donation) = pallas_extras::tx_treasury_donation(tx) {
+                self.stats_delta.as_mut().unwrap().treasury_donations += donation;
+            }
         }
 
         Ok(())
