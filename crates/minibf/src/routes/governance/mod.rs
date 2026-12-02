@@ -421,6 +421,7 @@ fn collect_block_rows<T>(
 pub(super) mod testing {
     use super::*;
     pub use crate::test_support::assert_status;
+    pub use crate::test_support::empty_update;
     use crate::test_support::TestApp;
     use bech32::{Bech32, Hrp};
     use blockfrost_openapi::models::drep::Drep as DrepModel;
@@ -665,41 +666,6 @@ pub(super) mod testing {
     /// A pool that votes once, in the last block of [`resolved_votes_cfg`].
     pub fn late_spo_voter() -> Voter {
         Voter::StakePoolKey([0x98u8; 28].into())
-    }
-
-    pub fn empty_update() -> ProtocolParamUpdate {
-        ProtocolParamUpdate {
-            minfee_a: None,
-            minfee_b: None,
-            max_block_body_size: None,
-            max_transaction_size: None,
-            max_block_header_size: None,
-            key_deposit: None,
-            pool_deposit: None,
-            maximum_epoch: None,
-            desired_number_of_stake_pools: None,
-            pool_pledge_influence: None,
-            expansion_rate: None,
-            treasury_growth_rate: None,
-            min_pool_cost: None,
-            ada_per_utxo_byte: None,
-            cost_models_for_script_languages: None,
-            execution_costs: None,
-            max_tx_ex_units: None,
-            max_block_ex_units: None,
-            max_value_size: None,
-            collateral_percentage: None,
-            max_collateral_inputs: None,
-            pool_voting_thresholds: None,
-            drep_voting_thresholds: None,
-            min_committee_size: None,
-            committee_term_limit: None,
-            governance_action_validity_period: None,
-            governance_action_deposit: None,
-            drep_deposit: None,
-            drep_inactivity_period: None,
-            minfee_refscript_cost_per_byte: None,
-        }
     }
 
     /// Block 0 proposes two info actions, a treasury withdrawal and a

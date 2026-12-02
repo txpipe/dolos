@@ -40,7 +40,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::txs::testing::*;
+    use crate::routes::{pools::testing::register, txs::testing::*};
     use crate::test_support::{TestApp, TestFault};
 
     #[tokio::test]
@@ -189,25 +189,6 @@ mod tests {
             .unwrap()
             .pool_deposit()
             .unwrap() as i64
-    }
-
-    fn register(operator: [u8; 28]) -> pallas::ledger::primitives::conway::Certificate {
-        use pallas::ledger::primitives::{conway::Certificate, Bytes, RationalNumber, Set};
-
-        Certificate::PoolRegistration {
-            operator: operator.into(),
-            vrf_keyhash: [1u8; 32].into(),
-            pledge: 0,
-            cost: 0,
-            margin: RationalNumber {
-                numerator: 0,
-                denominator: 1,
-            },
-            reward_account: Bytes::from([&[0xe0][..], &[0x21; 28][..]].concat()),
-            pool_owners: Set::from(vec![[2u8; 28].into()]),
-            relays: vec![],
-            pool_metadata: None,
-        }
     }
 
     /// A pool the Shelley genesis stakes is registered before any block, so
