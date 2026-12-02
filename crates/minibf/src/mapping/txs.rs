@@ -517,8 +517,10 @@ impl<'a> TxModelBuilder<'a> {
     where
         'b: 'c,
     {
+        // `produces_at`, not `output_at`: a phase-2-invalid source tx produced
+        // only its collateral return, at index `outputs.len()`
         let tx = self.deps.get(input.hash());
-        let as_output = tx.and_then(|tx| tx.output_at(input.index() as usize));
+        let as_output = tx.and_then(|tx| tx.produces_at(input.index() as usize));
 
         UtxoInputModelBuilder {
             input,
@@ -848,10 +850,7 @@ impl TxModelBuilder<'_> {
 
         let source = self.deps.get(tx_hash)?;
 
-        let outputs = source.outputs();
-        let output = outputs.get(index)?;
-
-        Some(output.clone())
+        source.produces_at(index)
     }
 
     fn find_redeemer_script(
@@ -1491,5 +1490,66 @@ impl IntoModel<Vec<TxContentStakeAddrInner>> for TxModelBuilder<'_> {
             .try_collect()?;
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dolos_testing::{
+        synthetic::{build_phase2_invalid_tx_cbor, build_synthetic_blocks, SyntheticBlockConfig},
+        TestAddress,
+    };
+
+    use super::*;
+
+    /// A tx that spends the collateral return of a phase-2-invalid tx lists
+    /// that input with the address and amount the return holds.
+    #[test]
+    fn utxos_resolve_a_spent_collateral_return() {
+        let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
+            block_count: 1,
+            txs_per_block: 2,
+            ..Default::default()
+        });
+        let raw = blocks.first().expect("missing synthetic block");
+
+        let block = MultiEraBlock::decode(raw).expect("failed to decode block");
+        let txs = block.txs();
+        let spender = txs.get(1).expect("fixture needs a second tx");
+        let inputs = spender.consumes();
+        let input = inputs.first().expect("spender must consume");
+
+        // The source has no regular outputs, so its collateral return sits at
+        // index 0, the index the spender's input names.
+        assert_eq!(input.index(), 0);
+
+        let source = build_phase2_invalid_tx_cbor(
+            TxoRef([1u8; 32].into(), 0),
+            TxoRef([2u8; 32].into(), 16),
+            TestAddress::Alice,
+            1_500_000,
+        );
+        let source = EraCbor(Era::Conway.into(), source);
+
+        let mut builder = TxModelBuilder::new(raw, 1).expect("builder");
+        builder.load_dep(*input.hash(), &source).expect("load dep");
+
+        let utxos: TxContentUtxo = builder.into_model().expect("utxos");
+
+        let spent = utxos
+            .inputs
+            .iter()
+            .find(|x| x.tx_hash == input.hash().to_string() && x.output_index == 0)
+            .expect("the spent collateral return is listed");
+
+        assert_eq!(spent.address, TestAddress::Alice.as_str());
+
+        let lovelace: Vec<_> = spent
+            .amount
+            .iter()
+            .filter(|x| x.unit == "lovelace")
+            .map(|x| x.quantity.as_str())
+            .collect();
+        assert_eq!(lovelace, vec!["1500000"]);
     }
 }
