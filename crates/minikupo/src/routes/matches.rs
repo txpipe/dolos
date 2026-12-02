@@ -409,11 +409,12 @@ async fn refs_for_output_ref_pattern<D: Domain>(
 
             let era = Era::try_from(era).map_err(|_| MatchError::Internal)?;
             let tx = MultiEraTx::decode_for_era(era, &cbor).map_err(|_| MatchError::Internal)?;
-            let mut refs = UtxoSet::new();
-            for (index, _) in tx.outputs().iter().enumerate() {
-                refs.insert(TxoRef(tx_hash, index as u32));
-            }
-            refs
+            // The outputs the tx produced: its regular outputs when valid, its
+            // collateral return (at index `outputs.len()`) when phase-2-invalid.
+            tx.produces()
+                .into_iter()
+                .map(|(index, _)| TxoRef(tx_hash, index as u32))
+                .collect()
         }
     };
 
@@ -899,6 +900,8 @@ mod tests {
     use serde::Deserialize;
     use serde_json::{json, Value};
 
+    use dolos_testing::TestAddress;
+
     use super::{refs_for_asset_pattern, select_candidates, Candidate};
     use crate::{
         patterns,
@@ -1017,6 +1020,149 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].transaction_id, app.vectors().tx_hash);
         assert_eq!(items[0].output_index, 0);
+    }
+
+    /// Append a block to `app`'s chain holding a phase-2-invalid tx with two
+    /// regular outputs and a collateral return of 1 ADA, then a valid tx with
+    /// one regular output that declares a collateral return as well. Returns
+    /// the invalid and the valid tx hash.
+    fn append_collateral_return_block(app: &TestApp) -> (String, String) {
+        use dolos_core::import::ImportExt as _;
+        use dolos_testing::blocks::make_conway_block_with_txs_at;
+        use pallas::codec::utils::{KeepRaw, NonEmptySet, Set};
+        use pallas::crypto::hash::Hash;
+        use pallas::ledger::primitives::conway::{
+            PostAlonzoTransactionOutput, TransactionBody, TransactionInput, TransactionOutput,
+            Value,
+        };
+        use pallas::ledger::traverse::ComputeHash as _;
+
+        let output = |address: TestAddress, coins: u64| {
+            TransactionOutput::PostAlonzo(KeepRaw::from(PostAlonzoTransactionOutput {
+                address: address.to_bytes().into(),
+                value: Value::Coin(coins),
+                datum_option: None,
+                script_ref: None,
+            }))
+        };
+
+        let input = |tx_hash: &str| TransactionInput {
+            transaction_id: tx_hash.parse::<Hash<32>>().unwrap(),
+            index: 0,
+        };
+
+        let body = |spent: TransactionInput, outputs: Vec<TransactionOutput<'static>>| {
+            TransactionBody {
+                inputs: Set::from(vec![spent.clone()]),
+                outputs,
+                fee: 200_000,
+                ttl: None,
+                certificates: None,
+                withdrawals: None,
+                auxiliary_data_hash: None,
+                validity_interval_start: None,
+                mint: None,
+                script_data_hash: None,
+                collateral: NonEmptySet::from_vec(vec![spent]),
+                required_signers: None,
+                network_id: None,
+                // the spent synthetic output holds `MIN_UTXO_AMOUNT`; the return
+                // gives back all of it but the total collateral
+                collateral_return: Some(output(TestAddress::Carol, 1_000_000)),
+                total_collateral: Some(dolos_testing::MIN_UTXO_AMOUNT - 1_000_000),
+                reference_inputs: None,
+                voting_procedures: None,
+                proposal_procedures: None,
+                treasury_value: None,
+                donation: None,
+            }
+        };
+
+        let first_block = &app.vectors().blocks[0];
+        let invalid = body(
+            input(&first_block.tx_hashes[0]),
+            vec![
+                output(TestAddress::Alice, 3_000_000),
+                output(TestAddress::Bob, 4_000_000),
+            ],
+        );
+        let valid = body(
+            input(&first_block.tx_hashes[1]),
+            vec![output(TestAddress::Dave, 5_000_000)],
+        );
+        let hashes = (
+            invalid.compute_hash().to_string(),
+            valid.compute_hash().to_string(),
+        );
+
+        let tip = app.vectors().blocks.last().unwrap();
+        let (_, raw) = make_conway_block_with_txs_at(
+            tip.slot + 10,
+            tip.block_number + 1,
+            Some(tip.block_hash.parse().unwrap()),
+            vec![(invalid, false), (valid, true)],
+            None,
+        );
+        app.domain()
+            .import_blocks(vec![raw])
+            .expect("failed to import the collateral return block");
+
+        hashes
+    }
+
+    async fn get_matches(app: &TestApp, path: &str) -> Vec<MatchResponseTest> {
+        let (status, bytes) = app.get_bytes(path).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "unexpected status {status} with body: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        serde_json::from_slice(&bytes).expect("failed to parse matches response")
+    }
+
+    #[tokio::test]
+    async fn matches_any_output_of_an_invalid_tx_is_its_collateral_return() {
+        let app = TestApp::new();
+        let (invalid, _) = append_collateral_return_block(&app);
+
+        let items = get_matches(&app, &format!("/matches/*@{invalid}")).await;
+
+        // the regular outputs (0, 1) were never produced; the collateral
+        // return sits after them, at index 2.
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].transaction_id, invalid);
+        assert_eq!(items[0].output_index, 2);
+        assert_eq!(items[0].transaction_index, 0);
+        assert_eq!(items[0].address, TestAddress::Carol.as_str());
+        assert_eq!(items[0].value.coins, 1_000_000);
+
+        let items = get_matches(&app, &format!("/matches/2@{invalid}")).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].output_index, 2);
+
+        for index in [0, 1] {
+            let items = get_matches(&app, &format!("/matches/{index}@{invalid}")).await;
+            assert!(items.is_empty(), "output {index} of an invalid tx matched");
+        }
+    }
+
+    #[tokio::test]
+    async fn matches_any_output_of_a_valid_tx_leaves_out_its_collateral_return() {
+        let app = TestApp::new();
+        let (_, valid) = append_collateral_return_block(&app);
+
+        let items = get_matches(&app, &format!("/matches/*@{valid}")).await;
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].transaction_id, valid);
+        assert_eq!(items[0].output_index, 0);
+        assert_eq!(items[0].transaction_index, 1);
+        assert_eq!(items[0].address, TestAddress::Dave.as_str());
+
+        let items = get_matches(&app, &format!("/matches/1@{valid}")).await;
+        assert!(items.is_empty());
     }
 
     #[tokio::test]
