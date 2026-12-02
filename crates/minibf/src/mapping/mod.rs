@@ -3,7 +3,6 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use pallas::{
-    codec::tree::fold_tree,
     crypto::hash::Hasher,
     ledger::primitives::{alonzo, conway::RedeemerTag, ExUnitPrices, ExUnits, PlutusData},
 };
@@ -50,6 +49,7 @@ pub use ids::{
     bech32_drep, bech32_gov_action, bech32_pool, parse_committee_id, parse_gov_action_id,
     stake_cred_to_address, vkey_to_stake_address, CommitteeCredentialRole, DREP_HRP,
 };
+pub use metadata::metadatum_to_json;
 pub use utxos::UtxoOutputModelBuilder;
 
 macro_rules! try_into_or_500 {
@@ -1538,56 +1538,6 @@ fn write_integral_as_int(value: &mut serde_json::Value) {
     }
 }
 
-/// Converts a metadatum to JSON.
-pub fn metadatum_to_json(metadatum: &alonzo::Metadatum) -> serde_json::Value {
-    fold_tree(
-        metadatum,
-        |node, children: Vec<serde_json::Value>| match node {
-            alonzo::Metadatum::Int(x) => serde_json::Number::from_i128(i128::from(*x))
-                .map(serde_json::Value::Number)
-                .unwrap_or_else(|| serde_json::Value::String(x.to_string())),
-            alonzo::Metadatum::Text(x) => serde_json::Value::String(x.clone()),
-            alonzo::Metadatum::Bytes(x) => {
-                serde_json::Value::String(format!("0x{}", hex::encode(x.as_slice())))
-            }
-            alonzo::Metadatum::Array(_) => serde_json::Value::Array(children),
-            alonzo::Metadatum::Map(_) => {
-                let mut fields = serde_json::Map::new();
-                let mut children = children.into_iter();
-
-                // children alternate key and value
-                while let (Some(key), Some(value)) = (children.next(), children.next()) {
-                    let key = match key {
-                        serde_json::Value::String(key) => key,
-                        serde_json::Value::Number(key) => key.to_string(),
-                        // a structured key becomes the word `array` or `map`
-                        other => {
-                            let word = if other.is_array() { "array" } else { "map" };
-                            direct_json::drop_value(other);
-                            word.to_string()
-                        }
-                    };
-
-                    // a repeated key keeps its last value
-                    if let Some(replaced) = fields.insert(key, value) {
-                        direct_json::drop_value(replaced);
-                    }
-                }
-
-                serde_json::Value::Object(fields)
-            }
-        },
-    )
-}
-
-impl IntoModel<serde_json::Value> for alonzo::Metadatum {
-    type SortKey = ();
-
-    fn into_model(self) -> Result<serde_json::Value, StatusCode> {
-        Ok(metadatum_to_json(&self))
-    }
-}
-
 /// The redeemer-to-script matching lives in `dolos_cardano::pallas_extras`:
 /// the archive indexer uses it at index time, and this crate uses it at
 /// query time.
@@ -1806,7 +1756,6 @@ impl IntoModel<HashMap<String, serde_json::Value>> for PlutusDataWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{mixed_metadatum, nested_metadatum};
 
     /// Integral floats lose their fraction; fractional floats, integers, huge
     /// floats and the rest of the tree stay as they were.
@@ -1833,40 +1782,6 @@ mod tests {
             serde_json::to_string(&value).unwrap(),
             r#"{"fifteen":15,"fraction":0.0577,"huge":1e+300,"integer":42,"negative":-3,"negative_zero":0,"nested":{"list":[1,0.5,null,true]},"past_exact":1.8446744073709552e+19,"past_i64":18446744073709551615,"text":"15.0","tiny":0.0000721,"zero":0}"#
         );
-    }
-
-    /// The JSON of a metadatum with every variant, structured and duplicate
-    /// keys, and an integer outside the `i64` range.
-    #[test]
-    fn metadatum_json_keeps_its_output() {
-        let json: serde_json::Value = mixed_metadatum().into_model().unwrap();
-
-        assert_eq!(
-            serde_json::to_string(&json).unwrap(),
-            r#"{"-18446744073709551616":"huge key","0x6e616d65":"-18446744073709551616","0xff00":"0xff00","7":{"y":[],"z":-3},"a":[1,"x","0x6f6b"],"array":"array key","b":"second","map":"map key"}"#
-        );
-    }
-
-    /// The converter frees what it does not keep: the JSON of a structured key
-    /// and the value that a repeated key replaces. Both hold many nesting
-    /// levels here.
-    #[test]
-    fn metadatum_json_frees_the_parts_it_drops() {
-        use pallas::codec::utils::KeyValuePairs;
-
-        let text = |x: &str| alonzo::Metadatum::Text(x.to_string());
-        let int = |x: i64| alonzo::Metadatum::Int(x.into());
-        let metadatum = alonzo::Metadatum::Map(KeyValuePairs::Def(vec![
-            (nested_metadatum(100_000), int(1)),
-            (text("a"), nested_metadatum(100_000)),
-            (text("a"), int(2)),
-        ]));
-
-        let json = metadatum_to_json(&metadatum);
-        assert_eq!(json, serde_json::json!({"array": 1, "a": 2}));
-
-        // pallas frees the metadatum itself, which is outside this test
-        std::mem::forget(metadatum);
     }
 
     #[test]
