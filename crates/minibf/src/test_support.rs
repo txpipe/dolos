@@ -37,7 +37,7 @@ use tower::util::ServiceExt;
 use dolos_core::telemetry::requests::{Family, RequestMetrics};
 use dolos_testing::metrics::MetricsRecorder;
 
-use crate::{build_router_with_metrics, metrics, Facade};
+use crate::{metrics, router::build_router_with_metrics, Facade};
 
 pub use dolos_testing::faults::TestFault;
 
