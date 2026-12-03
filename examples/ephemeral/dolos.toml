@@ -13,5 +13,5 @@ type = "ephemeral"
 [storage.cache]
 enabled = false
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"

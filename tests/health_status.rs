@@ -121,7 +121,7 @@ fn synced_node(tables: &str) -> Node {
 )]
 fn a_daemon_with_no_serve_section_keeps_the_status_file_under_its_lock() {
     let node = synced_node("");
-    assert!(node.config.serve.minibf.is_none() && node.config.serve.grpc.is_none());
+    assert!(node.config.serve.blockfrost.is_none() && node.config.serve.grpc.is_none());
 
     let status_path = node.config.status_path();
     let lock_path = node.config.status_lock_path();
@@ -220,7 +220,7 @@ fn a_daemon_that_follows_its_upstream_reports_both_tips_and_holds_its_advance() 
 fn serve_keeps_the_status_file_with_no_sync() {
     let port = free_port();
     let node = synced_node(&format!(
-        "[serve.minibf]\nlisten_address = \"127.0.0.1:{port}\"\n"
+        "[serve.blockfrost]\nlisten_address = \"127.0.0.1:{port}\"\n"
     ));
 
     let mut serve = spawn(&node, "serve");
@@ -684,7 +684,7 @@ fn health_runs_beside_a_daemon_that_holds_the_stores() {
 fn the_port_check_connects_to_each_enabled_api() {
     let port = free_port();
     let node = synced_node(&format!(
-        "[serve.minibf]\nlisten_address = \"0.0.0.0:{port}\"\n"
+        "[serve.blockfrost]\nlisten_address = \"0.0.0.0:{port}\"\n"
     ));
 
     let mut serve = spawn(&node, "serve");
@@ -693,7 +693,7 @@ fn the_port_check_connects_to_each_enabled_api() {
     // The status is written before the port binds.
     let deadline = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "minibf never bound {port}");
+        assert!(Instant::now() < deadline, "blockfrost never bound {port}");
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -712,6 +712,6 @@ fn the_port_check_connects_to_each_enabled_api() {
     fails(
         &node,
         &["--live", "--check-ports"],
-        &format!("not live: the minibf port 127.0.0.1:{port} does not accept"),
+        &format!("not live: the blockfrost port 127.0.0.1:{port} does not accept"),
     );
 }

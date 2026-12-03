@@ -23,7 +23,7 @@ Dolos is built to stay lightweight relative to a traditional full-node stack. On
 The main drivers of resource usage are:
 
 - **Storage mode**. Ledger-only uses the least disk and I/O. Sliding history adds a bounded historical window. Full archive retains the full chain history and is the most expensive mode.
-- **Enabled APIs**. Running only sync is cheaper than serving gRPC, Mini-Blockfrost, Mini-Kupo, TRP, and Ouroboros compatibility interfaces at the same time.
+- **Enabled APIs**. Running only sync is cheaper than serving gRPC, Blockfrost, Mini-Kupo, TRP, and Ouroboros compatibility interfaces at the same time.
 - **Store types and the derived-answer cache**. Whether each store is on disk or in memory, and the cache budgets in the [`[storage]`](../configuration/schema#storage) configuration, directly affect memory use, disk activity, and throughput. A Fjall store's tuning is fixed by its preset, not set field by field.
 - **Query mix**. A node serving mostly current-state lookups behaves differently from one serving heavy historical scans or broad asset and address searches.
 

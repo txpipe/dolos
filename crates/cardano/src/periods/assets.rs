@@ -1,4 +1,4 @@
-//! Assets: what minibf reads of an asset — its supply, its mint and burn
+//! Assets: what blockfrost reads of an asset — its supply, its mint and burn
 //! count, its first mint and the tx that carries its metadata — derived from
 //! the archive, since no state namespace keeps it.
 //!
@@ -123,7 +123,7 @@ impl AssetFold {
     }
 }
 
-/// What minibf reads of an asset.
+/// What blockfrost reads of an asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetSummary {
     /// The slot of the asset's first mint.
@@ -294,9 +294,10 @@ fn read_staged_mints<D: Domain>(
 }
 
 /// The blocks the label-100 walks of one request may read between them:
-/// minibf gives each request `max_scan_items`, whatever the number of tokens
-/// it reads. Clones share the blocks, so reads that run one after another can
-/// share a budget; reads that run at once take a share each ([`Self::split`]).
+/// blockfrost gives each request `max_scan_items`, whatever the number of
+/// tokens it reads. Clones share the blocks, so reads that run one after
+/// another can share a budget; reads that run at once take a share each
+/// ([`Self::split`]).
 #[derive(Debug, Clone)]
 pub struct WalkBudget {
     left: Arc<AtomicU64>,
@@ -624,8 +625,8 @@ struct Head {
     tail: AssetFold,
 }
 
-/// What minibf reads of `subject` with the tip in epoch `tip`, or `None` for
-/// an asset never minted.
+/// What blockfrost reads of `subject` with the tip in epoch `tip`, or `None`
+/// for an asset never minted.
 ///
 /// A label-100 token's metadata tx walks the token's tagged blocks past the
 /// cached epochs, newest first, within `budget`, which the request's later

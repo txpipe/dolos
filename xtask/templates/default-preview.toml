@@ -16,7 +16,7 @@ listen_address = "[::]:50051"
 [serve.ouroboros]
 listen_path = "dolos.socket"
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"
 
 [logging]

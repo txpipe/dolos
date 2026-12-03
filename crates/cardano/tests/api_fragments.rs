@@ -1,4 +1,4 @@
-//! What minibf derives in place of the API-only fields the DRep and pool
+//! What blockfrost derives in place of the API-only fields the DRep and pool
 //! records dropped: a pool's first registration and its previous certificate
 //! from the archive, and a DRep's voting power from the last completed
 //! distribution. Driven through the real roll and boundary work units.
@@ -336,7 +336,7 @@ fn open_next_epoch(domain: &ToyDomain) {
     execute_work_unit(domain, &mut work).unwrap();
 }
 
-/// The voting power minibf serves each DRep row and the special DReps: the
+/// The voting power blockfrost serves each DRep row and the special DReps: the
 /// last completed distribution's entry, 0 once unregistered or when absent.
 /// Panics where no distribution is complete, which would make every
 /// derivation wrong.

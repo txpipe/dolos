@@ -17,7 +17,7 @@ flowchart TD
     peer["Upstream peer<br/><small>Ouroboros node-to-node (chainsync + blockfetch)</small>"]
     sync["Sync pipeline<br/><small>pull → apply (→ submit) — gasket stages</small>"]
     storage["Storage<br/><small>WAL · State · Archive · Index · Mempool (redb / fjall)</small>"]
-    serve["Serving layer<br/><small>gRPC · Mini-Blockfrost · Mini-Kupo · Ouroboros n2c socket · TRP</small>"]
+    serve["Serving layer<br/><small>gRPC · Blockfrost · Mini-Kupo · Ouroboros n2c socket · TRP</small>"]
     clients["Clients<br/><small>dApps · wallets · explorers · cardano-cli</small>"]
 
     peer -- "blocks / rollbacks" --> sync

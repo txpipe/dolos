@@ -247,7 +247,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<WalProbe, RedbWalError> {
 /// 4: inputs carry each UTxO's creation position beside its output.
 /// 5: staged asset mints carry whether their tx's CIP-25 metadata names the
 ///    asset.
-/// 6: the DRep and pool deltas drop the fields minibf now derives, and
+/// 6: the DRep and pool deltas drop the fields blockfrost now derives, and
 ///    `DRepAnchorUpdate` and `DRepPowerUpdate` retire.
 /// 7: `ScriptFirstSeen` retires.
 /// 8: `MintStatsUpdate` and `MetadataTxUpdate` retire.

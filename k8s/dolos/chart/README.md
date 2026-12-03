@@ -6,7 +6,7 @@ Each release is a StatefulSet whose pod:
 1. restores a [stele](https://docs.txpipe.io/dolos/bootstrap) (a Stelae snapshot) into
    its volume, once;
 2. warms the cache namespaces you name, each once;
-3. runs `dolos daemon`, following the chain and serving MiniBF, MiniKupo,
+3. runs `dolos daemon`, following the chain and serving Blockfrost, MiniKupo,
    gRPC (UTxO RPC) and TRP;
 4. reports startup, liveness and readiness with `dolos health`.
 
@@ -115,9 +115,9 @@ A rendered file sets `storage.path = "/var/data/<network>/db"` and one
 
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `serve.<api>.enabled` | `true` | serve the API: its `[serve.<api>]` table (in a rendered file) and its container port. `<api>` is `minibf`, `minikupo`, `grpc` or `trp` |
+| `serve.<api>.enabled` | `true` | serve the API: its `[serve.<api>]` table (in a rendered file) and its container port. `<api>` is `blockfrost`, `minikupo`, `grpc` or `trp` |
 | `serve.<api>.port` | 3000, 1442, 50051, 8000 | |
-| `serve.<api>.settings` | `{}` | extra keys of the API's table, e.g. `token_registry_url` or `max_scan_items` for MiniBF |
+| `serve.<api>.settings` | `{}` | extra keys of the API's table, e.g. `token_registry_url` or `max_scan_items` for Blockfrost |
 | `services.<api>.enabled` | `true` | create a Service for a served API |
 | `services.type` | `ClusterIP` | |
 | `services.annotations` | `{}` | on every Service |

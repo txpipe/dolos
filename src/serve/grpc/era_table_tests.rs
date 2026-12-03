@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::{body::Body, http::Request as HttpRequest};
 use dolos_cardano::{model::EpochState, networks::KnownNetwork, PParamValue};
-use dolos_core::config::MinibfConfig;
+use dolos_core::config::BlockfrostConfig;
 use dolos_core::{
     Domain, EntityKey, FixedNamespace as _, Genesis, StateStore as _, StateWriter as _,
 };
@@ -56,7 +56,7 @@ macro_rules! read_era_summary {
 
 /// One `/network/eras` row, in the units that endpoint answers.
 #[derive(Clone, Copy)]
-struct MinibfRow {
+struct BlockfrostRow {
     row: Row,
     /// Seconds from the system start.
     times: (u64, u64),
@@ -78,9 +78,9 @@ struct InterpreterRow {
     genesis_window: u64,
 }
 
-async fn network_eras(domain: &ToyDomain) -> Vec<MinibfRow> {
-    let config = MinibfConfig::new("[::]:0".parse().unwrap());
-    let response = dolos_minibf::build_router(config, domain.clone())
+async fn network_eras(domain: &ToyDomain) -> Vec<BlockfrostRow> {
+    let config = BlockfrostConfig::new("[::]:0".parse().unwrap());
+    let response = dolos_blockfrost::build_router(config, domain.clone())
         .oneshot(
             HttpRequest::get("/network/eras")
                 .body(Body::empty())
@@ -105,7 +105,7 @@ async fn network_eras(domain: &ToyDomain) -> Vec<MinibfRow> {
     eras.as_array()
         .unwrap()
         .iter()
-        .map(|era| MinibfRow {
+        .map(|era| BlockfrostRow {
             row: (pair(&era["start"]), Some(pair(&era["end"]))),
             times: (
                 era["start"]["time"].as_u64().unwrap(),
@@ -241,7 +241,7 @@ async fn all_interfaces_serve_the_same_era_table_on_public_networks() {
     for network in PublicNetwork::all() {
         let domain = with_network(&network);
 
-        let minibf = network_eras(&domain).await;
+        let blockfrost = network_eras(&domain).await;
         let alpha = read_era_summary!(v1alpha, domain).unwrap();
         let beta = read_era_summary!(v1beta, domain).unwrap();
         let interpreter = plain_rows(&interpreter_rows(&domain));
@@ -253,8 +253,8 @@ async fn all_interfaces_serve_the_same_era_table_on_public_networks() {
         );
 
         let grpc: Vec<Row> = alpha.iter().map(|era| era.1).collect();
-        let minibf: Vec<Row> = minibf.iter().map(|era| era.row).collect();
-        assert_eq!(grpc, without_open_end(&minibf));
+        let blockfrost: Vec<Row> = blockfrost.iter().map(|era| era.row).collect();
+        assert_eq!(grpc, without_open_end(&blockfrost));
         assert_eq!(interpreter, grpc);
 
         for pair in grpc.windows(2) {
@@ -268,11 +268,11 @@ async fn the_interpreter_writes_the_same_times_and_parameters_as_network_eras() 
     for network in PublicNetwork::all() {
         let domain = with_network(&network);
 
-        let minibf = network_eras(&domain).await;
+        let blockfrost = network_eras(&domain).await;
         let interpreter = interpreter_rows(&domain);
-        assert_eq!(interpreter.len(), minibf.len());
+        assert_eq!(interpreter.len(), blockfrost.len());
 
-        for (ours, theirs) in interpreter.iter().zip(&minibf) {
+        for (ours, theirs) in interpreter.iter().zip(&blockfrost) {
             assert_eq!(ours.times.0, u128::from(theirs.times.0) * PICOS);
             assert_eq!(ours.epoch_length, theirs.epoch_length);
             assert_eq!(ours.slot_length_ms, theirs.slot_length * 1000);
@@ -281,7 +281,7 @@ async fn the_interpreter_writes_the_same_times_and_parameters_as_network_eras() 
 
         let (open, closed) = interpreter.split_last().unwrap();
 
-        for (ours, theirs) in closed.iter().zip(&minibf) {
+        for (ours, theirs) in closed.iter().zip(&blockfrost) {
             assert_eq!(ours.times.1, Some(u128::from(theirs.times.1) * PICOS));
             assert_eq!(ours.safe_zone, Some(theirs.safe_zone));
         }

@@ -1,6 +1,6 @@
 ---
 name: update-docs
-description: Reconcile the user-facing documentation under docs/content/ with the current source-of-truth in the codebase. Use whenever code changes touched config fields, CLI subcommands/args, MiniBF routes, MiniKupo routes, or any other user-visible behavior whose docs may now be stale.
+description: Reconcile the user-facing documentation under docs/content/ with the current source-of-truth in the codebase. Use whenever code changes touched config fields, CLI subcommands/args, Blockfrost routes, MiniKupo routes, or any other user-visible behavior whose docs may now be stale.
 ---
 
 # Update User-Facing Docs
@@ -15,11 +15,11 @@ The user-facing docs live in `docs/content/`. Each section has exactly one sourc
 | ------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------- |
 | Configuration schema            | `docs/content/configuration/schema.mdx`      | `crates/core/src/config.rs` (`RootConfig` and the per-section structs)  |
 | CLI subcommands & operation modes | `docs/content/operations/modes.mdx`        | `src/bin/dolos/main.rs` (`Command` enum) + `src/bin/dolos/<cmd>.rs` Args |
-| MiniBF endpoint coverage        | `docs/content/apis/minibf.mdx`               | `crates/minibf/src/lib.rs` (`build_router_with_facade`)                 |
+| Blockfrost endpoint coverage    | `docs/content/apis/blockfrost.mdx`               | `crates/blockfrost/src/lib.rs` (`build_router_with_facade`)                 |
 | MiniKupo endpoint coverage      | `docs/content/apis/minikupo.mdx`             | `crates/minikupo/src/lib.rs` (`api_router`)                             |
 | Bootstrap, installation, etc.   | `docs/content/bootstrap/*`, `installation/*` | Behavior in `src/bin/dolos/bootstrap/`, `init.rs`, README, etc.         |
 
-The four bullets in the typical request — config schema, CLI, MiniBF list, MiniKupo list — map to the first four rows. Always include them. Add other rows when the change touches them.
+The four bullets in the typical request — config schema, CLI, Blockfrost list, MiniKupo list — map to the first four rows. Always include them. Add other rows when the change touches them.
 
 ## Workflow
 
@@ -41,7 +41,7 @@ Source: `crates/core/src/config.rs`.
 The schema doc must reflect:
 
 - Every field of `RootConfig` (top-level TOML sections).
-- For each top-level section struct (e.g. `MinibfConfig`, `StorageConfig`, `SyncConfig`, `LoggingConfig`, `TelemetryConfig`, etc.), every public field plus its type and any default returned by an accessor like `fn permissive_cors(&self) -> bool { self.permissive_cors.unwrap_or(true) }`.
+- For each top-level section struct (e.g. `BlockfrostConfig`, `StorageConfig`, `SyncConfig`, `LoggingConfig`, `TelemetryConfig`, etc.), every public field plus its type and any default returned by an accessor like `fn permissive_cors(&self) -> bool { self.permissive_cors.unwrap_or(true) }`.
 - `Option<T>` fields are documented as optional. Fields with `#[serde(default)]` use the `Default` impl.
 - Nested structs under `storage.*` (`storage.wal`, `storage.state`, `storage.archive`, `storage.mempool`) each have their own subsection.
 - The example TOML at the top of `schema.mdx` should remain a valid, representative sample — if you add a section, add it here too in alphabetical-ish order matching the rest of the doc.
@@ -54,28 +54,28 @@ Common drift patterns to look for:
 
 ## Section: CLI subcommands & operation modes
 
-Source: `src/bin/dolos/main.rs` `enum Command` plus the corresponding `mod` (`daemon.rs`, `sync.rs`, `serve.rs`, `data/`, `eval.rs`, `doctor/`, `bootstrap/`, `init.rs`, `minibf.rs`, `minikupo.rs`).
+Source: `src/bin/dolos/main.rs` `enum Command` plus the corresponding `mod` (`daemon.rs`, `sync.rs`, `serve.rs`, `data/`, `eval.rs`, `doctor/`, `bootstrap/`, `init.rs`, `blockfrost.rs`, `minikupo.rs`).
 
 Steps:
-1. List every variant of `Command`. Note any `#[cfg(feature = "...")]` gates — `Init`, `Data`, `Bootstrap`, `Minibf`, `Minikupo` are all feature-gated, so the docs should describe them as available "when built with the corresponding feature" if the gate is non-default. (As of this writing, all five features are on by default in `Cargo.toml`.)
+1. List every variant of `Command`. Note any `#[cfg(feature = "...")]` gates — `Init`, `Data`, `Bootstrap`, `Blockfrost`, `Minikupo` are all feature-gated, so the docs should describe them as available "when built with the corresponding feature" if the gate is non-default. (As of this writing, all five features are on by default in `Cargo.toml`.)
 2. For each subcommand, open its module's `Args` struct (or sub-`Subcommand` enum, e.g. `data::Args`, `doctor::Args`) and confirm the doc reflects the actual flags/args.
 3. Update `docs/content/operations/modes.mdx` to keep the "Summary of Modes" table aligned with what `Command` actually exposes.
 
 Note that `modes.mdx` today only documents `daemon`, `sync`, and `serve`. If a new top-level subcommand appears that an end user needs to know about (not internal helpers), add it. Internal/utility subcommands like `data` and `doctor` are typically documented elsewhere or via `--help`; do not add them to `modes.mdx` unless that's the intent of the change.
 
-## Section: MiniBF endpoints
+## Section: Blockfrost endpoints
 
-Source: `crates/minibf/src/lib.rs`, function `build_router_with_facade`. Each `.route("...", get(...))` or `.route("...", post(...))` line is one endpoint.
+Source: `crates/blockfrost/src/lib.rs`, function `build_router_with_facade`. Each `.route("...", get(...))` or `.route("...", post(...))` line is one endpoint.
 
 Steps:
 1. Extract the full list of route paths from `build_router_with_facade`. A reliable shell snippet:
    ```bash
-   rg -N '\.route\(' crates/minibf/src/lib.rs | sed -E 's/.*route\("([^"]+)".*/\1/'
+   rg -N '\.route\(' crates/blockfrost/src/lib.rs | sed -E 's/.*route\("([^"]+)".*/\1/'
    ```
-2. Compare against the table in `docs/content/apis/minibf.mdx` under "Coverage".
+2. Compare against the table in `docs/content/apis/blockfrost.mdx` under "Coverage".
 3. Add any missing routes, remove any deleted routes, and keep the table sorted in the same order it currently uses (roughly: root/health/metrics first, then alphabetical-ish by resource: `accounts`, `addresses`, `assets`, `blocks`, `epochs`, `genesis`, `governance`, `metadata`, `network`, `pools`, `scripts`, `tx`, `txs`).
 4. Each row's description should be a short, user-meaningful summary — match the style of existing rows; do not paste internal handler names.
-5. If the change added a route that requires a new config field on `MinibfConfig`, also update the configuration sections in both `schema.mdx` and the "Configuration" block inside `minibf.mdx`.
+5. If the change added a route that requires a new config field on `BlockfrostConfig`, also update the configuration sections in both `schema.mdx` and the "Configuration" block inside `blockfrost.mdx`.
 
 ## Section: MiniKupo endpoints
 
@@ -88,7 +88,7 @@ Steps:
    ```
 2. Reconcile with the "Coverage" table in `docs/content/apis/minikupo.mdx`.
 3. Update the "Not supported" list too if a previously unsupported endpoint was added (move it from the bottom list to the top table) or vice versa.
-4. As with MiniBF, propagate any new `MinikupoConfig` fields into `schema.mdx` and the doc's own "Configuration" block.
+4. As with Blockfrost, propagate any new `MinikupoConfig` fields into `schema.mdx` and the doc's own "Configuration" block.
 
 ## Verification
 

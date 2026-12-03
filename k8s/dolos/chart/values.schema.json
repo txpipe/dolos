@@ -41,7 +41,7 @@
     "serve": {
       "type": "object",
       "properties": {
-        "minibf": { "$ref": "#/$defs/api" },
+        "blockfrost": { "$ref": "#/$defs/api" },
         "minikupo": { "$ref": "#/$defs/api" },
         "grpc": { "$ref": "#/$defs/api" },
         "trp": { "$ref": "#/$defs/api" }
@@ -53,7 +53,7 @@
       "properties": {
         "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
         "annotations": { "type": "object" },
-        "minibf": { "$ref": "#/$defs/service" },
+        "blockfrost": { "$ref": "#/$defs/service" },
         "minikupo": { "$ref": "#/$defs/service" },
         "grpc": { "$ref": "#/$defs/service" },
         "trp": { "$ref": "#/$defs/service" }

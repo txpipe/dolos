@@ -420,7 +420,7 @@ fn removed_commands_are_unknown_subcommands() {
         &["snapshot", "digest"][..],
         &["snapshot", "verify"][..],
         &["snapshot", "inspect"][..],
-        &["minibf", "/blocks/latest"][..],
+        &["blockfrost", "/blocks/latest"][..],
         &["minikupo", "/health"][..],
         &["eval", "--file", "tx.hex"][..],
         &["data", "compute-spdd"][..],
@@ -448,7 +448,7 @@ fn removed_commands_are_unknown_subcommands() {
 
     let help = node::assert_ok(&node.run(&["--help"]));
 
-    for removed in ["snapshot", "minibf", "minikupo", "eval", "doctor"] {
+    for removed in ["snapshot", "blockfrost", "minikupo", "eval", "doctor"] {
         assert!(
             !help
                 .lines()

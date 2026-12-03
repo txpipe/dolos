@@ -7,7 +7,7 @@ use tracing::{info, warn};
 use crate::prelude::*;
 
 pub(crate) mod block_refs;
-#[cfg(all(test, unix, feature = "minibf"))]
+#[cfg(all(test, unix, feature = "blockfrost"))]
 mod era_table_tests;
 
 mod convert;

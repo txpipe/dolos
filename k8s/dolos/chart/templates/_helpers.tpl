@@ -38,7 +38,7 @@ the pod pulls exactly that build whatever the tag says.
 The serving tables of a rendered dolos.toml, in a fixed order.
 */}}
 {{- define "dolos.apis" -}}
-{{- list "grpc" "minibf" "minikupo" "trp" | toJson -}}
+{{- list "grpc" "blockfrost" "minikupo" "trp" | toJson -}}
 {{- end -}}
 
 {{- define "dolos.config" -}}

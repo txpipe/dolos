@@ -56,7 +56,7 @@ refuses "config.compatibility" --set config.compatibility=
 refuses "stele" --set stele.source=https://example.org
 refuses "stele" --set stele.point=tip
 refuses "cacheWarm" --set 'cacheWarm.namespaces={bad name}'
-refuses "/serve/minibf/settings" --set serve.minibf.settings.listen_address=x
+refuses "/serve/blockfrost/settings" --set serve.blockfrost.settings.listen_address=x
 refuses "className" --set persistence.className=fast
 
 # A warm list the configuration turns off, structured or verbatim, is refused

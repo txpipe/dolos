@@ -4,13 +4,13 @@ sidebar:
   order: 2.5
 ---
 
-[Mini Blockfrost](./minibf) is checked against Blockfrost's own integration suite, [blockfrost/blockfrost-tests](https://github.com/blockfrost/blockfrost-tests). The suite sends the requests it recorded against hosted Blockfrost to the server under test and compares each response with the recorded one. This page states the result at the beta.1 candidate on each network.
+Dolos's [Blockfrost API](./blockfrost) is checked against Blockfrost's own integration suite, [blockfrost/blockfrost-tests](https://github.com/blockfrost/blockfrost-tests). The suite sends the requests it recorded against hosted Blockfrost to the server under test and compares each response with the recorded one. This page states the result at the beta.1 candidate on each network.
 
 Dolos does not pass the whole suite on any network. The tables state what it passes and fails, which failures come from Dolos, and which come from the suite's recorded responses or from Dolos's design.
 
 ## Latest run
 
-The beta.1 candidate is Dolos `main` at [`a9f1c4cc`](https://github.com/txpipe/dolos/commit/a9f1c4cc122d44a068f66b25262ab3a59c7b7787). The `v2.0.0-beta.1` release, [`19a32017`](https://github.com/txpipe/dolos/commit/19a32017b01fded5fbd61833ce018e2b6701a4bd), changes only the version and the changelog on top of it, so its Mini Blockfrost is the candidate's.
+The beta.1 candidate is Dolos `main` at [`a9f1c4cc`](https://github.com/txpipe/dolos/commit/a9f1c4cc122d44a068f66b25262ab3a59c7b7787). The `v2.0.0-beta.1` release, [`19a32017`](https://github.com/txpipe/dolos/commit/19a32017b01fded5fbd61833ce018e2b6701a4bd), changes only the version and the changelog on top of it, so its Blockfrost API is the candidate's.
 
 |                     | Mainnet    | Preprod    | Preview    |
 | ------------------- | ---------- | ---------- | ---------- |
@@ -24,7 +24,7 @@ The beta.1 candidate is Dolos `main` at [`a9f1c4cc`](https://github.com/txpipe/d
 
 The suite commit carries `@blockfrost/openapi` 0.1.93. Each node was restored from a Stelae snapshot and answered with no rebuild or reindex step. The figures are each network's run at the chain tip; no test timed out, and no response was a 503 or a 504.
 
-**Supported endpoints.** The 110 endpoints exercised are every route of the [Coverage](./minibf#coverage) table except `/tx/submit`, which needs a funded wallet, and `/scripts/{script_hash}/utxos`. Every one of them ran at least one test on every network. The suite skips the tests of every other endpoint.
+**Supported endpoints.** The 110 endpoints exercised are every route of the [Coverage](./blockfrost#coverage) table except `/tx/submit`, which needs a funded wallet, and `/scripts/{script_hash}/utxos`. Every one of them ran at least one test on every network. The suite skips the tests of every other endpoint.
 
 **Under production traffic.** The same release, `v2.0.0-beta.1`, was also run against a mainnet instance serving production traffic, on 2026-11-26: 91 failed and 909 passed (1000). It failed the candidate's 87 tests with the same differences, and four token-registry tests whose metadata that instance served as `null` (see [Operational limits](#operational-limits)). A same-day run against the local mainnet node again gave 87 failed and 913 passed.
 
@@ -64,14 +64,14 @@ The run under production traffic adds no row: its four extra failures come from 
 
 - **Page depth.** On 21 routes a page is refused with `400 pagination scan limit exceeded` when `page × count` is more than `max_scan_items` (3000 by default), before anything is read. The deepest page is then 30 at `count=100`, 600 at `count=5` and 3000 at `count=1`. The routes are `/accounts/{stake_address}/delegations`, `/mirs`, `/registrations`, `/transactions` and `/withdrawals`; `/addresses/{address}/transactions` and `/txs`; `/assets/{asset}/transactions` and `/txs`; `/epochs/{number}/stakes`; `/governance/committee/votes` and `/governance/committee/{cc_id}/votes`; `/governance/dreps`, `/governance/dreps/{drep_id}/updates` and `/votes`; both proposal `/votes` routes; `/metadata/txs/labels/{label}` and its `/cbor`; `/pools/{pool_id}/votes`; and `/scripts/{script_hash}/redeemers`.
 - **Blocks read per request.** On `/scripts/{script_hash}/redeemers` and the six vote listings, `max_scan_items` also caps the blocks one request reads. A page whose matches lie past that many of the key's blocks answers the same 400, whatever its page and count.
-- **503.** A heavy-scan request waits at most `heavy_scan_queue_seconds` (5 s) for one of `max_concurrent_heavy_scans` (32) slots, then gets `503 Service Unavailable` with `Retry-After: 1` (see [Heavy scans](./minibf#heavy-scans)).
+- **503.** A heavy-scan request waits at most `heavy_scan_queue_seconds` (5 s) for one of `max_concurrent_heavy_scans` (32) slots, then gets `503 Service Unavailable` with `Retry-After: 1` (see [Heavy scans](./blockfrost#heavy-scans)).
 - **504.** Every request still running after `request_timeout_seconds` (120 s) gets `504 Gateway Timeout`. Inside the page limit, a deep page of a heavy key comes close to it: on mainnet, page 30 at `count=100` of `/addresses/{address}/transactions` for one heavy script address took 93.3 s on its own, so on a busier node it can be a 504.
 - **Response times under production traffic.** On the mainnet instance serving production traffic, with an 8 GiB memory limit over network block storage, heavy reads took 3 to 5 times as long as on a local node with an SSD. `/pools/{pool_id}` took about 8 s, since it sums live stake over every account on each request; `/pools/extended` pages took 8.6 to 9.8 s; the heaviest address bodies took 10.5 to 33 s, 9.6 MB for the biggest; and `/network` took about 7 s whenever its 30-second cache had lapsed. All of them stayed inside the 120-second deadline. At that ratio, though, the 93.3-second deep page above would very likely pass it there and answer 504.
-- **Token-registry metadata.** Mini Blockfrost asks the token registry (`token_registry_url`) on every `/assets/{asset}` and `/addresses/{address}/extended` request, and keeps no copy. When the registry gives no usable answer, `metadata` and `decimals` read `null`, and nothing in the log, the metrics or the response says so. On-chain data (`onchain_metadata`, quantities, CIP-68 decimals) is unaffected. This is where the run under production traffic, on 2026-11-26, failed four tests the local node passes: that instance served every registry token's `metadata` and `decimals` as `null`. Why its lookups came back empty is not yet established.
+- **Token-registry metadata.** The Blockfrost API asks the token registry (`token_registry_url`) on every `/assets/{asset}` and `/addresses/{address}/extended` request, and keeps no copy. When the registry gives no usable answer, `metadata` and `decimals` read `null`, and nothing in the log, the metrics or the response says so. On-chain data (`onchain_metadata`, quantities, CIP-68 decimals) is unaffected. This is where the run under production traffic, on 2026-11-26, failed four tests the local node passes: that instance served every registry token's `metadata` and `decimals` as `null`. Why its lookups came back empty is not yet established.
 
 ## Running the suite yourself
 
-1. Run Dolos with Mini Blockfrost enabled, synced to the tip of the network you test. Set `token_registry_url` in `[serve.minibf]`: `https://tokens.cardano.org` on mainnet, `https://metadata.world.dev.cardano.org` on the testnets. Without it the asset off-chain metadata tests fail.
+1. Run Dolos with the Blockfrost API enabled, synced to the tip of the network you test. Set `token_registry_url` in `[serve.blockfrost]`: `https://tokens.cardano.org` on mainnet, `https://metadata.world.dev.cardano.org` on the testnets. Without it the asset off-chain metadata tests fail.
 2. Clone the suite and check out the commit you want to test against, then install its dependencies with pnpm (Node 20 or later, with corepack enabled, which provides the pnpm version the suite's `package.json` pins):
 
    ```shell
@@ -81,7 +81,7 @@ The run under production traffic adds no row: its four extra failures come from 
    pnpm install --frozen-lockfile
    ```
 
-3. Write `endpoints-allowlist.json` at the suite's root: a JSON array of the endpoint paths to run. The suite skips every test of an endpoint not in it. Take the paths from the [Coverage](./minibf#coverage) table and use Blockfrost's parameter names, or the suite refuses the file and runs nothing: `{subject}` is `{asset}`, `{epoch}` is `{number}`, a pool's `{id}` is `{pool_id}`, and `{tx_hash}` under `/txs/` is `{hash}`. These runs left out `/tx/submit`, which needs a funded wallet, and `/scripts/{script_hash}/utxos`. The suite does test the last one, so you can include it. They used no `endpoints-ignorelist.json`, the suite's list of tests to skip by ID.
+3. Write `endpoints-allowlist.json` at the suite's root: a JSON array of the endpoint paths to run. The suite skips every test of an endpoint not in it. Take the paths from the [Coverage](./blockfrost#coverage) table and use Blockfrost's parameter names, or the suite refuses the file and runs nothing: `{subject}` is `{asset}`, `{epoch}` is `{number}`, a pool's `{id}` is `{pool_id}`, and `{tx_hash}` under `/txs/` is `{hash}`. These runs left out `/tx/submit`, which needs a funded wallet, and `/scripts/{script_hash}/utxos`. The suite does test the last one, so you can include it. They used no `endpoints-ignorelist.json`, the suite's list of tests to skip by ID.
 4. Export the settings and run the network's tests:
 
    ```shell

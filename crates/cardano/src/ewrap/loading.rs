@@ -1963,7 +1963,7 @@ mod tests {
             .expect("accumulator present")
     }
 
-    /// A DRep's entry in the last completed distribution, the one minibf
+    /// A DRep's entry in the last completed distribution, the one blockfrost
     /// serves.
     fn read_drep_power(domain: &ToyDomain, drep: &DRep) -> u64 {
         crate::load_gov::<ToyDomain>(domain.state())
@@ -4324,7 +4324,7 @@ mod ratification_tests {
     /// 644→645 boundary's six items left the `Abstain` bucket short by
     /// exactly their deliverable total. The finalize pass folds the credit
     /// into the accumulator and the rotated copy the next boundary ratifies
-    /// with, which minibf serves.
+    /// with, which blockfrost serves.
     #[test]
     fn enacted_withdrawal_credits_the_boundary_drep_distr() {
         let accepted = withdrawal(0x01, Some(Vote::Yes), CLOSING + 10);

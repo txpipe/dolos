@@ -176,7 +176,7 @@ impl Machine {
     }
 
     /// `srv/{dir}/dolos.toml` on preview, storing under `storage` and serving
-    /// minibf on `port`, with a file in its storage directory.
+    /// blockfrost on `port`, with a file in its storage directory.
     fn instance(&self, dir: &str, storage: &str, port: u16) -> Instance {
         self.instance_with(dir, storage, &config("preview", storage, port))
     }
@@ -221,14 +221,14 @@ impl Machine {
     }
 }
 
-/// A configuration on `network`, storing under `storage` and serving minibf on
-/// `port`.
+/// A configuration on `network`, storing under `storage` and serving blockfrost
+/// on `port`.
 fn config(network: &str, storage: &str, port: u16) -> String {
     format!(
         "compatibility = \"{}\"\n\n\
          [chain]\nprotocol = \"cardano\"\nnetwork = \"{network}\"\n\n\
          [storage]\npath = \"{storage}\"\n\n\
-         [serve.minibf]\nlisten_address = \"0.0.0.0:{port}\"\n",
+         [serve.blockfrost]\nlisten_address = \"0.0.0.0:{port}\"\n",
         Compatibility::current()
     )
 }
@@ -1086,13 +1086,16 @@ fn a_shared_port_is_refused_across_listeners() {
             (&same_port, "same-port"),
         );
         assert_eq!(identity, self::identity(kind, "preview"));
-        assert!(reason.contains("serve.minibf.listen_address"), "{reason}");
+        assert!(
+            reason.contains("serve.blockfrost.listen_address"),
+            "{reason}"
+        );
 
         let (identity, reason) = refusal(kind, &machine, &[], (&trp, "trp"));
         assert_eq!(identity, self::identity(kind, "preview"));
         assert!(
             reason.starts_with("serve.trp.listen_address")
-                && reason.contains("its serve.minibf.listen_address"),
+                && reason.contains("its serve.blockfrost.listen_address"),
             "{reason}"
         );
     }

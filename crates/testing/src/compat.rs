@@ -421,7 +421,7 @@ http2_initial_connection_window_size = 16777216
 http2_max_frame_size = 16384
 http2_max_concurrent_streams = 256
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "127.0.0.1:3000"
 permissive_cors = true
 public_url = "https://api.example.com"

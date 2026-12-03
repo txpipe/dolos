@@ -151,7 +151,7 @@ jobs:
         with:
           shared-key: test-ubuntu-latest
           save-if: false
-      - run: cargo test --workspace --all-targets --all-features --exclude dolos-minibf --exclude dolos-minikupo --exclude dolos-trp
+      - run: cargo test --workspace --all-targets --all-features --exclude dolos-blockfrost --exclude dolos-minikupo --exclude dolos-trp
 
   # Forward upgrades: every fixture a stable release archived under
   # tests/fixtures/compat/archive/, and one written by this build, must still

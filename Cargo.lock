@@ -1522,10 +1522,10 @@ dependencies = [
  "csv",
  "csv-diff",
  "divan",
+ "dolos-blockfrost",
  "dolos-cardano",
  "dolos-core",
  "dolos-fjall",
- "dolos-minibf",
  "dolos-minikupo",
  "dolos-mithril",
  "dolos-redb3",
@@ -1595,6 +1595,43 @@ dependencies = [
  "whoami",
  "xxhash-rust",
  "zstd",
+]
+
+[[package]]
+name = "dolos-blockfrost"
+version = "2.0.0-beta.2"
+dependencies = [
+ "axum 0.8.4",
+ "base58",
+ "base64 0.22.1",
+ "bech32 0.11.1",
+ "blockfrost-openapi",
+ "chrono",
+ "crc",
+ "dolos-cardano",
+ "dolos-core",
+ "dolos-testing",
+ "ed25519-bip32",
+ "futures",
+ "futures-core",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "itertools 0.14.0",
+ "itoa",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "opentelemetry",
+ "pallas",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tower 0.4.13",
+ "tower-http 0.6.8",
+ "tracing",
 ]
 
 [[package]]
@@ -1686,43 +1723,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "zstd",
-]
-
-[[package]]
-name = "dolos-minibf"
-version = "2.0.0-beta.2"
-dependencies = [
- "axum 0.8.4",
- "base58",
- "base64 0.22.1",
- "bech32 0.11.1",
- "blockfrost-openapi",
- "chrono",
- "crc",
- "dolos-cardano",
- "dolos-core",
- "dolos-testing",
- "ed25519-bip32",
- "futures",
- "futures-core",
- "futures-util",
- "hex",
- "http-body-util",
- "itertools 0.14.0",
- "itoa",
- "num-bigint",
- "num-rational",
- "num-traits",
- "opentelemetry",
- "pallas",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "tower 0.4.13",
- "tower-http 0.6.8",
- "tracing",
 ]
 
 [[package]]
@@ -7383,11 +7383,11 @@ dependencies = [
  "chrono",
  "clap",
  "dolos",
+ "dolos-blockfrost",
  "dolos-cardano",
  "dolos-core",
  "dolos-fjall",
  "dolos-flatfiles",
- "dolos-minibf",
  "dolos-redb3",
  "dolos-testing",
  "fjall",

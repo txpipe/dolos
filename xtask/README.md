@@ -141,9 +141,9 @@ Output fields per entity:
 
 ### `perf`
 
-Performance experiments for storage and minibf, with shared load generation,
+Performance experiments for storage and blockfrost, with shared load generation,
 version comparison and reporting. Start with the [perf overview](perf/README.md),
-then choose [storage](perf/storage.md), [minibf](perf/minibf.md) or
+then choose [storage](perf/storage.md), [blockfrost](perf/blockfrost.md) or
 [HTTP calibration](perf/http.md). Rust microbenchmarks remain under `cargo bench`.
 
 ### `debug`

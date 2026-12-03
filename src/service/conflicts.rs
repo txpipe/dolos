@@ -51,8 +51,11 @@ impl Resources {
                 serve.grpc.as_ref().map(|x| x.listen_address.clone()),
             ),
             (
-                "serve.minibf.listen_address",
-                serve.minibf.as_ref().map(|x| x.listen_address.to_string()),
+                "serve.blockfrost.listen_address",
+                serve
+                    .blockfrost
+                    .as_ref()
+                    .map(|x| x.listen_address.to_string()),
             ),
             (
                 "serve.minikupo.listen_address",

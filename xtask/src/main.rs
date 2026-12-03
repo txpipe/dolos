@@ -28,8 +28,8 @@ enum Commands {
     /// Run e2e tests
     E2eTest,
 
-    /// Storage and minibf performance experiments with shared measurement and
-    /// reporting
+    /// Storage and blockfrost performance experiments with shared measurement
+    /// and reporting
     #[command(subcommand)]
     Perf(perf::Cmd),
 

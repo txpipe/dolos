@@ -411,10 +411,10 @@ fn the_port_check_fails_on_the_first_port_that_refuses() {
         .local_addr()
         .unwrap();
 
-    assert_eq!(ports(&[("minibf", Endpoint::Tcp(open))]), Ok(()));
+    assert_eq!(ports(&[("blockfrost", Endpoint::Tcp(open))]), Ok(()));
 
     let failure = ports(&[
-        ("minibf", Endpoint::Tcp(open)),
+        ("blockfrost", Endpoint::Tcp(open)),
         ("trp", Endpoint::Tcp(closed)),
     ])
     .unwrap_err();

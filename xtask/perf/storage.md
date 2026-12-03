@@ -1,7 +1,7 @@
 # Storage experiments
 
 Use the release binary from the [overview](README.md#build-and-run).
-These experiments do not invoke minibf handlers.
+These experiments do not invoke blockfrost handlers.
 
 ## Store workloads
 
@@ -67,7 +67,7 @@ import-archive` records of earlier binaries. `live` models one-block commits
 through the same replay over the corpus's first `--live-blocks` blocks, **not**
 daemon sync. `read` uses `data dump blocks` and UTxO RPC point/page queries;
 `mixed` combines RPC point/page reads. This runner does not append while serving: use
-the store's `concurrent` preset or [minibf live replay](minibf.md#live-replay).
+the store's `concurrent` preset or [blockfrost live replay](blockfrost.md#live-replay).
 
 The immutable corpus must be a contiguous chain from chunk `00000`, which a
 ledger replay reads from its first block; its final chunk is excluded. The

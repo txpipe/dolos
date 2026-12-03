@@ -32,7 +32,7 @@ type = "fjall"
 mode = "rolling"
 window = { unit = "slot", value = 2592000 }
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"
 ```
 
@@ -110,7 +110,7 @@ http2_initial_connection_window_size = 16777216
 http2_max_frame_size = 16384
 http2_max_concurrent_streams = 256
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"
 permissive_cors = true
 public_url = "https://api.example.com"
@@ -476,7 +476,7 @@ The client APIs. Each API runs when its table is present.
 
 `max_concurrent_queries` bounds the blocking query work the node runs at once, across every API. A value outside 1 to 64 is refused.
 
-`max_concurrent_heavy_scans` bounds the heavy-scan requests the node serves at once, MiniBF's and MiniKupo's together: the requests that can read a large part of a store to answer (listed under [MiniBF](../apis/minibf#heavy-scans) and [MiniKupo](../apis/minikupo#heavy-matches)). A heavy-scan request waits up to `heavy_scan_queue_seconds` for a slot, in arrival order, and is then answered `503 Service Unavailable` with `Retry-After: 1`; `0` answers at once. No other request is refused by this limit. A slot stays taken until the blocking work its request started has ended, even when the request was cut by its deadline or its client went away. Heavy scans together hold at most half of `max_concurrent_queries` (at least one), so the rest stays free for every other request. When there are more slots than that half, as at the defaults, each admitted scan reads one block at a time, and admitted scans take turns for that half.
+`max_concurrent_heavy_scans` bounds the heavy-scan requests the node serves at once, the Blockfrost API's and MiniKupo's together: the requests that can read a large part of a store to answer (listed under [Blockfrost](../apis/blockfrost#heavy-scans) and [MiniKupo](../apis/minikupo#heavy-matches)). A heavy-scan request waits up to `heavy_scan_queue_seconds` for a slot, in arrival order, and is then answered `503 Service Unavailable` with `Retry-After: 1`; `0` answers at once. No other request is refused by this limit. A slot stays taken until the blocking work its request started has ended, even when the request was cut by its deadline or its client went away. Heavy scans together hold at most half of `max_concurrent_queries` (at least one), so the rest stays free for every other request. When there are more slots than that half, as at the defaults, each admitted scan reads one block at a time, and admitted scans take turns for that half.
 
 These three fields take nothing but a whole number, written bare or as a string; see [rules across fields](#rules-across-fields).
 
@@ -501,9 +501,9 @@ The endpoint serves plaintext gRPC. Terminate TLS, and client authentication whe
 
 HTTP/2 flow control is hop by hop, and the receiver advertises the window that gates the sender. For server-streaming calls Dolos is the sender, so these windows govern downloads only for clients that connect directly; behind a proxy, the proxy's window applies.
 
-### `serve.minibf`
+### `serve.blockfrost`
 
-The Blockfrost-compatible [MiniBF](../apis/minibf) endpoint.
+The [Blockfrost](../apis/blockfrost) endpoint.
 
 | field | type | default |
 | ----- | ---- | ------- |
@@ -655,7 +655,7 @@ Besides each field's own type and range, loading refuses:
 - `sync.wal_path` with an ephemeral state;
 - `history.window` without `mode = "rolling"`, and `rolling` without a `window`;
 - `serve.max_concurrent_queries` or `serve.max_concurrent_heavy_scans` outside 1 to 64, and `serve.heavy_scan_queue_seconds` above 60;
-- `request_timeout_seconds` of `serve.minibf` or `serve.minikupo` outside 1 to 3600;
+- `request_timeout_seconds` of `serve.blockfrost` or `serve.minikupo` outside 1 to 3600;
 - `health.max_write_age_seconds` at or below `health.write_interval_seconds`.
 
 Each error names the keys involved, and is reported before any store opens.
