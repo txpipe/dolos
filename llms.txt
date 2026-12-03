@@ -1,6 +1,6 @@
 # Dolos
 
-> Dolos is a lightweight Cardano data node written in Rust. It syncs the chain from a Cardano relay, keeps the ledger state, and serves it through Blockfrost-compatible HTTP (Mini-Blockfrost), UTxO RPC over gRPC, Cardano's node-to-client Ouroboros protocols on a local socket (which Ogmios and cardano-cli can use), a Kupo-compatible HTTP API (Mini-Kupo) and a Tx3 transaction resolver (TRP), without running a full node.
+> Dolos is a lightweight Cardano data node written in Rust. It syncs the chain from a Cardano relay, keeps the ledger state, and serves it through the Blockfrost HTTP API, UTxO RPC over gRPC, Cardano's node-to-client Ouroboros protocols on a local socket (which Ogmios and cardano-cli can use), a Kupo-compatible HTTP API (Mini-Kupo) and a Tx3 transaction resolver (TRP), without running a full node.
 
 Dolos is configured with one TOML file (`dolos.toml`) and run with the `dolos` CLI. A new node either syncs from genesis or is bootstrapped from a Stelae snapshot, Mithril or a local ImmutableDB. Each API is enabled by its own `[serve.*]` table in the configuration.
 
@@ -23,7 +23,7 @@ Dolos is configured with one TOML file (`dolos.toml`) and run with the `dolos` C
 
 ## APIs
 
-- [Mini-Blockfrost](https://docs.txpipe.io/dolos/apis/minibf): Blockfrost-compatible HTTP API, so existing Blockfrost clients and SDKs can point at Dolos
+- [Blockfrost API](https://docs.txpipe.io/dolos/apis/blockfrost): Blockfrost-compatible HTTP API, so existing Blockfrost clients and SDKs can point at Dolos
 - [UTxO RPC](https://docs.txpipe.io/dolos/apis/grpc): gRPC endpoint following the UTxO RPC spec for queries, chain following and transaction submission
 - [Ouroboros](https://docs.txpipe.io/dolos/apis/ouroboros): node-to-client mini-protocols on a Unix socket, for Ogmios, cardano-cli and other tools that expect a Cardano node
 - [Mini-Kupo](https://docs.txpipe.io/dolos/apis/minikupo): read-only, Kupo-compatible HTTP API for pattern matches, datums, scripts and metadata

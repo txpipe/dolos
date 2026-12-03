@@ -21,7 +21,7 @@ Dolos is a Cargo workspace. The code is split so that generic data-node abstract
 | `xtask` | `xtask/` | Developer automation (`cargo xtask …`): test instances, ground-truth generation, DBSync queries. |
 | `dolos` (root) | `src/` | The binary crate: CLI, sync pipeline, relay, serve orchestration, and the runtime adapters that wire everything together. |
 
-The API-server crates and several subsystems are gated behind Cargo features. The default build enables `mithril`, `utils`, `grpc`, `minibf`, `minikupo`, and `trp`, so a standard `dolos` binary ships with every API surface. `dolos-trp` is an optional feature-gated dependency rather than a workspace member.
+The API-server crates and several subsystems are gated behind Cargo features. The default build enables `mithril`, `utils`, `grpc`, `blockfrost`, `minikupo`, and `trp`, so a standard `dolos` binary ships with every API surface. `dolos-trp` is an optional feature-gated dependency rather than a workspace member.
 
 ## Dependency layering
 
@@ -71,4 +71,4 @@ Dolos leans on a small number of foundational crates:
 - **[gasket](https://github.com/construkts/gasket-rs)** — the staged, concurrent pipeline framework used by the sync loop.
 - **redb** and **fjall** — the embedded storage engines behind the two storage backends.
 - **tokio** — the async runtime shared by the pipeline and every API server.
-- **tonic** (gRPC), **axum** (Mini-Blockfrost, Mini-Kupo), and **jsonrpsee** (TRP) — the serving frameworks.
+- **tonic** (gRPC), **axum** (Blockfrost, Mini-Kupo), and **jsonrpsee** (TRP) — the serving frameworks.

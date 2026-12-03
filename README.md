@@ -40,7 +40,7 @@ Dolos connects directly to the Cardano network using Ouroboros Node-to-Node (N2N
 
 | API | Protocol | Best For |
 |-----|----------|----------|
-| **MiniBF** | REST (Blockfrost-compatible) | Existing Blockfrost integrations, wallets, SDKs |
+| **Blockfrost** | REST (Blockfrost-compatible) | Existing Blockfrost integrations, wallets, SDKs |
 | **MiniKupo** | HTTP (Kupo-compatible) | Pattern-based UTxO matching, chain indexing |
 | **UTxO RPC** | gRPC / gRPC-Web | High-performance streaming, browser clients |
 | **TRP** | JSON-RPC (Tx3) | Transaction building with Tx3 framework |

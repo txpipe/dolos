@@ -44,9 +44,9 @@ Metrics are pushed every `telemetry.metrics_interval_seconds` (60 by default) as
 
 ## Serving
 
-Every request series carries `surface`: `minibf`, `minikupo`, `grpc` or `trp`.
+Every request series carries `surface`: `blockfrost`, `minikupo`, `grpc` or `trp`.
 
-### HTTP: MiniBF and MiniKupo
+### HTTP: Blockfrost and MiniKupo
 
 | series | meter | type, unit | labels | meaning |
 | ------ | ----- | ---------- | ------ | ------- |
@@ -54,7 +54,7 @@ Every request series carries `surface`: `minibf`, `minikupo`, `grpc` or `trp`.
 | `http.server.active_requests`<br />`http_server_active_requests` | `dolos-blockfrost`, `dolos-minikupo` | up-down counter, `{request}` | `surface`, `http.route`, `http.request.method` | Requests being answered now |
 | `dolos.http.server.request.dropped`<br />`dolos_http_server_request_dropped_total` | `dolos-blockfrost`, `dolos-minikupo` | counter, `{request}` | `surface`, `http.route`, `http.request.method` | Requests whose client went away before the answer |
 
-- `http.route` is the route template the request matched, such as `/addresses/{address}/utxos`, with MiniBF's `route_prefix` in front when one is set. A request no route matched is `unmatched`. The values are the routes the [MiniBF](../apis/minibf#coverage) and [MiniKupo](../apis/minikupo#coverage) pages list, with two differences on MiniKupo: its matches route is `/matches/{*pattern}`, and since MiniKupo also serves every route under `/v1`, each route has a second value with `/v1` in front, such as `/v1/metadata/{slot-no}`.
+- `http.route` is the route template the request matched, such as `/addresses/{address}/utxos`, with the Blockfrost API's `route_prefix` in front when one is set. A request no route matched is `unmatched`. The values are the routes the [Blockfrost](../apis/blockfrost#coverage) and [MiniKupo](../apis/minikupo#coverage) pages list, with two differences on MiniKupo: its matches route is `/matches/{*pattern}`, and since MiniKupo also serves every route under `/v1`, each route has a second value with `/v1` in front, such as `/v1/metadata/{slot-no}`.
 - `http.request.method` is the standard method (`GET`, `POST`, …), or `_OTHER` for any other.
 - `http.response.status_code` is the status the node answered.
 - The duration runs from the request reaching the node to its response head, the body not included. The request deadline (`request_timeout_seconds`) sits inside this measure, so a request it cut is a duration sample with status `504`, not a drop.
@@ -115,7 +115,7 @@ The query limiter bounds the blocking query work of the whole process, whichever
 - `dolos.query.blocking.duration` is how long a blocking closure ran, from its start on the blocking pool to its end, panics included.
 - `dolos.query.blocking.in_flight` counts the closures started and not yet ended. `dolos.query.blocking.outlived` counts those among them still running after their caller went away (the request's deadline cut it, or its client left): Dolos cannot stop a closure once it runs, so this work goes on holding its permit, and its heavy slot if any, until it ends.
 - The gauges read the limiter: `limiter.capacity` is `max_concurrent_queries` and `limiter.in_use` the permits running closures hold; `heavy.capacity` is `max_concurrent_heavy_scans` and `heavy.admitted` the slots taken, by live requests and by work that outlived its request; `heavy.share.capacity` is the permits heavy scans may hold together (half the capacity, at least one) and `heavy.share.in_use` the permits they hold. The gauges are reported by `daemon` and `serve`.
-- Only work run under the limiter is counted. Blocking work outside it appears in none of these series: MiniBF's off-chain metadata fetches, and the cache's disk-tier reads and writes around them. The cache's other fills run under the limiter, their disk-tier reads included.
+- Only work run under the limiter is counted. Blocking work outside it appears in none of these series: the Blockfrost API's off-chain metadata fetches, and the cache's disk-tier reads and writes around them. The cache's other fills run under the limiter, their disk-tier reads included.
 
 ## Sync
 
@@ -139,7 +139,7 @@ The query limiter bounds the blocking query work of the whole process, whichever
 | `dolos.sync.stage.phase`<br />`dolos_sync_stage_phase` | `dolos` | gauge, `{phase}` | `stage` | Phase of the stage: 0 bootstrap, 1 working, 2 teardown, 3 ended |
 | `dolos.sync.stage.busy_time`<br />`dolos_sync_stage_busy_time_seconds_total` | `dolos` | counter, `s` | `stage` | Time the stage spent executing work units, which for `pull` includes its waits |
 
-- The tip slot and block number are those of the newest block in the archive, under the `dolos-core` meter. An empty archive reports neither. They replace the `dolos_slot` and `dolos_block_number` series of MiniBF's former `/metrics` route. The tip lag is measured against that block too, and an empty archive reports none.
+- The tip slot and block number are those of the newest block in the archive, under the `dolos-core` meter. An empty archive reports neither. They replace the `dolos_slot` and `dolos_block_number` series of the Blockfrost API's former `/metrics` route. The tip lag is measured against that block too, and an empty archive reports none.
 - The other series are reported while a sync runs, by `daemon` and `sync catchup`. `stage` is `pull` (or `emulator` on a devnet), `apply` and, while following, `submit`.
 - The `dolos.sync.stage.*` series are the pipeline runtime's own per-stage counters and gauges, exported under the `dolos` meter with the stage's name in `stage`. `dolos.sync.stage.phase` is where the stage is in its life: `0` bootstrap (it is setting up, such as connecting to the peer), `1` working, `2` teardown, `3` ended. A stage that ends on its own while `daemon` runs is a failure: the node stops the rest of the pipeline and exits. `busy_time` grows while the stage executes a unit of work, and its `rate()` is the share of time spent there. For `apply` and `submit` that excludes waiting for their input, so it is the share of time they are busy. `pull` waits inside its units: for the peer's next block at the tip, for room in the apply stage's queue and for the backoff between attempts, so while a session is working its busy time stays near 1 and does not tell a slow peer. It reads near 0 while the stage is connecting in bootstrap, backoff included, and in `sync catchup` once the target is fixed and pull has stopped pulling.
 - `dolos.sync.caught_up` turns 1 once the WAL and the state committed the tip the peer reported when chain-sync first reached it, and stays 1 until the process exits. It is kept in memory, so it is 0 again after every start, however close to the tip the store is.
@@ -164,7 +164,7 @@ What the mempool holds, what becomes of each submitted transaction, and how long
 - In `dolos.mempool.txs`, `pending` is a transaction queued and not yet propagated; `inflight` covers the propagated, acknowledged and confirmed stages, until the transaction is finalized or dropped.
 - A transition's `state` is the stage reached: `pending`, `propagated`, `acknowledged`, `confirmed`, `finalized`, `dropped`, `rolled_back` (a rollback undid its confirmation, and it goes back to pending; only the in-memory mempool counts it, and with `persistent = true` the transaction is counted as `pending` again) or `unknown`. Each new confirmation of a transaction already confirmed is not counted again. Events the node missed under load are counted as `unknown`.
 - The confirmation time has the bucket boundaries 5, 10, 20, 30, 60, 120, 300, 600, 1800 and 3600 seconds. A transaction finalized in the block that confirms it is timed at finalization. The time is kept in memory only, so a transaction received before a restart is not timed, and one confirmed again after a rollback is not timed twice. When the node misses events under load, it checks the transactions it is timing against the mempool, so a confirmation it missed is timed when it notices, a little late.
-- A submission's `outcome` is `accepted`, `invalid` (phase-1 validation), `script_failed` (phase-2 validation), `duplicate` or `error`. Every submit API records it: gRPC, TRP and MiniBF.
+- A submission's `outcome` is `accepted`, `invalid` (phase-1 validation), `script_failed` (phase-2 validation), `duplicate` or `error`. Every submit API records it: gRPC, TRP and Blockfrost.
 - A stale transaction is one the node stops offering upstream after three offers no peer acknowledged. It counts once, and is reported by the submit stage of a following sync.
 
 ## Cache

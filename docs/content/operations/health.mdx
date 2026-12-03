@@ -29,7 +29,7 @@ Exactly one of `--live` and `--ready` is required. The checks run in order, and 
 4. for `--live`, the sync is not **wedged**: it is wedged when it has a session open with the upstream, the upstream's tip is ahead of the local one, and nothing advanced (no block applied, no rollback, no answer at a tip the stores hold) for `max_stall_seconds`;
 5. for `--ready`, the node is live, its sync **follows** the upstream, the local tip is within `max_lag_slots` of the upstream's and, when `max_tip_age_seconds` is set, the local tip's slot is at most that old by the wall clock.
 
-`--check-ports` adds one more step after a pass: connect to each serving listener the configuration enables (gRPC, MiniBF, MiniKupo, TRP, the Ouroboros socket, and the relay under `daemon` only). A listener bound to a wildcard address is reached on loopback. Each connection waits at most 2 seconds.
+`--check-ports` adds one more step after a pass: connect to each serving listener the configuration enables (gRPC, Blockfrost, MiniKupo, TRP, the Ouroboros socket, and the relay under `daemon` only). A listener bound to a wildcard address is reached on loopback. Each connection waits at most 2 seconds.
 
 The command exits `0` when the check passes and `3` when it fails, with one line on stderr naming the failed check and the values behind it; the [troubleshooting](./troubleshooting#dolos-health-failures) page lists each line. It exits `1` on an error, such as a configuration that doesn't load, and `2` on a malformed command line.
 
@@ -187,5 +187,5 @@ docker run -d \
 The check runs in the container's working directory, so it reads the same status file as the node. `docker inspect --format '{{json .State.Health}}' <container>` shows the last checks and their output.
 
 <Aside type="note">
-MiniBF's `/health` route always answers that the node is healthy, and MiniKupo serves no `/health` route. Neither is a readiness signal; probe with `dolos health` instead.
+The Blockfrost API's `/health` route always answers that the node is healthy, and MiniKupo serves no `/health` route. Neither is a readiness signal; probe with `dolos health` instead.
 </Aside>

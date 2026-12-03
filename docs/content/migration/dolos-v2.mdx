@@ -63,9 +63,10 @@ The node checks the file's `compatibility` declaration before anything else, and
 | `snapshot.state_epochs` | removed: a Stelae snapshot carries the state tip alone, and a past epoch is restored from a tip the registry kept |
 | `sync.sync_limit`, `chain.stop_epoch` | `sync_limit = "UntilTip"`: `dolos sync catchup`, which stops at the upstream tip unless `--follow`; `sync_limit = { MaxBlocks = N }`: removed, with no successor; `stop_epoch`: `--stop-epoch` on `dolos sync catchup`, `dolos bootstrap mithril` and `dolos bootstrap immutabledb` |
 | the query limit, fixed at 32 | `serve.max_concurrent_queries`, from 1 to 64 |
-| no limit on heavy scans, no request deadline | `serve.max_concurrent_heavy_scans` (32) and `serve.heavy_scan_queue_seconds` (5): a heavy MiniBF or MiniKupo request that waits out the queue is answered 503 with `Retry-After: 1`; `request_timeout_seconds` (120) of `serve.minibf` and `serve.minikupo`: a request past it is answered 504 |
+| no limit on heavy scans, no request deadline | `serve.max_concurrent_heavy_scans` (32) and `serve.heavy_scan_queue_seconds` (5): a heavy Blockfrost or MiniKupo request that waits out the queue is answered 503 with `Retry-After: 1`; `request_timeout_seconds` (120) of `serve.blockfrost` and `serve.minikupo`: a request past it is answered 504 |
 | `serve.grpc.tls_client_ca_root` | removed, and refused on load: the endpoint serves plaintext gRPC, so terminate TLS, mutual TLS included, at a reverse proxy |
-| `serve.minibf.url`, `serve.trp.extra_fees` | `serve.minibf.public_url`, `serve.trp.extra_fees_lovelace` |
+| `[serve.minibf]` | `[serve.blockfrost]`; a file that still names `[serve.minibf]` loads it as `[serve.blockfrost]` |
+| `serve.minibf.url`, `serve.trp.extra_fees` | `serve.blockfrost.public_url`, `serve.trp.extra_fees_lovelace` |
 | `logging.max_level`, `include_*` | `logging.level` and `logging.filter` (see [logging](#logging)) |
 | `telemetry.enabled` | the `[telemetry]` table's presence |
 | `/etc/dolos/daemon.toml` merged under `dolos.toml`; `_` between levels in environment variables | one file, `--config` or `./dolos.toml`; `DOLOS_` with `__` between levels |
@@ -126,7 +127,7 @@ path = "data"
 mode = "rolling"
 window = { unit = "slot", value = 2592000 }
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"
 
 [logging]
@@ -162,7 +163,7 @@ A custom network has no defaults, so it passes the Mithril and Stelae inputs exp
 | `include_trp` | `jsonrpsee-server=<level>` |
 | `include_fjall` | `fjall=<level>,lsm_tree=<level>` |
 | `include_otlp` | `opentelemetry=<level>` |
-| `include_minibf` | `minibf=<level>`, for MiniBF's request log |
+| `include_minibf` | `blockfrost=<level>`, for the Blockfrost API's request log |
 | `include_minikupo` | `minikupo=<level>`, for MiniKupo's request log |
 
 For example, `max_level = "debug"` with `include_pallas = true` becomes:
@@ -243,7 +244,7 @@ Along the way, every command that prints a report or records takes `--format tex
 | `dolos bootstrap --skip-if-not-empty`, `--resume` | `--skip-if-data` and `--continue`; the old spellings are gone, and `--continue` now follows the source (`dolos bootstrap mithril --continue`), not the `bootstrap` group |
 | `dolos snapshot publish`, `backfill` | `stelae-publisher publish`, `backfill`, in [`txpipe/stelae`](https://github.com/txpipe/stelae) |
 | `dolos snapshot digest`, `verify [--reproduce]`, `inspect` | `stelae-publisher digest`, `verify [--reproduce]`, `inspect` |
-| `dolos minibf …`, `dolos minikupo …` | removed: query the running node's MiniBF or MiniKupo HTTP endpoint instead |
+| `dolos minibf …`, `dolos minikupo …` | removed: query the running node's Blockfrost or MiniKupo HTTP endpoint instead |
 | `dolos cache …`, `dolos config check` | unchanged |
 | (none) | `dolos service install`, `uninstall`: the node as a systemd or launchd service |
 

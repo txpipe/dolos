@@ -128,7 +128,7 @@ Writes a configuration file, at `--config` or `./dolos.toml`, and nothing else. 
 | `--known-network NAME` | `mainnet`, `preprod` or `preview` |
 | `--remote-peer HOST:PORT` | the upstream peer, default the network's |
 | `--max-chain-history SLOTS` | keep a rolling history window of this many slots |
-| `--serve-grpc`, `--serve-minibf`, `--serve-minikupo`, `--serve-trp`, `--serve-ouroboros` `true\|false` | which APIs to serve |
+| `--serve-grpc`, `--serve-blockfrost`, `--serve-minikupo`, `--serve-trp`, `--serve-ouroboros` `true\|false` | which APIs to serve |
 | `--enable-relay true\|false` | serve other nodes as a relay |
 
 - **Opens:** nothing. It writes only the configuration file. A file that is there but does not load is refused and left as it is.

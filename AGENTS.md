@@ -71,7 +71,7 @@ The project follows a modular workspace architecture with clear separation of co
   - `mempool`: Transaction mempool implementation
   - `facade`: High-level domain operations (extends `dolos-core` facade)
 - **CLI Commands**: daemon, sync, serve, bootstrap (mithril/stelae/immutabledb), data
-- **Features**: Configurable service compilation (grpc, minibf, trp, mithril, utils)
+- **Features**: Configurable service compilation (grpc, blockfrost, trp, mithril, utils)
 
 #### `dolos-core` (Foundation)
 - **Purpose**: Core traits, types, and abstractions common to all Dolos components
@@ -163,7 +163,7 @@ The project follows a modular workspace architecture with clear separation of co
 
 #### `xtask` (Development Automation)
 - **Purpose**: Development task automation following cargo-xtask pattern
-- **Role**: Build scripts and development utilities, including `cargo xtask perf` — storage and minibf performance experiments with shared measurement and reporting; see `xtask/perf/README.md`
+- **Role**: Build scripts and development utilities, including `cargo xtask perf` — storage and blockfrost performance experiments with shared measurement and reporting; see `xtask/perf/README.md`
 
 ## Dependency Flow
 

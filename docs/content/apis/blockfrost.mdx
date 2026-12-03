@@ -1,5 +1,5 @@
 ---
-title: Mini Blockfrost
+title: Blockfrost API
 sidebar:
   order: 2
 ---
@@ -39,7 +39,7 @@ $ curl localhost:3000/blocks/latest | jq -S
 
 ### Using the Blockfrost SDKs
 
-Blockfrost's SDKs can (to the most part) be adapted to be used with the Dolos MiniBF endpoint.
+Blockfrost's SDKs can (to the most part) be adapted to be used with the Dolos Blockfrost endpoint.
 An example with the [Python SDK](https://github.com/blockfrost/blockfrost-python/) looks like this:
 
 ```python
@@ -63,7 +63,7 @@ The endpoints required for most tx builders to work are supported. Libraries lik
 
 ## Configuration
 
-The `serve.minibf` section controls the options for the MiniBF endpoint that can be used by clients.
+The `serve.blockfrost` section controls the options for the Blockfrost endpoint that can be used by clients. A file that names the table by its former name, `[serve.minibf]`, loads it as `[serve.blockfrost]`.
 
 | property           | type             | default                                                |
 | ------------------ | ---------------- | ------------------------------------------------------ |
@@ -85,14 +85,14 @@ The `serve.minibf` section controls the options for the MiniBF endpoint that can
 - `ipfs_gateways`: the gateways that resolve `ipfs://` governance-anchor URLs, tried in order; an empty list turns IPFS resolution off.
 - `request_timeout_seconds`: the deadline of every request, the wait for a heavy-scan slot included; past it the request is answered `504 Gateway Timeout`, with a Blockfrost error body (`"error": "Gateway Timeout"`).
 
-This is an example of the `serve.minibf` fragment with a `dolos.toml` configuration file.
+This is an example of the `serve.blockfrost` fragment with a `dolos.toml` configuration file.
 
 ```toml
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"
 permissive_cors = true
 token_registry_url = "https://token-registry.io"
-public_url = "https://minibf.local"
+public_url = "https://blockfrost.local"
 max_scan_items = 3000
 ```
 
@@ -119,7 +119,7 @@ They share one limit with MiniKupo's heavy matches, `serve.max_concurrent_heavy_
 }
 ```
 
-No other route is refused by this limit. Every route, heavy or not, answers `504 Gateway Timeout` once it runs past `request_timeout_seconds` (120 by default). Clients should retry both after a pause. A `/tx/submit` cut by the deadline may still reach the mempool, since its validation runs to the end. While this node holds that copy, it answers `400 Bad Request` to the same transaction and to any other that spends one of its inputs, so a 400 after a cut submit does not by itself mean the transaction was rejected. MiniBF serves no pending transactions: `/txs/{hash}` answers `404 Not Found` until this node has synced the block that holds the transaction. Build a replacement from other inputs only once this node's tip (`/blocks/latest`) is a few blocks past the transaction's upper validity bound and `/txs/{hash}` still answers 404. A transaction with no upper bound can still land at any later time, so the only safe replacement spends one of its inputs, which this node accepts only once it no longer holds the copy. See the [configuration schema](../configuration/schema#serve) for the settings.
+No other route is refused by this limit. Every route, heavy or not, answers `504 Gateway Timeout` once it runs past `request_timeout_seconds` (120 by default). Clients should retry both after a pause. A `/tx/submit` cut by the deadline may still reach the mempool, since its validation runs to the end. While this node holds that copy, it answers `400 Bad Request` to the same transaction and to any other that spends one of its inputs, so a 400 after a cut submit does not by itself mean the transaction was rejected. The Blockfrost API serves no pending transactions: `/txs/{hash}` answers `404 Not Found` until this node has synced the block that holds the transaction. Build a replacement from other inputs only once this node's tip (`/blocks/latest`) is a few blocks past the transaction's upper validity bound and `/txs/{hash}` still answers 404. A transaction with no upper bound can still land at any later time, so the only safe replacement spends one of its inputs, which this node accepts only once it no longer holds the copy. See the [configuration schema](../configuration/schema#serve) for the settings.
 
 `/tx/submit` takes the transaction's CBOR under `Content-Type: application/cbor`, read as Blockfrost reads it: the media type alone, in any letter case, so `application/cbor; charset=utf-8` is CBOR too. It answers the transaction's id as a JSON string, as Blockfrost does, so clients that parse the body as JSON read it. A body under any other content type, or none, gets `415 Unsupported Media Type`. A transaction the node refuses gets `400 Bad Request` with Blockfrost's error body, whose `message` is the node's reason, where Blockfrost's carries the submit API's. The same transaction submitted again while this node holds it gets `400 Bad Request`, as on Blockfrost: validation runs first and finds its inputs spent by the copy held. `409 Conflict` answers only a transaction the mempool's own check finds there already, and a node that cannot check a transaction answers `500 Internal Server Error`.
 
@@ -127,9 +127,9 @@ No other route is refused by this limit. Every route, heavy or not, answers `504
 
 Dolos provides many, but not all of the Blockfrost endpoints. The following list represent the endpoints currently supported by Dolos. How far their responses match Blockfrost's is measured in [Blockfrost Conformance](./blockfrost-conformance).
 
-MiniBF's `/health` route always answers `{"is_healthy": true}` while the server runs: it does not reflect the sync, so it is not a readiness signal. To tell whether the node is live or ready to serve, probe it with `dolos health`; see [Health Checks](../operations/health).
+The Blockfrost API's `/health` route always answers `{"is_healthy": true}` while the server runs: it does not reflect the sync, so it is not a readiness signal. To tell whether the node is live or ready to serve, probe it with `dolos health`; see [Health Checks](../operations/health).
 
-MiniBF no longer serves a `/metrics` route. Its `dolos_slot` and `dolos_block_number` series are now `dolos.sync.tip.slot` and `dolos.sync.tip.block_number`, exported over OTLP with every other series once [`telemetry`](../configuration/schema#telemetry) is configured; the [metric reference](../reference/metrics) lists them.
+The Blockfrost API no longer serves a `/metrics` route. Its `dolos_slot` and `dolos_block_number` series are now `dolos.sync.tip.slot` and `dolos.sync.tip.block_number`, exported over OTLP with every other series once [`telemetry`](../configuration/schema#telemetry) is configured; the [metric reference](../reference/metrics) lists them.
 
 | Endpoint                                                   | Description                                              |
 | ---------------------------------------------------------- | -------------------------------------------------------- |
