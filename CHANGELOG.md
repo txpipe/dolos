@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0-beta.3] - 2026-12-03
+
+### 🚀 Features
+
+- *(k8s)* Add a Helm chart for a serving dolos node (#1687)
+
+### 🐛 Bug Fixes
+
+- *(minibf)* Write integral protocol parameters as integers (#1693)
+- *(minibf)* Tx submit json (#1683)
+- *(o7s)* Return an error for era queries on a store with no eras (#1723)
+- *(relay)* Answer a peer's first FindIntersect instead of panicking (#1725)
+- *(minibf)* Serve every page of /governance/dreps (#1728)
+- *(minibf)* Write integral counts and margins as integers where Blockfrost does (#1726)
+
+### 🧪 Testing
+
+- *(serve)* Cover era queries on a fresh store with no cursor (#1724)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(deny)* Accept RUSTSEC-2026-0620 for curve25519-dalek 4.x (#1694)
+
 ## [2.0.0-beta.2] - 2026-11-28
 
 ### 🚀 Features
@@ -20,6 +43,10 @@ All notable changes to this project will be documented in this file.
 
 - *(minibf)* State Blockfrost conformance and the address-stats size at the beta.1 candidate (#1679)
 - *(health)* Add a health checks page with Kubernetes, systemd and Docker probe recipes (#1682)
+
+### Release
+
+- V2.0.0-beta.2
 
 ## [2.0.0-beta.1] - 2026-11-23
 
