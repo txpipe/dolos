@@ -37,7 +37,7 @@ the validated warmup response's complete hash.
 ## Run both arms
 
 ```sh
-"$XTASK" perf minibf http --url http://127.0.0.1:3000 --manifest mainnet.json \
+"$XTASK" perf blockfrost http --url http://127.0.0.1:3000 --manifest mainnet.json \
   --server-binary /path/to/baseline/dolos --server-revision BASELINE_COMMIT \
   --run mainnet-01 --label baseline --out mainnet.jsonl --repeat 1 --repeat-start 0
 ```
@@ -45,7 +45,7 @@ the validated warmup response's complete hash.
 Run the candidate with its URL, binary, revision and label. Keep the manifest,
 run name and request settings identical. Repeat with increasing `--repeat-start`,
 alternating arm order; use at least three pairs before applying
-[`perf minibf check`](minibf.md#compare-revisions) to the combined JSONL.
+[`perf blockfrost check`](blockfrost.md#compare-revisions) to the combined JSONL.
 Authentication requires HTTPS. `--project-id-env VARIABLE_NAME` reads a secret without
 recording its value in the command.
 

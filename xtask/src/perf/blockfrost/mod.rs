@@ -16,7 +16,7 @@ use std::{
 use super::load::drive_requests;
 use anyhow::Context;
 use clap::Parser;
-use dolos_core::{config::MinibfConfig, Domain, SyncExt};
+use dolos_core::{config::BlockfrostConfig, Domain, SyncExt};
 use dolos_testing::{
     performance::{ApiFixture, FixtureShape},
     toy_domain::FjallStores,
@@ -56,7 +56,7 @@ pub fn dispatch(command: Cmd) -> anyhow::Result<()> {
             let records = super::report::load(&files)?;
             let (rendered, passed) = report::assess(&records, &budgets);
             print!("{rendered}");
-            anyhow::ensure!(passed, "minibf comparison did not pass; see report");
+            anyhow::ensure!(passed, "blockfrost comparison did not pass; see report");
             Ok(())
         }
     }
@@ -250,7 +250,8 @@ async fn measure_case(args: &Args, name: &str, rate: u64) -> anyhow::Result<(Val
         !args.live || case.live,
         "{name} changes its expected response during live sync"
     );
-    let config = MinibfConfig::new("127.0.0.1:0".parse()?).with_max_scan_items(args.max_scan_items);
+    let config =
+        BlockfrostConfig::new("127.0.0.1:0".parse()?).with_max_scan_items(args.max_scan_items);
     let router = dolos_blockfrost::build_router(config, fixture.domain.clone());
     let (_, expected_response) = cases::response(router.clone(), &case)
         .await
@@ -382,7 +383,7 @@ async fn measure_case(args: &Args, name: &str, rate: u64) -> anyhow::Result<(Val
     };
     let counters = measure::counters().delta(&before);
     let mut metrics = measured?;
-    metrics["kind"] = json!("minibf");
+    metrics["kind"] = json!("blockfrost");
     metrics["workload"] = json!(name);
     metrics["work"] = serde_json::to_value(fixture.domain.archive().counters.snapshot())?;
     metrics["work_scope"] = json!(if args.live { "api-and-writer" } else { "api" });
@@ -447,7 +448,10 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     for repeat in args.repeat_start..args.repeat_start + args.repeat {
         for rate in &rates {
             for name in &selected {
-                eprintln!("minibf {} repeat {repeat}: {name} rate={rate}", args.label);
+                eprintln!(
+                    "blockfrost {} repeat {repeat}: {name} rate={rate}",
+                    args.label
+                );
                 let (fixture, metrics) = runtime.block_on(measure_case(&args, name, *rate))?;
                 failed |= ["errors", "timeouts", "rejected"]
                     .iter()
@@ -488,14 +492,15 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         !failed,
-        "one or more minibf workloads failed, timed out, overloaded or missed required parallel coverage; results retained"
+        "one or more blockfrost workloads failed, timed out, overloaded or missed required parallel coverage; results retained"
     );
     Ok(())
 }
 
 pub fn compare(args: CompareArgs) -> anyhow::Result<()> {
-    let parsed =
-        ChildArgs::try_parse_from(std::iter::once("minibf".to_string()).chain(args.args.clone()))?;
+    let parsed = ChildArgs::try_parse_from(
+        std::iter::once("blockfrost".to_string()).chain(args.args.clone()),
+    )?;
     parsed.args.validate()?;
     let mut binaries = std::collections::BTreeMap::new();
     for spec in &args.bins {
@@ -544,7 +549,7 @@ pub fn compare(args: CompareArgs) -> anyhow::Result<()> {
         for (label, binary) in ordered {
             let status = std::process::Command::new(binary)
                 .arg("perf")
-                .arg("minibf")
+                .arg("blockfrost")
                 .arg("run")
                 .args(&child_args)
                 .arg("--label")

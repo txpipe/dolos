@@ -24,7 +24,7 @@ pub const DURATION_BOUNDARIES: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
 
-/// The surface that served a request: `minibf`, `minikupo`, `grpc`, `trp`.
+/// The surface that served a request: `blockfrost`, `minikupo`, `grpc`, `trp`.
 pub const SURFACE: &str = "surface";
 
 /// A pipeline stage.

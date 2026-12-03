@@ -11,7 +11,7 @@ Blockfrost-compatible HTTP API service for the Dolos Cardano data node.
 The [Blockfrost OpenAPI specification](https://github.com/blockfrost/openapi) serves every endpoint under `/api/v0`. Set `route_prefix` to do the same:
 
 ```toml
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:3000"
 route_prefix = "/api/v0"
 ```
@@ -41,7 +41,7 @@ Every route moves under the prefix, `/health` included. Left unset, the routes a
 
 ### Configuration
 ```toml
-[minibf]
+[blockfrost]
 enabled = true
 port = 8080
 host = "0.0.0.0"

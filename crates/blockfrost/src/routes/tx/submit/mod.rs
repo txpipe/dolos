@@ -100,7 +100,7 @@ where
         .query()
         .run_blocking(move |domain| {
             let chain = domain.read_chain();
-            domain.receive_tx("minibf", &chain, &cbor)
+            domain.receive_tx("blockfrost", &chain, &cbor)
         })
         .await;
 

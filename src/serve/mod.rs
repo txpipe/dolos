@@ -23,8 +23,8 @@ pub mod o7s_win;
 #[cfg(windows)]
 pub use o7s_win as o7s;
 
-#[cfg(feature = "minibf")]
-pub use dolos_blockfrost as minibf;
+#[cfg(feature = "blockfrost")]
+pub use dolos_blockfrost as blockfrost;
 
 #[cfg(feature = "minikupo")]
 pub use dolos_minikupo as minikupo;
@@ -78,12 +78,12 @@ pub fn load_drivers(
         all_drivers.push(task);
     }
 
-    #[cfg(feature = "minibf")]
-    if let Some(cfg) = config.minibf {
-        info!("found minibf config");
+    #[cfg(feature = "blockfrost")]
+    if let Some(cfg) = config.blockfrost {
+        info!("found blockfrost config");
 
         let driver =
-            minibf::Driver::run(cfg.clone(), domain.clone(), CancelTokenImpl(exit.clone()));
+            blockfrost::Driver::run(cfg.clone(), domain.clone(), CancelTokenImpl(exit.clone()));
 
         let task = tokio::spawn(driver);
 

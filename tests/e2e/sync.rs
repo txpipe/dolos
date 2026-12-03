@@ -245,13 +245,13 @@ fn catchup_fails_once_its_upstream_stops(workspace: &ScenarioWorkspace) {
     assert_eq!(peer.headers_sent(), 50);
 }
 
-/// The scenario, serving minibf on its second port as well.
-fn serve_minibf(workspace: &ScenarioWorkspace) {
+/// The scenario, serving blockfrost on its second port as well.
+fn serve_blockfrost(workspace: &ScenarioWorkspace) {
     let path = workspace.path().join("dolos.toml");
     let mut config = std::fs::read_to_string(&path).expect("failed to read the config");
 
     config.push_str(&format!(
-        "\n[serve.minibf]\nlisten_address = \"127.0.0.1:{}\"\n",
+        "\n[serve.blockfrost]\nlisten_address = \"127.0.0.1:{}\"\n",
         workspace.port(1)
     ));
 
@@ -261,7 +261,7 @@ fn serve_minibf(workspace: &ScenarioWorkspace) {
 /// A serving daemon whose sync gives up on its upstream exits 1 with the
 /// cause, so that a supervisor restarts it.
 fn daemon_fails_once_its_sync_gives_up(workspace: &ScenarioWorkspace) {
-    serve_minibf(workspace);
+    serve_blockfrost(workspace);
 
     // Every session closes on its first request, delivering nothing.
     let peer = local_peer(

@@ -7,8 +7,8 @@ comparison establishes mainnet capacity.
 | Guide | Commands | Subject |
 |---|---|---|
 | [Storage](storage.md) | `perf storage run`, `node`, `train`, `evaluate` | Compression, I/O, import and storage-facing RPC |
-| [Minibf](minibf.md) | `perf minibf run`, `compare`, `check` | In-process routes, live replay and version comparisons |
-| [HTTP calibration](http.md) | `perf minibf http` | Minibf on prepared, populated nodes |
+| [Blockfrost](blockfrost.md) | `perf blockfrost run`, `compare`, `check` | In-process routes, live replay and version comparisons |
+| [HTTP calibration](http.md) | `perf blockfrost http` | Blockfrost on prepared, populated nodes |
 
 ## Build and run
 
@@ -28,13 +28,13 @@ each experiment because measurements append JSONL records.
 "$XTASK" perf report results.jsonl
 ```
 
-Reporting accepts storage, minibf or mixed records. It renders findings;
-`perf minibf check` additionally exits nonzero when a comparison cannot pass.
+Reporting accepts storage, blockfrost or mixed records. It renders findings;
+`perf blockfrost check` additionally exits nonzero when a comparison cannot pass.
 Match corpus, host, build settings, cache, durability and load across arms.
 Missing counters are unavailable, not zero; simulated cold-cache results are
 not equivalent to physical cold reads.
 
-Paired minibf acceptance also requires a measured-duration floor. Fixed-count
+Paired blockfrost acceptance also requires a measured-duration floor. Fixed-count
 smoke runs remain useful harness checks but cannot pass merely because they meet
 the sample count. Live multi-body replay is diagnostic coverage of the full
 work-unit lifecycle and automatic archive encoding; it does not change or claim
@@ -42,9 +42,9 @@ equivalence with production's single-body tip-sync cadence.
 
 ## Layout and compatibility
 
-`xtask::perf::{storage,minibf}` share measurement, provenance, load generation
+`xtask::perf::{storage,blockfrost}` share measurement, provenance, load generation
 and reporting. Reusable chain fixtures and store counters live in `dolos-testing`.
-Harness checks are `perf_cli`, `storage_perf_smoke` and `minibf_perf`; CI runs
+Harness checks are `perf_cli`, `storage_perf_smoke` and `blockfrost_perf`; CI runs
 correctness checks, not noisy wall-clock thresholds.
 
 `archive-bench` remains a legacy storage command; `bench` aliases `storage run`.

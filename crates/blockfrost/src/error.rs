@@ -265,7 +265,7 @@ impl IntoResponse for Error {
                 Json(ErrorBody::new(
                     400,
                     "Bad Request",
-                    "Invalid path. Please check https://docs.txpipe.io/dolos/apis/minibf",
+                    "Invalid path. Please check https://docs.txpipe.io/dolos/apis/blockfrost",
                 )),
             )
                 .into_response(),

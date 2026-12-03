@@ -289,7 +289,7 @@ mod tests {
 
         let ghost: Token = ([0x6f; 28], b"GHOST".to_vec());
 
-        let app = app_with(minibf(), |tip, address| {
+        let app = app_with(blockfrost(), |tip, address| {
             vec![
                 block(
                     tip + 1,
@@ -319,7 +319,9 @@ mod tests {
     mod chain {
         use std::collections::BTreeMap;
 
-        use dolos_core::{config::MinibfConfig, import::ImportExt as _, RawBlock, StateStore as _};
+        use dolos_core::{
+            config::BlockfrostConfig, import::ImportExt as _, RawBlock, StateStore as _,
+        };
         use dolos_testing::synthetic::SyntheticBlockConfig;
         use pallas::{
             codec::utils::{
@@ -485,14 +487,14 @@ mod tests {
             .to_vec()
         }
 
-        pub fn minibf() -> MinibfConfig {
-            MinibfConfig::new("[::]:0".parse().unwrap())
+        pub fn blockfrost() -> BlockfrostConfig {
+            BlockfrostConfig::new("[::]:0".parse().unwrap())
         }
 
         /// The chain, then what `blocks` builds from its tip slot and the
-        /// address of its vectors, served with `minibf`.
+        /// address of its vectors, served with `blockfrost`.
         pub fn app_with(
-            minibf: MinibfConfig,
+            blockfrost: BlockfrostConfig,
             blocks: impl FnOnce(u64, &[u8]) -> Vec<RawBlock>,
         ) -> TestApp {
             let cfg = SyntheticBlockConfig {
@@ -506,7 +508,7 @@ mod tests {
             let address = Address::from_bech32(&vectors.address).unwrap().to_vec();
             domain.import_blocks(blocks(tip, &address)).unwrap();
 
-            TestApp::from_domain(domain, vectors, None, minibf)
+            TestApp::from_domain(domain, vectors, None, blockfrost)
         }
 
         pub async fn extended_of(app: &TestApp) -> AddressContentExtended {
@@ -583,7 +585,7 @@ mod tests {
         /// Every policy's pair, each reference token held elsewhere.
         fn app(max_scan_items: u64) -> TestApp {
             app_with(
-                minibf().with_max_scan_items(max_scan_items),
+                blockfrost().with_max_scan_items(max_scan_items),
                 |tip, address| {
                     POLICIES
                         .iter()
@@ -637,7 +639,7 @@ mod tests {
             let [policy, _] = POLICIES;
 
             let app = app_with(
-                minibf().with_max_scan_items(max_scan_items),
+                blockfrost().with_max_scan_items(max_scan_items),
                 |tip, address| pair(tip + 1, policy, address, address),
             );
 
@@ -716,7 +718,7 @@ mod tests {
         /// answers the decimals its reference datum declares.
         #[tokio::test]
         async fn a_fungible_user_token_answers_its_datum_decimals() {
-            let app = app_with(minibf(), |tip, address| {
+            let app = app_with(blockfrost(), |tip, address| {
                 vec![fungible_pair(tip + 1, address)]
             });
 
@@ -776,7 +778,7 @@ mod tests {
             });
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut config = minibf();
+            let mut config = blockfrost();
             config.token_registry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
             let server =
                 tokio::spawn(async move { axum::serve(listener, registry).await.unwrap() });
@@ -854,7 +856,7 @@ mod tests {
             let seen: Arc<Mutex<Vec<usize>>> = Default::default();
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut config = minibf();
+            let mut config = blockfrost();
             config.token_registry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
 
             let registry = tokio::spawn({
@@ -957,7 +959,7 @@ mod tests {
         /// The chain, then a block that mints one of each of `tokens` to the
         /// address, served with the token registry at `url`.
         fn app_holding(url: String, tokens: &[Token]) -> TestApp {
-            let mut config = minibf();
+            let mut config = blockfrost();
             config.token_registry_url = Some(url);
 
             app_with(config, |tip, address| {

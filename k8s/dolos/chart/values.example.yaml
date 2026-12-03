@@ -16,7 +16,7 @@ config:
   compatibility: v2-beta.1
 
 serve:
-  minibf:
+  blockfrost:
     settings:
       token_registry_url: https://tokens.cardano.org
       max_scan_items: 3000

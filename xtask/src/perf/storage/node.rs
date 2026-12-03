@@ -1,6 +1,6 @@
 //! Node-level workloads: a `dolos` binary driven through the paths an
 //! operator's node takes — `bootstrap immutabledb` over a node immutable
-//! directory for ingestion, and `serve` with minibf for reads — so two
+//! directory for ingestion, and `serve` with blockfrost for reads — so two
 //! revisions can be measured on the same host, corpus, durability and
 //! concurrency. The binaries are given as `LABEL=PATH[:STORAGE_VERSION]`,
 //! the version only for a binary that predates v2 configuration, and every
@@ -1717,7 +1717,7 @@ mod tests {
         assert!(toml.contains(&format!("byron_path = {:?}", byron.display().to_string())));
         assert!(toml.contains("[serve.grpc]\nlisten_address = \"127.0.0.1:3900\""));
         assert!(toml.contains("magic = 42\nis_testnet = true"));
-        assert!(!toml.contains("minibf"));
+        assert!(!toml.contains("blockfrost"));
 
         let current = Bin::parse("candidate=target/release/dolos").unwrap();
         let toml = config_toml(&current, genesis, 42, true, grpc);
@@ -1729,7 +1729,7 @@ mod tests {
         assert_eq!((cardano.magic, cardano.is_testnet), (42, true));
         assert_eq!(cardano.genesis.byron_path, byron);
         assert_eq!(config.serve.grpc.unwrap().listen_address, "127.0.0.1:3900");
-        assert!(config.serve.minibf.is_none());
+        assert!(config.serve.blockfrost.is_none());
     }
 
     #[test]

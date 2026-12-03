@@ -208,7 +208,7 @@ grpc = [
     "prost",
     "prost-types",
 ]
-minibf = [
+blockfrost = [
     "dolos-blockfrost",
     "axum",
     "tower-http/cors",
@@ -228,7 +228,7 @@ trp = ["dolos-trp"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 # Default features - includes all services
-default = ["mithril", "utils", "grpc", "minibf", "minikupo", "trp", "jemalloc"]
+default = ["mithril", "utils", "grpc", "blockfrost", "minikupo", "trp", "jemalloc"]
 
 # Line tables keep file:line in backtraces and panics while cutting the dev and
 # test targets by ~40%; set CARGO_PROFILE_DEV_DEBUG=full for a debugger session

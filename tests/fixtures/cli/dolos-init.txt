@@ -11,8 +11,8 @@ Options:
           How much history of the chain to keep on disk
       --serve-grpc <SERVE_GRPC>
           Serve clients via gRPC [possible values: true, false]
-      --serve-minibf <SERVE_MINIBF>
-          Serve clients minibf via HTTP [possible values: true, false]
+      --serve-blockfrost <SERVE_BLOCKFROST>
+          Serve clients via the Blockfrost HTTP API [possible values: true, false]
       --serve-minikupo <SERVE_MINIKUPO>
           Serve clients via a MiniKupo-compatible HTTP endpoint [possible values: true, false]
       --serve-trp <SERVE_TRP>

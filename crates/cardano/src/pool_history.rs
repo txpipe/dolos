@@ -1,4 +1,4 @@
-//! What minibf reads of a pool's history: where it first registered and the
+//! What blockfrost reads of a pool's history: where it first registered and the
 //! blocks it minted over its life. Neither is in state. The archive rebuilds
 //! both, and two cache namespaces (decision 0059) keep what sealed data gives
 //! of them for the list routes.

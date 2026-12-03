@@ -1,13 +1,13 @@
 use std::time::Duration;
 
 use axum::{routing::get, Json, Router};
-use dolos_core::{config::MinibfConfig, Domain};
+use dolos_core::{config::BlockfrostConfig, Domain};
 use dolos_testing::{
     performance::{ApiFixture, FixtureShape},
     toy_domain::{FjallStores, MemoryStores, ToyStores},
 };
 use serde_json::{json, Value};
-use xtask::perf::minibf::{
+use xtask::perf::blockfrost::{
     cases, drive,
     report::{assess, Budgets},
 };
@@ -17,7 +17,7 @@ fn http_credentials_are_rejected_before_loading_inputs_or_secrets() {
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-xtask"))
         .args([
             "perf",
-            "minibf",
+            "blockfrost",
             "http",
             "--url",
             "http://127.0.0.1:1",
@@ -46,7 +46,7 @@ fn http_credentials_are_rejected_before_loading_inputs_or_secrets() {
 async fn verify_fixture<Stores: ToyStores>(stores: Stores) {
     let fixture = ApiFixture::new(stores, FixtureShape::default()).unwrap();
     let router = dolos_blockfrost::build_router(
-        MinibfConfig::new("127.0.0.1:0".parse().unwrap()),
+        BlockfrostConfig::new("127.0.0.1:0".parse().unwrap()),
         fixture.domain.clone(),
     );
     for case in cases::cases(&fixture) {
@@ -104,7 +104,7 @@ async fn route_fixtures_and_work_guards_on_fjall() {
 async fn verify_asset_listing<Stores: ToyStores>(stores: Stores) {
     let fixture = ApiFixture::new(stores, FixtureShape::default()).unwrap();
     let router = dolos_blockfrost::build_router(
-        MinibfConfig::new("127.0.0.1:0".parse().unwrap()),
+        BlockfrostConfig::new("127.0.0.1:0".parse().unwrap()),
         fixture.domain.clone(),
     );
     let vectors = &fixture.vectors;
@@ -207,7 +207,7 @@ fn record(label: &str, repeat: u64, p95: f64) -> Value {
         "fixture": {"schema": 1, "seed": 0, "response_sha256": "c".repeat(64)},
         "settings": {"requests": 1000, "rate": 0},
         "metrics": {
-            "kind": "minibf", "workload": "test", "requests": 1000,
+            "kind": "blockfrost", "workload": "test", "requests": 1000,
             "completed": 1000, "errors": 0, "timeouts": 0, "rejected": 0,
             "elapsed_seconds": 2.0,
             "latency": {"count": 1000, "p95_us": p95, "p99_us": p95 * 2.0},
@@ -311,7 +311,7 @@ fn live_replay_cli_records_writer_progress() {
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-xtask"))
         .args([
             "perf",
-            "minibf",
+            "blockfrost",
             "run",
             "--run",
             "smoke",
@@ -358,7 +358,7 @@ fn live_replay_rejects_invalid_batch_coverage_and_short_tails() {
     let invalid_output = temp.path().join("invalid.jsonl");
     let base = [
         "perf",
-        "minibf",
+        "blockfrost",
         "run",
         "--run",
         "invalid",
@@ -441,7 +441,7 @@ async fn http_calibration_checks_responses_and_refuses_tip_changes() {
             std::process::Command::new(env!("CARGO_BIN_EXE_cargo-xtask"))
                 .args([
                     "perf",
-                    "minibf",
+                    "blockfrost",
                     "http",
                     "--run",
                     "smoke",

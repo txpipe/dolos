@@ -1,4 +1,4 @@
-//! Request metrics of the MiniBF server.
+//! Request metrics of the Blockfrost API server.
 //!
 //! [`record`] times every request with the shared HTTP request instruments,
 //! labelled by route template, method and status. It runs outside the
@@ -14,11 +14,11 @@ use axum::{
 use dolos_core::telemetry::requests::{Family, RequestMetrics};
 use opentelemetry::KeyValue;
 
-/// The meter of the MiniBF server's instruments.
+/// The meter of the Blockfrost API server's instruments.
 pub const METER: &str = "dolos-blockfrost";
 
-/// The `surface` label of the MiniBF server's samples.
-pub const SURFACE: &str = "minibf";
+/// The `surface` label of the Blockfrost API server's samples.
+pub const SURFACE: &str = "blockfrost";
 
 const HTTP_ROUTE: &str = "http.route";
 const HTTP_REQUEST_METHOD: &str = "http.request.method";
@@ -92,13 +92,13 @@ mod tests {
 
     fn duration(method: &str, route: &str, status: u16) -> String {
         format!(
-            "{DURATION}{{http.request.method={method},http.response.status_code={status},http.route={route},surface=minibf}} count=1"
+            "{DURATION}{{http.request.method={method},http.response.status_code={status},http.route={route},surface=blockfrost}} count=1"
         )
     }
 
     fn active(method: &str, route: &str, value: i64) -> String {
         format!(
-            "{ACTIVE}{{http.request.method={method},http.route={route},surface=minibf}} {value}"
+            "{ACTIVE}{{http.request.method={method},http.route={route},surface=blockfrost}} {value}"
         )
     }
 
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(
             app.metric_points(DROPPED),
             [format!(
-                "{DROPPED}{{http.request.method=GET,http.route={route},surface=minibf}} 1"
+                "{DROPPED}{{http.request.method=GET,http.route={route},surface=blockfrost}} 1"
             )]
         );
         assert_eq!(app.metric_points(ACTIVE), [active("GET", route, 0)]);

@@ -28,9 +28,9 @@ use tower_http::{
 use tracing::Level;
 
 use dolos_core::{
-    config::MinibfConfig, telemetry::requests::RequestMetrics, ArchiveStore as _, AsyncQueryFacade,
-    BlockSlot, CancelToken, Domain, EraCbor, LogEntity, QueryLimiter, RangeOf, ServeError,
-    StateEntity, StateError, StateStore as _, SubmitExt, TxOrder,
+    config::BlockfrostConfig, telemetry::requests::RequestMetrics, ArchiveStore as _,
+    AsyncQueryFacade, BlockSlot, CancelToken, Domain, EraCbor, LogEntity, QueryLimiter, RangeOf,
+    ServeError, StateEntity, StateError, StateStore as _, SubmitExt, TxOrder,
 };
 
 mod error;
@@ -66,7 +66,7 @@ pub(crate) fn log_and_500<E: std::fmt::Debug>(context: &str) -> impl Fn(E) -> St
 #[derive(Clone)]
 pub struct Facade<D: Domain> {
     pub inner: D,
-    pub config: MinibfConfig,
+    pub config: BlockfrostConfig,
 }
 
 impl<D: Domain> Deref for Facade<D> {
@@ -319,7 +319,7 @@ async fn timeout_body(response: Response) -> Response {
 
 pub struct Driver;
 
-pub fn build_router<D>(cfg: MinibfConfig, domain: D) -> Router
+pub fn build_router<D>(cfg: BlockfrostConfig, domain: D) -> Router
 where
     D: Domain + SubmitExt + Clone + Send + Sync + 'static,
     Option<AccountState>: From<D::Entity>,
@@ -779,7 +779,7 @@ where
             trace::TraceLayer::new_for_http()
                 .make_span_with(|request: &Request<_>| {
                     tracing::info_span!(
-                        target: "minibf",
+                        target: "blockfrost",
                         "request",
                         method = %request.method(),
                         uri = %request.uri(),
@@ -791,7 +791,7 @@ where
                      latency: std::time::Duration,
                      span: &tracing::Span| {
                         tracing::event!(
-                            target: "minibf",
+                            target: "blockfrost",
                             parent: span,
                             Level::INFO,
                             status = %response.status(),
@@ -832,7 +832,7 @@ where
     Option<GovState>: From<D::Entity>,
     Option<MetadataLabelState>: From<D::Entity>,
 {
-    type Config = MinibfConfig;
+    type Config = BlockfrostConfig;
 
     async fn run(cfg: Self::Config, domain: D, cancel: C) -> Result<(), ServeError> {
         let storage_path = domain.storage_config().path.clone();
@@ -872,7 +872,7 @@ mod route_prefix_tests {
             json!({
                 "status_code": 400,
                 "error": "Bad Request",
-                "message": "Invalid path. Please check https://docs.txpipe.io/dolos/apis/minibf",
+                "message": "Invalid path. Please check https://docs.txpipe.io/dolos/apis/blockfrost",
             }),
             "{path}"
         );
@@ -970,7 +970,7 @@ mod tests {
                 json!({
                     "status_code": 400,
                     "error": "Bad Request",
-                    "message": "Invalid path. Please check https://docs.txpipe.io/dolos/apis/minibf",
+                    "message": "Invalid path. Please check https://docs.txpipe.io/dolos/apis/blockfrost",
                 }),
                 "unexpected body for {path}"
             );
@@ -1031,7 +1031,7 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         use dolos_core::{
-            config::MinibfConfig, indexes::ArchiveIndexDelta, ArchiveStore as _,
+            config::BlockfrostConfig, indexes::ArchiveIndexDelta, ArchiveStore as _,
             ArchiveWriter as _, ChainPoint, Domain as _,
         };
         use dolos_testing::{
@@ -1085,7 +1085,7 @@ mod tests {
         };
         let facade = Facade {
             inner: domain.clone(),
-            config: MinibfConfig::new("[::]:0".parse().expect("invalid listen address")),
+            config: BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address")),
         };
 
         let before = reads();

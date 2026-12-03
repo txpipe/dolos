@@ -155,7 +155,7 @@ pub fn tx_stats(
     Ok(out)
 }
 
-/// minibf's fold over one block for `/addresses/{address}/total`, lifted:
+/// blockfrost's fold over one block for `/addresses/{address}/total`, lifted:
 /// what each tx moved through the addresses `matches` accepts, and the txs
 /// that moved any of them.
 pub fn sum_block_txs(
@@ -185,7 +185,7 @@ pub fn sum_block_txs(
     Ok(())
 }
 
-/// minibf's fold over one block for `/accounts/{stake}/addresses/total`,
+/// blockfrost's fold over one block for `/accounts/{stake}/addresses/total`,
 /// lifted: [`sum_block_txs`] over the addresses of `account`.
 pub fn sum_account_block_txs(
     totals: &mut AddressStats,

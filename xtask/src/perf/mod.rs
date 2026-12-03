@@ -1,7 +1,7 @@
+pub mod blockfrost;
 pub mod dictionary;
 pub mod load;
 pub mod measure;
-pub mod minibf;
 pub mod report;
 pub mod storage;
 
@@ -12,8 +12,11 @@ pub enum Cmd {
         about = "Storage, codec and import performance experiments"
     )]
     Storage(storage::Cmd),
-    #[command(subcommand, about = "Minibf endpoint and HTTP performance experiments")]
-    Minibf(minibf::Cmd),
+    #[command(
+        subcommand,
+        about = "Blockfrost endpoint and HTTP performance experiments"
+    )]
+    Blockfrost(blockfrost::Cmd),
     #[command(about = "Render shared benchmark records")]
     Report {
         #[arg(required = true)]
@@ -24,7 +27,7 @@ pub enum Cmd {
 pub fn run(command: Cmd) -> anyhow::Result<()> {
     match command {
         Cmd::Storage(command) => storage::run(command),
-        Cmd::Minibf(command) => minibf::dispatch(command),
+        Cmd::Blockfrost(command) => blockfrost::dispatch(command),
         Cmd::Report { files } => {
             print!("{}", report::render(&report::load(&files)?));
             Ok(())

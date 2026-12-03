@@ -7,7 +7,7 @@
 //! writes each pool's tally onto the snapshot that becomes `mark`, with the
 //! filters of the reward calculation: a pool counts only if it exists in E-1
 //! and is not retired there. The values rotate to `set` and `go` with the
-//! snapshot, where minibf and RUPD read them.
+//! snapshot, where blockfrost and RUPD read them.
 //!
 //! The same shards write the opening epoch's account-epoch rows with the stake
 //! leg alone, from the distribution of E-2 (`mark` before rotation), so the

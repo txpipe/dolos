@@ -1,7 +1,7 @@
 use clap::Parser;
 use dolos_cardano::networks::{self, KnownNetwork, Peer};
 use dolos_core::config::{
-    ChainConfig, GrpcConfig, HistoryConfig, HistoryWindow, MinibfConfig, MinikupoConfig,
+    BlockfrostConfig, ChainConfig, GrpcConfig, HistoryConfig, HistoryWindow, MinikupoConfig,
     PeerConfig, RelayConfig, RootConfig, TrpConfig, UpstreamConfig,
 };
 use inquire::{Confirm, MultiSelect, Select, Text};
@@ -59,7 +59,7 @@ impl From<HistoryPrunningOptions> for HistoryConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AvailableApi {
     UtxoRpc,
-    Minibf,
+    Blockfrost,
     Minikupo,
     Trp,
     #[cfg(unix)]
@@ -70,7 +70,7 @@ impl Display for AvailableApi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UtxoRpc => f.write_str("UTxO RPC (gRPC): Performant API for UTxO blockchains"),
-            Self::Minibf => f.write_str("Mini-Blockfrost (HTTP): Blockfrost-compatible API"),
+            Self::Blockfrost => f.write_str("Blockfrost (HTTP): Blockfrost API"),
             Self::Minikupo => f.write_str("Mini-Kupo (HTTP): Kupo-compatible API"),
             Self::Trp => f.write_str("TRP (JSON-RPC): Tx3 transaction resolver protocol"),
             #[cfg(unix)]
@@ -85,14 +85,14 @@ impl AvailableApi {
     #[cfg(unix)]
     const VARIANTS: &'static [Self] = &[
         Self::UtxoRpc,
-        Self::Minibf,
+        Self::Blockfrost,
         Self::Minikupo,
         Self::Trp,
         Self::Ouroboros,
     ];
 
     #[cfg(windows)]
-    const VARIANTS: &'static [Self] = &[Self::UtxoRpc, Self::Minibf, Self::Minikupo, Self::Trp];
+    const VARIANTS: &'static [Self] = &[Self::UtxoRpc, Self::Blockfrost, Self::Minikupo, Self::Trp];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +130,9 @@ pub struct Args {
     #[arg(long)]
     serve_grpc: Option<bool>,
 
-    /// Serve clients minibf via HTTP
+    /// Serve clients via the Blockfrost HTTP API
     #[arg(long)]
-    serve_minibf: Option<bool>,
+    serve_blockfrost: Option<bool>,
 
     /// Serve clients via a MiniKupo-compatible HTTP endpoint
     #[arg(long)]
@@ -159,7 +159,7 @@ impl Default for ConfigEditor {
 
         let editor = editor
             .apply_serve_grpc(Some(true))
-            .apply_serve_minibf(Some(true))
+            .apply_serve_blockfrost(Some(true))
             .apply_serve_minikupo(Some(true))
             .apply_serve_trp(Some(true));
 
@@ -227,12 +227,13 @@ impl ConfigEditor {
         self
     }
 
-    fn apply_serve_minibf(mut self, value: Option<bool>) -> Self {
+    fn apply_serve_blockfrost(mut self, value: Option<bool>) -> Self {
         if let Some(value) = value {
             if value {
-                self.0.serve.minibf = MinibfConfig::new("[::]:3000".parse().unwrap()).into();
+                self.0.serve.blockfrost =
+                    BlockfrostConfig::new("[::]:3000".parse().unwrap()).into();
             } else {
-                self.0.serve.minibf = None;
+                self.0.serve.blockfrost = None;
             }
         }
 
@@ -307,7 +308,7 @@ impl ConfigEditor {
             .apply_remote_peer(args.remote_peer.as_ref())
             .apply_max_chain_history(args.max_chain_history)
             .apply_serve_grpc(args.serve_grpc)
-            .apply_serve_minibf(args.serve_minibf)
+            .apply_serve_blockfrost(args.serve_blockfrost)
             .apply_serve_minikupo(args.serve_minikupo)
             .apply_serve_trp(args.serve_trp)
             .apply_serve_ouroboros(args.serve_ouroboros)
@@ -390,7 +391,7 @@ impl ConfigEditor {
     fn is_api_enabled(&self, api: AvailableApi) -> bool {
         match api {
             AvailableApi::UtxoRpc => self.0.serve.grpc.is_some(),
-            AvailableApi::Minibf => self.0.serve.minibf.is_some(),
+            AvailableApi::Blockfrost => self.0.serve.blockfrost.is_some(),
             AvailableApi::Minikupo => self.0.serve.minikupo.is_some(),
             AvailableApi::Trp => self.0.serve.trp.is_some(),
             #[cfg(unix)]
@@ -420,7 +421,7 @@ impl ConfigEditor {
 
         let config = self
             .apply_serve_grpc(Some(value.contains(&AvailableApi::UtxoRpc)))
-            .apply_serve_minibf(Some(value.contains(&AvailableApi::Minibf)))
+            .apply_serve_blockfrost(Some(value.contains(&AvailableApi::Blockfrost)))
             .apply_serve_minikupo(Some(value.contains(&AvailableApi::Minikupo)))
             .apply_serve_trp(Some(value.contains(&AvailableApi::Trp)));
 

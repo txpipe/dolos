@@ -58,7 +58,7 @@ listen_path = "dolos.socket"
 listen_address = "[::]:6540"
 permissive_cors = true
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:6541"
 permissive_cors = true
 token_registry_url = ""

@@ -20,7 +20,7 @@ use axum::{extract::State, http::StatusCode, Json};
 use dolos_core::Domain;
 use serde::{Deserialize, Serialize};
 
-use crate::{error::Error, Facade, MinibfConfig};
+use crate::{error::Error, BlockfrostConfig, Facade};
 
 /// The `/` body: the operator-configured `public_url`, when set, and the
 /// package version. The bind address is never reported in its place.
@@ -31,8 +31,8 @@ pub struct RootResponse {
     version: String,
 }
 
-impl From<&MinibfConfig> for RootResponse {
-    fn from(value: &MinibfConfig) -> Self {
+impl From<&BlockfrostConfig> for RootResponse {
+    fn from(value: &BlockfrostConfig) -> Self {
         Self {
             url: value.public_url.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -72,7 +72,7 @@ mod tests {
     use super::*;
 
     fn root_body(public_url: Option<&str>) -> serde_json::Value {
-        let mut config = MinibfConfig::new("[::]:3000".parse().unwrap());
+        let mut config = BlockfrostConfig::new("[::]:3000".parse().unwrap());
         config.public_url = public_url.map(str::to_string);
 
         serde_json::to_value(RootResponse::from(&config)).unwrap()

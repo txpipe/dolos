@@ -497,7 +497,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use dolos_core::config::MinibfConfig;
+    use dolos_core::config::BlockfrostConfig;
     use dolos_testing::{
         synthetic::{build_synthetic_blocks, SyntheticBlockConfig, SyntheticVectors},
         toy_domain::ToyDomain,
@@ -526,7 +526,7 @@ mod tests {
 
         let facade = Facade {
             inner: domain,
-            config: MinibfConfig::new("[::]:0".parse().expect("invalid listen address")),
+            config: BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address")),
         };
 
         (facade, vectors)

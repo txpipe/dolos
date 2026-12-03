@@ -1187,8 +1187,8 @@ fn a_crash_at_any_commit_freezes_the_same_distribution() {
     );
 }
 
-/// A pool's lifetime blocks as minibf derives them, uncached and through the
-/// cache, after the cached entry has been filled at the same tip.
+/// A pool's lifetime blocks as blockfrost derives them, uncached and through
+/// the cache, after the cached entry has been filled at the same tip.
 fn lifetime_blocks(domain: &ToyDomain, operator: u8) -> (u64, u64) {
     let chain = dolos_cardano::eras::load_era_summary::<ToyDomain>(domain.state()).unwrap();
     let pool = pools(domain).remove(&pool_hash(operator)).unwrap();

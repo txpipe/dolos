@@ -1,11 +1,11 @@
-# Minibf experiments
+# Blockfrost experiments
 
 Use the release binary from the [overview](README.md#build-and-run).
 `run` executes actual Axum routes and query facades against fresh Fjall state,
 archive and persistent WAL stores, without a network socket.
 
 ```sh
-"$XTASK" perf minibf run --work /path/to/scratch --out smoke.jsonl \
+"$XTASK" perf blockfrost run --work /path/to/scratch --out smoke.jsonl \
   --run smoke --repeat 1 --requests 10
 ```
 
@@ -59,7 +59,7 @@ Process resources include the harness; lifetime peak RSS is not per-request RSS.
 ## Live replay
 
 ```sh
-"$XTASK" perf minibf run --work /path/to/scratch --out live.jsonl --run live \
+"$XTASK" perf blockfrost run --work /path/to/scratch --out live.jsonl --run live \
   --live --blocks 256 --requests 1000 --rates 25 --timeout-ms 1000 \
   --write-interval-ms 250 --cases account-utxos-wide
 ```
@@ -85,12 +85,12 @@ Prepare release binaries with the same harness/fixture protocol and equivalent
 build settings; the runner does not build or patch historical revisions.
 
 ```sh
-"$XTASK" perf minibf compare \
+"$XTASK" perf blockfrost compare \
   --bin baseline=/path/to/baseline/cargo-xtask \
   --bin candidate=/path/to/candidate/cargo-xtask -- \
   --work /path/to/scratch --out paired.jsonl --run comparison-01 \
   --requests 1000 --repeat 3
-"$XTASK" perf minibf check paired.jsonl
+"$XTASK" perf blockfrost check paired.jsonl
 ```
 
 Arm order alternates per repeat. Default gates require three paired repeats,

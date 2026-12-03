@@ -243,7 +243,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
                     .block_on(check_tip(&client, &args.url, &manifest))
                     .is_ok();
                 metrics["tip_unchanged"] = json!(tip_valid);
-                metrics["kind"] = json!("minibf");
+                metrics["kind"] = json!("blockfrost");
                 metrics["workload"] = json!(case.name);
                 metrics["work_scope"] = json!("unavailable-http");
                 metrics["resources_scope"] = json!("client-only");

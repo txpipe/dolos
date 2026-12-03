@@ -51,7 +51,7 @@ config:
 # a verbatim dolosToml only the container ports follow from here. `settings`
 # are extra keys of the API's table, rendered as TOML.
 serve:
-  minibf:
+  blockfrost:
     enabled: true
     port: 3000
     settings: {}
@@ -73,7 +73,7 @@ serve:
 services:
   type: ClusterIP
   annotations: {}
-  minibf:
+  blockfrost:
     enabled: true
   minikupo:
     enabled: true

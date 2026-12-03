@@ -1119,7 +1119,7 @@ fn subject(policy: [u8; 28], name: &str) -> Vec<u8> {
     [policy.as_slice(), name.as_bytes()].concat()
 }
 
-/// The blocks a read walks for a label-100 token's metadata tx: minibf's
+/// The blocks a read walks for a label-100 token's metadata tx: blockfrost's
 /// default `max_scan_items`.
 const WALK: u64 = 3_000;
 

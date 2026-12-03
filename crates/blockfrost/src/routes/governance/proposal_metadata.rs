@@ -135,7 +135,7 @@ where
 mod tests {
     use super::*;
     use crate::{routes::governance::testing::*, test_support::TestDomainBuilder};
-    use dolos_core::config::MinibfConfig;
+    use dolos_core::config::BlockfrostConfig;
     use dolos_testing::{measured::MeasuredStores, toy_domain::MemoryStores};
 
     #[tokio::test]
@@ -208,7 +208,7 @@ mod tests {
 
         let facade = Facade {
             inner: domain.clone(),
-            config: MinibfConfig::new("[::]:0".parse().expect("invalid listen address")),
+            config: BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address")),
         };
         let tx = vectors.blocks[0].tx_hashes[0].clone();
         let tx_hash: Hash<32> = tx.parse().expect("Cannot parse the transaction hash.");

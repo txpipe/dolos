@@ -651,7 +651,7 @@ fn offchain_http_client_builder() -> reqwest::ClientBuilder {
                 attempt.error("The redirect target is not public.")
             }
         }))
-        .user_agent("Dolos MiniBF")
+        .user_agent("Dolos Blockfrost")
 }
 
 /// This function returns the HTTP client for metadata outside the blockchain.

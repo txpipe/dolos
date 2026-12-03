@@ -77,7 +77,7 @@ fn the_ordinary_example_parses() {
 
     let mut expected = RootConfig::new(ChainConfig::known("mainnet"));
     expected.history = rolling_month();
-    expected.serve.minibf = Some(dolos_core::config::MinibfConfig::new(
+    expected.serve.blockfrost = Some(dolos_core::config::BlockfrostConfig::new(
         "[::]:3000".parse().unwrap(),
     ));
 
@@ -159,27 +159,27 @@ fn the_full_reference_parses() {
     assert_eq!(grpc.http2_max_frame_size, Some(16_384));
     assert_eq!(grpc.http2_max_concurrent_streams, Some(256));
 
-    let minibf = serve.minibf.as_ref().unwrap();
-    assert_eq!(minibf.listen_address, "[::]:3000".parse().unwrap());
-    assert!(minibf.permissive_cors());
+    let blockfrost = serve.blockfrost.as_ref().unwrap();
+    assert_eq!(blockfrost.listen_address, "[::]:3000".parse().unwrap());
+    assert!(blockfrost.permissive_cors());
     assert_eq!(
-        minibf.public_url.as_deref(),
+        blockfrost.public_url.as_deref(),
         Some("https://api.example.com")
     );
     assert_eq!(
-        minibf.token_registry_url.as_deref(),
+        blockfrost.token_registry_url.as_deref(),
         Some("https://tokens.example.com")
     );
-    assert_eq!(minibf.max_scan_items(), 3000);
+    assert_eq!(blockfrost.max_scan_items(), 3000);
     assert_eq!(
-        minibf.route_prefix().map(|prefix| prefix.as_str()),
+        blockfrost.route_prefix().map(|prefix| prefix.as_str()),
         Some("/api/v0")
     );
     assert_eq!(
-        minibf.ipfs_gateways(),
+        blockfrost.ipfs_gateways(),
         ["https://ipfs.io", "https://gateway.pinata.cloud"]
     );
-    assert_eq!(minibf.request_timeout(), Duration::from_secs(120));
+    assert_eq!(blockfrost.request_timeout(), Duration::from_secs(120));
 
     let minikupo = serve.minikupo.as_ref().unwrap();
     assert_eq!(minikupo.listen_address, "[::]:1442".parse().unwrap());
@@ -309,7 +309,7 @@ fn omitted_sections_take_their_defaults() {
     assert_eq!(config.serve.max_concurrent_queries, 32);
     assert_eq!(config.serve.max_concurrent_heavy_scans, 32);
     assert_eq!(config.serve.heavy_scan_queue_seconds, 5);
-    assert!(config.serve.grpc.is_none() && config.serve.minibf.is_none());
+    assert!(config.serve.grpc.is_none() && config.serve.blockfrost.is_none());
     assert!(config.relay.is_none());
     assert_eq!(config.logging.level, tracing::Level::INFO);
     assert!(config.telemetry.is_none());
@@ -409,7 +409,7 @@ fn each_rule_refuses_its_fixture() {
         (
             "route-prefix-dot-segment",
             "`/api/..` is not a route prefix: `.` and `..` segments are not allowed for key \
-             `serve.minibf.route_prefix`",
+             `serve.blockfrost.route_prefix`",
         ),
         ("unknown-field", "unknown field `version`"),
         ("moved-section", "[mithril] moved to"),
@@ -1412,7 +1412,7 @@ fn override_variables_are_listed_in_order() {
     let names = [
         "DOLOS_UPSTREAM__PEER_ADDRESS",
         "DOLOS_STORAGE__PATH",
-        "DOLOS_SERVE__MINIBF__LISTEN_ADDRESS",
+        "DOLOS_SERVE__BLOCKFROST__LISTEN_ADDRESS",
         "DOLOS_CHAIN__NETWORK",
         "DOLOS_SYNC__PULL_BATCH_SIZE",
         "DOLOS_LOGGING__MAX_LEVEL",
@@ -1438,11 +1438,11 @@ fn override_variables_are_listed_in_order() {
 fn nested_environment_variables_override_the_file() {
     let overrides = [
         ("DOLOS_UPSTREAM__PEER_ADDRESS", "relay.example:3001"),
-        ("DOLOS_SERVE__MINIBF__LISTEN_ADDRESS", "127.0.0.1:4000"),
+        ("DOLOS_SERVE__BLOCKFROST__LISTEN_ADDRESS", "127.0.0.1:4000"),
         ("DOLOS_SERVE__MAX_CONCURRENT_QUERIES", "8"),
         ("DOLOS_SERVE__MAX_CONCURRENT_HEAVY_SCANS", "2"),
         ("DOLOS_SERVE__HEAVY_SCAN_QUEUE_SECONDS", "0"),
-        ("DOLOS_SERVE__MINIBF__REQUEST_TIMEOUT_SECONDS", "30"),
+        ("DOLOS_SERVE__BLOCKFROST__REQUEST_TIMEOUT_SECONDS", "30"),
         ("DOLOS_MITHRIL_AGGREGATOR", "https://aggregator.example"),
         ("DOLOS_COMPATIBILITY", "v2-alpha.0"),
     ]
@@ -1455,14 +1455,14 @@ fn nested_environment_variables_override_the_file() {
         Some(UpstreamConfig::peer("relay.example:3001"))
     );
     assert_eq!(
-        config.serve.minibf.as_ref().unwrap().listen_address,
+        config.serve.blockfrost.as_ref().unwrap().listen_address,
         "127.0.0.1:4000".parse().unwrap()
     );
     assert_eq!(config.serve.max_concurrent_queries, 8);
     assert_eq!(config.serve.max_concurrent_heavy_scans, 2);
     assert_eq!(config.serve.heavy_scan_queue_seconds, 0);
     assert_eq!(
-        config.serve.minibf.as_ref().unwrap().request_timeout(),
+        config.serve.blockfrost.as_ref().unwrap().request_timeout(),
         Duration::from_secs(30)
     );
 
@@ -1477,7 +1477,7 @@ fn nested_environment_variables_override_the_file() {
 #[serial]
 fn an_error_an_override_causes_names_the_override() {
     let typo = [(
-        "DOLOS_SERVE__MINIBF__LISTEN_ADRESS",
+        "DOLOS_SERVE__BLOCKFROST__LISTEN_ADRESS",
         std::ffi::OsStr::new("127.0.0.1:4000"),
     )];
 
@@ -1486,7 +1486,7 @@ fn an_error_an_override_causes_names_the_override() {
     assert!(matches!(error, ConfigError::Environment { .. }), "{error}");
     let message = error.to_string();
     assert!(
-        message.contains("DOLOS_SERVE__MINIBF__LISTEN_ADRESS"),
+        message.contains("DOLOS_SERVE__BLOCKFROST__LISTEN_ADRESS"),
         "{message}"
     );
     assert!(
@@ -1519,7 +1519,7 @@ fn an_error_an_override_causes_names_the_override() {
 #[serial]
 fn a_refused_file_is_reported_over_a_refused_override() {
     let typo = [(
-        "DOLOS_SERVE__MINIBF__LISTEN_ADRESS",
+        "DOLOS_SERVE__BLOCKFROST__LISTEN_ADRESS",
         std::ffi::OsStr::new("127.0.0.1:4000"),
     )];
 
@@ -1549,7 +1549,7 @@ fn an_override_the_file_needs_does_not_hide_a_wrong_one() {
         (
             fixture("reject/custom-without-upstream.toml"),
             &[("DOLOS_UPSTREAM__PEER_ADDRESS", "127.0.0.1:3001")][..],
-            ("DOLOS_SERVE__MINIBF__LISTEN_ADRESS", "127.0.0.1:4000"),
+            ("DOLOS_SERVE__BLOCKFROST__LISTEN_ADRESS", "127.0.0.1:4000"),
             "listen_adress",
         ),
         (
@@ -1613,7 +1613,7 @@ fn a_file_error_is_named_only_when_the_overrides_leave_it() {
         &fixture("reject/custom-without-upstream.toml"),
         &variables(&[
             ("DOLOS_UPSTREAM__PEER_ADDRESS", "127.0.0.1:3001"),
-            ("DOLOS_SERVE__MINIBF__LISTEN_ADRESS", "127.0.0.1:4000"),
+            ("DOLOS_SERVE__BLOCKFROST__LISTEN_ADRESS", "127.0.0.1:4000"),
             ("DOLOS_SERVE__MAX_CONCURRENT_QUERIES", "0"),
         ]),
     )
@@ -1670,7 +1670,7 @@ fn a_key_an_override_sets_is_not_put_down_to_the_file() {
     );
 
     let wrong = [
-        ("DOLOS_SERVE__MINIBF__LISTEN_ADRESS", "127.0.0.1:4000"),
+        ("DOLOS_SERVE__BLOCKFROST__LISTEN_ADRESS", "127.0.0.1:4000"),
         ("DOLOS_SERVE__MAX_CONCURRENT_QUERIES", "0"),
     ];
     let read: fn(&ConfigError) -> bool = |error| matches!(error, ConfigError::Read { .. });
@@ -1785,7 +1785,7 @@ fn an_override_the_file_needs_leaves_it_its_own_errors() {
     for (name, extra, unknown) in [
         (
             "url.toml",
-            "\n[serve.minibf]\nlisten_address = \"[::]:3000\"\nurl = \"x\"\n",
+            "\n[serve.blockfrost]\nlisten_address = \"[::]:3000\"\nurl = \"x\"\n",
             "unknown field `url`",
         ),
         (
@@ -2199,7 +2199,7 @@ fn removed_and_renamed_keys_are_refused() {
         ),
         ("[mempool]", "prune_height = 200", "prune_height"),
         (
-            "[serve.minibf]",
+            "[serve.blockfrost]",
             "listen_address = \"[::]:3000\"\nurl = \"https://api.example.com\"",
             "url",
         ),
@@ -2272,4 +2272,26 @@ fn config_check_prints_json_on_request() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+}
+
+/// A file that names the Blockfrost API's table by its former name loads it
+/// as `[serve.blockfrost]`, and so does an override under that name.
+#[test]
+#[serial]
+fn the_former_name_of_the_blockfrost_table_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("former.toml");
+    let config = std::fs::read_to_string(fixture("minimal.toml")).unwrap()
+        + "\n[serve.minibf]\nlisten_address = \"[::]:3000\"\n";
+    std::fs::write(&path, config).unwrap();
+
+    let config = load_with_env(&path, &[]).unwrap();
+    let blockfrost = config.serve.blockfrost.unwrap();
+    assert_eq!(blockfrost.listen_address, "[::]:3000".parse().unwrap());
+
+    let address = std::ffi::OsStr::new("127.0.0.1:4000");
+    let overrides = [("DOLOS_SERVE__MINIBF__LISTEN_ADDRESS", address)];
+    let config = load_with_env(&path, &overrides).unwrap();
+    let blockfrost = config.serve.blockfrost.unwrap();
+    assert_eq!(blockfrost.listen_address, "127.0.0.1:4000".parse().unwrap());
 }

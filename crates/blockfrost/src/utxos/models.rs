@@ -74,7 +74,7 @@ mod tests {
         http::{Request, StatusCode},
     };
     use blockfrost_openapi::models::address_utxo_content_inner::AddressUtxoContentInner;
-    use dolos_core::{config::MinibfConfig, import::ImportExt as _, Domain};
+    use dolos_core::{config::BlockfrostConfig, import::ImportExt as _, Domain};
     use dolos_testing::{
         measured::MeasuredStores,
         synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
@@ -108,7 +108,7 @@ mod tests {
             .expect("import synthetic blocks");
 
         let router = crate::build_router(
-            MinibfConfig::new("[::]:0".parse().expect("listen address")),
+            BlockfrostConfig::new("[::]:0".parse().expect("listen address")),
             domain.clone(),
         );
 

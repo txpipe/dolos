@@ -197,7 +197,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        let metrics = RequestMetrics::with_meter(family, &provider.meter("test"), "minibf");
+        let metrics = RequestMetrics::with_meter(family, &provider.meter("test"), "blockfrost");
 
         (provider, exporter, metrics)
     }
@@ -210,7 +210,7 @@ mod tests {
 
         assert_eq!(
             collect(&provider, &exporter),
-            ["http.server.active_requests{http.request.method=GET,surface=minibf} 1"]
+            ["http.server.active_requests{http.request.method=GET,surface=blockfrost} 1"]
         );
 
         guard.finish([KeyValue::new("http.response.status_code", 200)]);
@@ -218,8 +218,8 @@ mod tests {
         assert_eq!(
             collect(&provider, &exporter),
             [
-                "http.server.active_requests{http.request.method=GET,surface=minibf} 0",
-                "http.server.request.duration{http.request.method=GET,http.response.status_code=200,surface=minibf} count=1",
+                "http.server.active_requests{http.request.method=GET,surface=blockfrost} 0",
+                "http.server.request.duration{http.request.method=GET,http.response.status_code=200,surface=blockfrost} count=1",
             ]
         );
     }
@@ -234,8 +234,8 @@ mod tests {
         assert_eq!(
             collect(&provider, &exporter),
             [
-                "dolos.rpc.server.active_requests{rpc.method=ReadTip,surface=minibf} 0",
-                "dolos.rpc.server.request.dropped{rpc.method=ReadTip,surface=minibf} 1",
+                "dolos.rpc.server.active_requests{rpc.method=ReadTip,surface=blockfrost} 0",
+                "dolos.rpc.server.request.dropped{rpc.method=ReadTip,surface=blockfrost} 1",
             ]
         );
     }

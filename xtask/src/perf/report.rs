@@ -241,11 +241,11 @@ fn ms(us: f64) -> String {
 pub fn render(records: &[Value]) -> String {
     if records
         .iter()
-        .any(|record| record["metrics"]["kind"] == "minibf")
+        .any(|record| record["metrics"]["kind"] == "blockfrost")
     {
         let other: Vec<_> = records
             .iter()
-            .filter(|record| record["metrics"]["kind"] != "minibf")
+            .filter(|record| record["metrics"]["kind"] != "blockfrost")
             .cloned()
             .collect();
         let mut rendered = if other.is_empty() {
@@ -253,7 +253,7 @@ pub fn render(records: &[Value]) -> String {
         } else {
             render(&other)
         };
-        rendered.push_str(&super::minibf::report::assess(records, &Default::default()).0);
+        rendered.push_str(&super::blockfrost::report::assess(records, &Default::default()).0);
         return rendered;
     }
     let mut out = String::new();
@@ -866,7 +866,7 @@ fn render_node(records: &[Value], out: &mut String) {
 
     let reads: Vec<&Value> = records.iter().filter(|r| kind(r) == "node-read").collect();
     if !reads.is_empty() {
-        out.push_str("## Node reads (through minibf)\n\n");
+        out.push_str("## Node reads (through blockfrost)\n\n");
         header(
             out,
             &[

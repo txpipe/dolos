@@ -576,7 +576,7 @@ fn a_dataset_a_running_daemon_holds_is_in_use() {
 
     let port = free_port();
     let node = Node::with_tables(&format!(
-        "[serve.minibf]\nlisten_address = \"127.0.0.1:{port}\"\n"
+        "[serve.blockfrost]\nlisten_address = \"127.0.0.1:{port}\"\n"
     ));
     node.sync();
 

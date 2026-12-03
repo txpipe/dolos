@@ -903,7 +903,7 @@ impl<'de> Deserialize<'de> for RoutePrefix {
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct MinibfConfig {
+pub struct BlockfrostConfig {
     pub listen_address: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     permissive_cors: Option<bool>,
@@ -923,7 +923,7 @@ pub struct MinibfConfig {
     request_timeout_seconds: Option<u64>,
 }
 
-impl MinibfConfig {
+impl BlockfrostConfig {
     pub fn new(listen_address: SocketAddr) -> Self {
         Self {
             listen_address,
@@ -1153,8 +1153,10 @@ pub struct ServeConfig {
     pub heavy_scan_queue_seconds: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc: Option<GrpcConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub minibf: Option<MinibfConfig>,
+    /// The Blockfrost API. A configuration that names the table by its
+    /// former name, `minibf`, loads too.
+    #[serde(alias = "minibf", skip_serializing_if = "Option::is_none")]
+    pub blockfrost: Option<BlockfrostConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minikupo: Option<MinikupoConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1170,7 +1172,7 @@ impl Default for ServeConfig {
             max_concurrent_heavy_scans: QueryLimiter::DEFAULT_HEAVY_LIMIT,
             heavy_scan_queue_seconds: QueryLimiter::DEFAULT_HEAVY_QUEUE.as_secs() as usize,
             grpc: None,
-            minibf: None,
+            blockfrost: None,
             minikupo: None,
             ouroboros: None,
             trp: None,
@@ -1543,9 +1545,9 @@ impl RootConfig {
 
         let timeouts = [
             (
-                "serve.minibf.request_timeout_seconds",
+                "serve.blockfrost.request_timeout_seconds",
                 self.serve
-                    .minibf
+                    .blockfrost
                     .as_ref()
                     .and_then(|c| c.request_timeout_seconds),
             ),

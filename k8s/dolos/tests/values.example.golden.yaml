@@ -27,7 +27,7 @@ data:
     [serve.grpc]
     listen_address = "[::]:50051"
     
-    [serve.minibf]
+    [serve.blockfrost]
     listen_address = "[::]:3000"
     max_scan_items = 3000
     token_registry_url = "https://tokens.cardano.org"
@@ -68,7 +68,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: dolos-mainnet-minibf
+  name: dolos-mainnet-blockfrost
   namespace: dolos
   labels:
     helm.sh/chart: dolos-0.1.0
@@ -81,9 +81,9 @@ spec:
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
   ports:
-    - name: minibf
+    - name: blockfrost
       port: 3000
-      targetPort: minibf
+      targetPort: blockfrost
       protocol: TCP
 ---
 # Source: dolos/templates/services.yaml
@@ -225,7 +225,7 @@ spec:
             - name: grpc
               containerPort: 50051
               protocol: TCP
-            - name: minibf
+            - name: blockfrost
               containerPort: 3000
               protocol: TCP
             - name: minikupo

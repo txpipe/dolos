@@ -17,5 +17,5 @@ type = "fjall"
 mode = "rolling"
 window = { unit = "slot", value = 2592000 }
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:6601"

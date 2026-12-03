@@ -241,7 +241,7 @@ impl<D: Domain> Namespaces<D> {
 
 /// Registers the namespaces a node registers.
 pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
-    #[cfg(feature = "minibf")]
+    #[cfg(feature = "blockfrost")]
     {
         dolos_blockfrost::register_network_cache(domain.cache()).into_diagnostic()?;
         dolos_blockfrost::register_governance_caches(domain.cache());

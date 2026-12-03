@@ -76,7 +76,7 @@ mod tests {
     use blockfrost_openapi::models::address_utxo_content_inner::AddressUtxoContentInner;
     use dolos_cardano::indexes::utxo_dimensions;
     use dolos_core::{
-        config::MinibfConfig, import::ImportExt as _, ArchiveStore as _, ArchiveWriter as _,
+        config::BlockfrostConfig, import::ImportExt as _, ArchiveStore as _, ArchiveWriter as _,
         ChainPoint, Domain, EraCbor, MempoolStore as _, MempoolTx, StateStore, StateWriter as _,
         Tag, TagOrder, TagStart, TxoRef, UtxoSetDelta,
     };
@@ -278,7 +278,7 @@ mod tests {
         let tag = Tag::new(utxo_dimensions::ADDRESS, address);
         let facade = Facade {
             inner: domain,
-            config: MinibfConfig::new("[::]:0".parse().unwrap()),
+            config: BlockfrostConfig::new("[::]:0".parse().unwrap()),
         };
         let entries = facade
             .state()
@@ -374,7 +374,7 @@ mod tests {
                 .expect("import synthetic blocks");
 
             let router = crate::build_router(
-                MinibfConfig::new("[::]:0".parse().expect("listen address")),
+                BlockfrostConfig::new("[::]:0".parse().expect("listen address")),
                 domain.clone(),
             );
 

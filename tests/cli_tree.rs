@@ -57,7 +57,7 @@ const TREE: &[&[&str]] = &[
 const REMOVED: &[&[&str]] = &[
     &["doctor"],
     &["snapshot"],
-    &["minibf"],
+    &["blockfrost"],
     &["minikupo"],
     &["eval"],
     &["bootstrap", "relay"],

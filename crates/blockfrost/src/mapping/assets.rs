@@ -434,7 +434,7 @@ fn token_registry_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(TOKEN_REGISTRY_TIMEOUT)
-            .user_agent("Dolos MiniBF")
+            .user_agent("Dolos Blockfrost")
             .build()
             .unwrap_or_default()
     })

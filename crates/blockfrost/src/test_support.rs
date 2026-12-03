@@ -15,7 +15,7 @@ use axum::{
 };
 use dolos_cardano::{indexes::CardanoIndexDeltaBuilder, periods::stats::TOTALS};
 use dolos_core::{
-    config::{CacheConfig, HistoryConfig, HistoryWindow, MinibfConfig, RoutePrefix},
+    config::{BlockfrostConfig, CacheConfig, HistoryConfig, HistoryWindow, RoutePrefix},
     import::ImportExt as _,
     ArchiveStore as _, ArchiveWriter as _, CacheStore as _, ChainPoint, Domain, QueryLimiter,
     RawBlock, StateStore,
@@ -558,15 +558,15 @@ impl TestApp {
     }
 
     pub fn new_with_cfg_and_fault(cfg: SyntheticBlockConfig, fault: Option<TestFault>) -> Self {
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
-        Self::build(cfg, fault, minibf)
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"));
+        Self::build(cfg, fault, blockfrost)
     }
 
     /// App that serves each route under `route_prefix`, parsed as a
     /// configuration file would be.
     pub fn new_with_route_prefix(route_prefix: &str) -> Self {
         let route_prefix = RoutePrefix::parse(route_prefix).expect("invalid route prefix");
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"))
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"))
             .with_route_prefix(route_prefix);
         Self::build(
             SyntheticBlockConfig {
@@ -575,13 +575,17 @@ impl TestApp {
                 ..Default::default()
             },
             None,
-            minibf,
+            blockfrost,
         )
     }
 
-    fn build(cfg: SyntheticBlockConfig, fault: Option<TestFault>, minibf: MinibfConfig) -> Self {
+    fn build(
+        cfg: SyntheticBlockConfig,
+        fault: Option<TestFault>,
+        blockfrost: BlockfrostConfig,
+    ) -> Self {
         let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
-        Self::from_domain(domain, Some(vectors), fault, minibf)
+        Self::from_domain(domain, Some(vectors), fault, blockfrost)
     }
 
     pub fn new_with_cfg_and_setup(
@@ -590,8 +594,8 @@ impl TestApp {
     ) -> Self {
         let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
         setup(&domain, &vectors);
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
-        Self::from_domain(domain, Some(vectors), None, minibf)
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"));
+        Self::from_domain(domain, Some(vectors), None, blockfrost)
     }
 
     /// App over `cfg`'s chain on the domain `adjust` returns, for a domain
@@ -601,8 +605,8 @@ impl TestApp {
         adjust: impl FnOnce(ToyDomain) -> ToyDomain,
     ) -> Self {
         let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
-        Self::from_domain(adjust(domain), Some(vectors), None, minibf)
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"));
+        Self::from_domain(adjust(domain), Some(vectors), None, blockfrost)
     }
 
     /// The default chain with the archive pruned behind it: the synthetic
@@ -625,13 +629,14 @@ impl TestApp {
         })
     }
 
-    /// App whose minibf config caps scans at `max_scan_items`, so scan budgets
-    /// can be exercised without building a chain of thousands of blocks.
+    /// App whose blockfrost config caps scans at `max_scan_items`, so scan
+    /// budgets can be exercised without building a chain of thousands of
+    /// blocks.
     pub fn new_with_scan_limit(cfg: SyntheticBlockConfig, max_scan_items: u64) -> Self {
         let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"))
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"))
             .with_max_scan_items(max_scan_items);
-        Self::from_domain(domain, Some(vectors), None, minibf)
+        Self::from_domain(domain, Some(vectors), None, blockfrost)
     }
 
     /// App over a fresh domain for `genesis` whose archive holds `blocks`,
@@ -663,8 +668,8 @@ impl TestApp {
             .expect("index archived blocks");
         writer.commit().expect("commit archived blocks");
 
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
-        Self::from_domain(domain, None, None, minibf)
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"));
+        Self::from_domain(domain, None, None, blockfrost)
     }
 
     /// App on a query limiter of `limiter` whose requests time out after
@@ -680,9 +685,14 @@ impl TestApp {
             ..Default::default()
         };
         let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"))
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"))
             .with_request_timeout_seconds(request_timeout_seconds);
-        Self::from_domain(domain.with_query_limiter(limiter), vectors, fault, minibf)
+        Self::from_domain(
+            domain.with_query_limiter(limiter),
+            vectors,
+            fault,
+            blockfrost,
+        )
     }
 
     /// App over `domain`, its chain described by `vectors`.
@@ -690,7 +700,7 @@ impl TestApp {
         domain: ToyDomain,
         vectors: impl Into<Option<SyntheticVectors>>,
         fault: Option<TestFault>,
-        minibf: MinibfConfig,
+        blockfrost: BlockfrostConfig,
     ) -> Self {
         let domain = match fault {
             Some(fault) => dolos_testing::faults::FaultyToyDomain::new(domain, fault),
@@ -699,7 +709,7 @@ impl TestApp {
 
         let facade = Facade {
             inner: domain,
-            config: minibf,
+            config: blockfrost,
         };
 
         let metrics = MetricsRecorder::default();
@@ -1062,8 +1072,8 @@ pub fn replicated_app_with_fault(fault: Option<TestFault>) -> TestApp {
     let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
     replicate_accounts_and_pools(&domain, 4);
 
-    let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
-    TestApp::from_domain(domain, Some(vectors), fault, minibf)
+    let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"));
+    TestApp::from_domain(domain, Some(vectors), fault, blockfrost)
 }
 
 /// The body of a totals route with the totals cache off, then on and keeping
@@ -1207,8 +1217,8 @@ impl TestAppBuilder {
             setup(&domain, &vectors);
         }
 
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
-        TestApp::from_domain(domain, Some(vectors), self.fault, minibf)
+        let blockfrost = BlockfrostConfig::new("[::]:0".parse().expect("invalid listen address"));
+        TestApp::from_domain(domain, Some(vectors), self.fault, blockfrost)
     }
 }
 

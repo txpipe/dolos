@@ -335,7 +335,7 @@ mod testing {
 mod tests {
     use super::*;
     use crate::test_support::{pool_id_cases, PoolIdCase, TestApp, REG_POOL_ID};
-    use dolos_core::config::MinibfConfig;
+    use dolos_core::config::BlockfrostConfig;
     use dolos_testing::{synthetic::SyntheticBlockConfig, toy_domain::ToyDomain};
     use std::sync::Arc;
 
@@ -353,7 +353,9 @@ mod tests {
         );
         Facade {
             inner: domain,
-            config: MinibfConfig::new("[::]:0".parse().expect("The listen address is not valid.")),
+            config: BlockfrostConfig::new(
+                "[::]:0".parse().expect("The listen address is not valid."),
+            ),
         }
     }
 

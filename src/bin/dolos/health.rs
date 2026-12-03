@@ -160,8 +160,8 @@ fn endpoints(
     if let Some(grpc) = &serve.grpc {
         named("grpc", &grpc.listen_address)?;
     }
-    if let Some(minibf) = &serve.minibf {
-        named("minibf", &minibf.listen_address.to_string())?;
+    if let Some(blockfrost) = &serve.blockfrost {
+        named("blockfrost", &blockfrost.listen_address.to_string())?;
     }
     if let Some(minikupo) = &serve.minikupo {
         named("minikupo", &minikupo.listen_address.to_string())?;

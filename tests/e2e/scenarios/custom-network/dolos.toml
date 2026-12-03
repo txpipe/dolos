@@ -27,7 +27,7 @@ listen_path = "dolos.socket"
 [serve.grpc]
 listen_address = "[::]:6590"
 
-[serve.minibf]
+[serve.blockfrost]
 listen_address = "[::]:6591"
 
 [serve.trp]

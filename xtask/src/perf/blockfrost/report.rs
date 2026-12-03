@@ -152,7 +152,7 @@ pub fn assess(records: &[Value], budgets: &Budgets) -> (String, bool) {
     let mut groups: BTreeMap<String, BTreeMap<String, Vec<&Value>>> = BTreeMap::new();
     for record in records
         .iter()
-        .filter(|record| record["metrics"]["kind"] == "minibf")
+        .filter(|record| record["metrics"]["kind"] == "blockfrost")
     {
         groups
             .entry(group_key(record))
@@ -162,16 +162,16 @@ pub fn assess(records: &[Value], budgets: &Budgets) -> (String, bool) {
             .push(record);
     }
     if groups.is_empty() {
-        return ("No minibf records.\n".into(), false);
+        return ("No blockfrost records.\n".into(), false);
     }
-    let mut output = String::from("## Minibf paired gates\n\n");
+    let mut output = String::from("## Blockfrost paired gates\n\n");
     writeln!(output, "Budgets: p95 ratio ≤ {:.3}; p99 ratio ≤ {:.3}; completed throughput ratio ≥ {:.3}; at least {} paired repeats, {} successful requests and {:.3} measured seconds per arm/repeat.\n", budgets.max_p95_ratio, budgets.max_p99_ratio, budgets.min_throughput_ratio, budgets.min_repeats, budgets.min_samples, budgets.min_elapsed_seconds).unwrap();
     output.push_str("| run / workload | candidate | pairs | p95/p99 ratios (p95 min–max) | throughput ratio | baseline p95/p99 ms | candidate p95/p99 ms | verdict |\n|---|---|---:|---:|---:|---:|---:|---|\n");
     let mut passed = true;
     let mut suites: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     for record in records
         .iter()
-        .filter(|record| record["metrics"]["kind"] == "minibf")
+        .filter(|record| record["metrics"]["kind"] == "blockfrost")
     {
         let mut scope = record.clone();
         if let Some(fixture) = scope["fixture"].as_object_mut() {
@@ -307,10 +307,10 @@ pub fn assess(records: &[Value], budgets: &Budgets) -> (String, bool) {
         }
     }
     output.push_str("\nLatency includes scheduling delay; rejected arrivals and invalid/late responses prevent a pass. Small-fixture passes do not establish mainnet capacity.\n");
-    output.push_str("\n## Minibf work and resources\n\n| label / repeat / workload | scope | log rows | tag candidates | block reads | CPU ms | peak RSS bytes | sync blocks/batches/bytes | parallel/overlap batches |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    output.push_str("\n## Blockfrost work and resources\n\n| label / repeat / workload | scope | log rows | tag candidates | block reads | CPU ms | peak RSS bytes | sync blocks/batches/bytes | parallel/overlap batches |\n|---|---|---:|---:|---:|---:|---:|---:|---:|\n");
     for record in records
         .iter()
-        .filter(|record| record["metrics"]["kind"] == "minibf")
+        .filter(|record| record["metrics"]["kind"] == "blockfrost")
     {
         let metrics = &record["metrics"];
         writeln!(
