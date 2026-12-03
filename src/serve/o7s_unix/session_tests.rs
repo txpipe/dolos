@@ -18,6 +18,7 @@ use pallas::network::{
     miniprotocols::{
         chainsync::{BlockContent, NextResponse},
         localstate::{self, queries_v16 as q16},
+        localtxsubmission::SMaybe,
         Point,
     },
 };
@@ -713,6 +714,39 @@ async fn an_interpreter_query_answers_the_era_history() {
 /// can get. Chain sync stays idle here, and must not keep the connection open.
 #[tokio::test]
 async fn an_interpreter_query_on_a_store_with_no_eras_ends_the_connection() {
+    assert_query_on_a_store_with_no_eras_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::HardForkQuery(q16::HardForkQuery::GetInterpreter),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_current_era_query_on_a_store_with_no_eras_ends_the_connection() {
+    assert_query_on_a_store_with_no_eras_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::HardForkQuery(q16::HardForkQuery::GetCurrentEra),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn an_epoch_query_on_a_store_with_no_eras_ends_the_connection() {
+    assert_query_on_a_store_with_no_eras_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::BlockQuery(0, q16::BlockQuery::GetEpochNo),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_stake_snapshots_query_on_a_store_with_no_eras_ends_the_connection() {
+    let query = q16::BlockQuery::GetStakeSnapshots(SMaybe::None);
+
+    assert_query_on_a_store_with_no_eras_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::BlockQuery(0, q16::BlockQuery::GetCBOR(Box::new(query))),
+    ))
+    .await;
+}
+
+async fn assert_query_on_a_store_with_no_eras_ends_the_connection(query: q16::Request) {
     let domain = ToyDomain::new(None, None);
     clear_eras(&domain);
 
@@ -720,9 +754,6 @@ async fn an_interpreter_query_on_a_store_with_no_eras_ends_the_connection() {
 
     within(client.statequery().acquire(None)).await.unwrap();
 
-    let query = q16::Request::LedgerQuery(q16::LedgerQuery::HardForkQuery(
-        q16::HardForkQuery::GetInterpreter,
-    ));
     let reply: Result<AnyCbor, _> = within(client.statequery().query(query)).await;
     assert!(reply.is_err(), "the client should see the connection end");
 
@@ -730,6 +761,10 @@ async fn an_interpreter_query_on_a_store_with_no_eras_ends_the_connection() {
     assert!(
         !matches!(&err, ServeError::Internal(e) if e.downcast_ref::<JoinError>().is_some()),
         "expected the session's error, got the task's panic: {err:?}"
+    );
+    assert!(
+        format!("{err:?}").contains("era summary is empty"),
+        "expected the empty era summary error, got: {err:?}"
     );
 }
 
