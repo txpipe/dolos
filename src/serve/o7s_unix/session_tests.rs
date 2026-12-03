@@ -732,3 +732,48 @@ async fn an_interpreter_query_on_a_store_with_no_eras_ends_the_connection() {
         "expected the session's error, got the task's panic: {err:?}"
     );
 }
+
+/// A fresh store has no cursor and no era until its first block. A query that
+/// reads the eras ends the connection with the session's error, not a panic.
+async fn expect_era_query_on_a_fresh_store_ends_the_connection(query: q16::Request) {
+    let dir = tempfile::tempdir().unwrap();
+    let domain = real_domain(dir.path());
+    assert_eq!(domain.state().read_cursor().unwrap(), None);
+
+    let (mut client, server, _socket) = connect_session(domain).await;
+
+    within(client.statequery().acquire(None)).await.unwrap();
+
+    let reply: Result<AnyCbor, _> = within(client.statequery().query(query)).await;
+    assert!(reply.is_err(), "the client should see the connection end");
+
+    let err = within(server).await.unwrap().unwrap_err();
+    assert!(
+        !matches!(&err, ServeError::Internal(e) if e.downcast_ref::<JoinError>().is_some()),
+        "expected the session's error, got the task's panic: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_epoch_query_on_a_fresh_store_ends_the_connection() {
+    expect_era_query_on_a_fresh_store_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::BlockQuery(0, q16::BlockQuery::GetEpochNo),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_current_era_query_on_a_fresh_store_ends_the_connection() {
+    expect_era_query_on_a_fresh_store_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::HardForkQuery(q16::HardForkQuery::GetCurrentEra),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn an_interpreter_query_on_a_fresh_store_ends_the_connection() {
+    expect_era_query_on_a_fresh_store_ends_the_connection(q16::Request::LedgerQuery(
+        q16::LedgerQuery::HardForkQuery(q16::HardForkQuery::GetInterpreter),
+    ))
+    .await;
+}

@@ -1,5 +1,5 @@
 use chrono::{Datelike, Timelike};
-use dolos_cardano::load_era_summary;
+use dolos_cardano::{load_era_summary, ChainSummary};
 use dolos_core::StateStore;
 use pallas::codec::utils::AnyCbor;
 use pallas::ledger::traverse::MultiEraBlock;
@@ -23,6 +23,20 @@ pub struct Session<D: Domain> {
 }
 
 impl<D: Domain> Session<D> {
+    /// The era summary, or an error when the store has no era yet: genesis
+    /// writes the first era with the first block, and the summary's readers
+    /// panic on an empty one.
+    fn era_summary(&self) -> Result<ChainSummary, Error> {
+        let summary = load_era_summary::<D>(self.domain.state())
+            .map_err(|e| Error::server(format!("failed to load era summary: {}", e)))?;
+
+        if summary.is_empty() {
+            return Err(Error::server("era summary is empty"));
+        }
+
+        Ok(summary)
+    }
+
     fn tip_cursor(&self) -> Result<ChainPoint, Error> {
         let point = self
             .domain
@@ -242,8 +256,7 @@ impl<D: Domain> Session<D> {
             ))) => {
                 debug!("GetCurrentEra query");
 
-                let chain_summary = load_era_summary::<D>(self.domain.state())
-                    .map_err(|e| Error::server(format!("failed to load era summary: {}", e)))?;
+                let chain_summary = self.era_summary()?;
 
                 let edge = chain_summary.edge();
                 let era_index = match edge.protocol {
@@ -278,8 +291,7 @@ impl<D: Domain> Session<D> {
                 q16::BlockQuery::GetEpochNo,
             ))) => {
                 debug!("GetEpochNo query");
-                let chain_summary = load_era_summary::<D>(self.domain.state())
-                    .map_err(|e| Error::server(format!("failed to load era summary: {}", e)))?;
+                let chain_summary = self.era_summary()?;
 
                 let tip_slot = match self.tip_cursor()? {
                     ChainPoint::Specific(s, _) => s,
