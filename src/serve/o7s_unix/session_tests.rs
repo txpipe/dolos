@@ -762,4 +762,8 @@ async fn assert_query_on_a_store_with_no_eras_ends_the_connection(query: q16::Re
         !matches!(&err, ServeError::Internal(e) if e.downcast_ref::<JoinError>().is_some()),
         "expected the session's error, got the task's panic: {err:?}"
     );
+    assert!(
+        format!("{err:?}").contains("era summary is empty"),
+        "expected the empty era summary error, got: {err:?}"
+    );
 }
