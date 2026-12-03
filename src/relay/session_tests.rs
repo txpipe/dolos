@@ -121,7 +121,8 @@ async fn expect_forward(client: &mut PeerClient, block: &RawBlock) {
     );
 }
 
-/// Ask for the next block with none available, then see `block` arrive at the tip.
+/// Ask for the next block with none available, then see `block` arrive at the
+/// tip.
 async fn expect_await_then_forward<D: Domain>(
     client: &mut PeerClient,
     domain: &D,
