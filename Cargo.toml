@@ -45,7 +45,7 @@ dolos-redb3 = { path = "crates/redb3" }
 dolos-fjall = { path = "crates/fjall" }
 dolos-snapshot = { path = "crates/snapshot" }
 dolos-mithril = { path = "crates/mithril", optional = true }
-dolos-minibf = { path = "crates/minibf", optional = true }
+dolos-blockfrost = { path = "crates/blockfrost", optional = true }
 dolos-minikupo = { path = "crates/minikupo", optional = true }
 dolos-trp = { path = "crates/trp", optional = true }
 
@@ -209,7 +209,7 @@ grpc = [
     "prost-types",
 ]
 minibf = [
-    "dolos-minibf",
+    "dolos-blockfrost",
     "axum",
     "tower-http/cors",
     "tower-http/trace",
@@ -252,7 +252,7 @@ members = [
     "crates/mithril",
     "crates/snapshot",
     "crates/testing",
-    "crates/minibf",
+    "crates/blockfrost",
     "crates/redb3",
     "xtask", "crates/minikupo",
 ]

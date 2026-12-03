@@ -1,5 +1,5 @@
 [package]
-name = "dolos-minibf"
+name = "dolos-blockfrost"
 version.workspace = true
 edition.workspace = true
 

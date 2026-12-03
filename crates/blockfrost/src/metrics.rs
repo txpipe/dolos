@@ -15,7 +15,7 @@ use dolos_core::telemetry::requests::{Family, RequestMetrics};
 use opentelemetry::KeyValue;
 
 /// The meter of the MiniBF server's instruments.
-pub const METER: &str = "dolos-minibf";
+pub const METER: &str = "dolos-blockfrost";
 
 /// The `surface` label of the MiniBF server's samples.
 pub const SURFACE: &str = "minibf";

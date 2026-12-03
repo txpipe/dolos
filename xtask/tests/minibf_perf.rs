@@ -45,7 +45,7 @@ fn http_credentials_are_rejected_before_loading_inputs_or_secrets() {
 
 async fn verify_fixture<Stores: ToyStores>(stores: Stores) {
     let fixture = ApiFixture::new(stores, FixtureShape::default()).unwrap();
-    let router = dolos_minibf::build_router(
+    let router = dolos_blockfrost::build_router(
         MinibfConfig::new("127.0.0.1:0".parse().unwrap()),
         fixture.domain.clone(),
     );
@@ -103,7 +103,7 @@ async fn route_fixtures_and_work_guards_on_fjall() {
 /// of them.
 async fn verify_asset_listing<Stores: ToyStores>(stores: Stores) {
     let fixture = ApiFixture::new(stores, FixtureShape::default()).unwrap();
-    let router = dolos_minibf::build_router(
+    let router = dolos_blockfrost::build_router(
         MinibfConfig::new("127.0.0.1:0".parse().unwrap()),
         fixture.domain.clone(),
     );

@@ -24,7 +24,7 @@ pub mod o7s_win;
 pub use o7s_win as o7s;
 
 #[cfg(feature = "minibf")]
-pub use dolos_minibf as minibf;
+pub use dolos_blockfrost as minibf;
 
 #[cfg(feature = "minikupo")]
 pub use dolos_minikupo as minikupo;

@@ -135,7 +135,7 @@ The project follows a modular workspace architecture with clear separation of co
 
 ### Service Crates
 
-#### `dolos-minibf` (Blockfrost API)
+#### `dolos-blockfrost` (Blockfrost API)
 - **Purpose**: Blockfrost-compatible HTTP API service
 - **Components**:
   - REST API endpoints mimicking Blockfrost
@@ -173,7 +173,7 @@ dolos (main binary)
 ├── dolos-cardano (Cardano logic) → dolos-core
 ├── dolos-redb3 (storage) → dolos-core
 ├── dolos-fjall (storage) → dolos-core
-├── dolos-minibf (API) → dolos-core + dolos-cardano
+├── dolos-blockfrost (API) → dolos-core + dolos-cardano
 ├── dolos-trp (TX resolver) → dolos-core + dolos-cardano (Tx3 integration)
 └── dolos-testing (dev) → dolos-core + dolos-cardano + dolos-redb3
 ```
@@ -183,7 +183,7 @@ dolos (main binary)
 ### Layered Architecture
 1. **Core Layer** (`dolos-core`): Abstract traits and interfaces
 2. **Implementation Layer** (`dolos-cardano`, `dolos-redb3`, `dolos-fjall`): Concrete implementations
-3. **Service Layer** (`dolos-minibf`, `dolos-trp`): API services
+3. **Service Layer** (`dolos-blockfrost`, `dolos-trp`): API services
 4. **Application Layer** (`dolos`): Main binary and CLI
 
 ### Work Unit Pipeline
@@ -345,7 +345,7 @@ given under it.
 3. **Testing**: Run tests to verify functionality
    ```bash
    cargo test --workspace --all-targets
-   cargo test --workspace --all-features --exclude dolos-minibf --exclude dolos-minikupo --exclude dolos-trp
+   cargo test --workspace --all-features --exclude dolos-blockfrost --exclude dolos-minikupo --exclude dolos-trp
    ```
 
    The first command is what CI runs on every platform. The second adds the

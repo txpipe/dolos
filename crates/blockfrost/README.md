@@ -1,10 +1,10 @@
-# Dolos Minibf
+# Dolos Blockfrost
 
 Blockfrost-compatible HTTP API service for the Dolos Cardano data node.
 
 ## Overview
 
-`dolos-minibf` provides a REST API that mimics the Blockfrost API, allowing existing Cardano ecosystem tools to work seamlessly with Dolos without requiring code changes. It serves as an API compatibility layer for existing Blockfrost clients.
+`dolos-blockfrost` provides a REST API that mimics the Blockfrost API, allowing existing Cardano ecosystem tools to work seamlessly with Dolos without requiring code changes. It serves as an API compatibility layer for existing Blockfrost clients.
 
 ### Serving under `/api/v0`
 
@@ -68,7 +68,7 @@ host = "0.0.0.0"
 
 ## Testing Strategy
 
-`dolos-minibf` uses a layered test harness so we can validate Blockfrost compatibility
+`dolos-blockfrost` uses a layered test harness so we can validate Blockfrost compatibility
 without running a full node:
 
 - **Synthetic data**: Tests use `dolos-testing` to generate small, deterministic
@@ -94,7 +94,7 @@ link together with the dependency.
 
 Key modules:
 
-- `crates/minibf/src/test_support.rs` – test harness + synthetic vectors
+- `crates/blockfrost/src/test_support.rs` – test harness + synthetic vectors
 - `crates/testing/src/synthetic.rs` – synthetic block/tx generator
 - `crates/testing/src/faults.rs` – fault injection used by tests
 

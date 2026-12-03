@@ -15,7 +15,7 @@ Every metric series Dolos exports, by area. Dolos pushes its metrics over OTLP t
 - Every other name sits under `dolos.`, dotted by area and then by subject: `dolos.query.*`, `dolos.cache.*`, `dolos.storage.*`, `dolos.sync.*`, `dolos.mempool.*`, `dolos.submit.*`, `dolos.build.*`. Dolos's own additions to a standard family mirror its path, as in `dolos.http.server.request.dropped`.
 - The attributes Dolos defines are bare lowercase keys from one vocabulary: `surface`, `store`, `keyspace`, `namespace`, `tier`, `stage` and `work_unit` for the sync, `state` for the mempool, `outcome` for any result, and `version` and `git_sha` for the build. Request series also carry the semantic-convention attributes of their family (`http.route`, `rpc.method`, …), and the process CPU time its `cpu.mode`. The resource attributes Dolos defines sit under `dolos.`.
 - Latencies are histograms in seconds, sizes are in bytes, and counts carry a unit annotation such as `{request}` or `{entry}`. `dolos.build.info`, `dolos.sync.caught_up` and the sync stages' own counters and gauges carry no unit.
-- The meter is the crate that records: `dolos-core`, `dolos-fjall`, `dolos-minibf`, `dolos-minikupo`, `dolos-grpc` and `dolos-trp`, plus `dolos`, the node's own, for the [sync](#sync), [upstream submission](#mempool), [block and WAL storage](#storage) and [process](#process) series. Queries need not name it: the `surface` attribute tells the serving surfaces apart.
+- The meter is the crate that records: `dolos-core`, `dolos-fjall`, `dolos-blockfrost`, `dolos-minikupo`, `dolos-grpc` and `dolos-trp`, plus `dolos`, the node's own, for the [sync](#sync), [upstream submission](#mempool), [block and WAL storage](#storage) and [process](#process) series. Queries need not name it: the `surface` attribute tells the serving surfaces apart.
 
 ### Prometheus names
 
@@ -50,9 +50,9 @@ Every request series carries `surface`: `minibf`, `minikupo`, `grpc` or `trp`.
 
 | series | meter | type, unit | labels | meaning |
 | ------ | ----- | ---------- | ------ | ------- |
-| `http.server.request.duration`<br />`http_server_request_duration_seconds` | `dolos-minibf`, `dolos-minikupo` | histogram, `s` | `surface`, `http.route`, `http.request.method`, `http.response.status_code` | Requests answered and how long each took; its count is the request count |
-| `http.server.active_requests`<br />`http_server_active_requests` | `dolos-minibf`, `dolos-minikupo` | up-down counter, `{request}` | `surface`, `http.route`, `http.request.method` | Requests being answered now |
-| `dolos.http.server.request.dropped`<br />`dolos_http_server_request_dropped_total` | `dolos-minibf`, `dolos-minikupo` | counter, `{request}` | `surface`, `http.route`, `http.request.method` | Requests whose client went away before the answer |
+| `http.server.request.duration`<br />`http_server_request_duration_seconds` | `dolos-blockfrost`, `dolos-minikupo` | histogram, `s` | `surface`, `http.route`, `http.request.method`, `http.response.status_code` | Requests answered and how long each took; its count is the request count |
+| `http.server.active_requests`<br />`http_server_active_requests` | `dolos-blockfrost`, `dolos-minikupo` | up-down counter, `{request}` | `surface`, `http.route`, `http.request.method` | Requests being answered now |
+| `dolos.http.server.request.dropped`<br />`dolos_http_server_request_dropped_total` | `dolos-blockfrost`, `dolos-minikupo` | counter, `{request}` | `surface`, `http.route`, `http.request.method` | Requests whose client went away before the answer |
 
 - `http.route` is the route template the request matched, such as `/addresses/{address}/utxos`, with MiniBF's `route_prefix` in front when one is set. A request no route matched is `unmatched`. The values are the routes the [MiniBF](../apis/minibf#coverage) and [MiniKupo](../apis/minikupo#coverage) pages list, with two differences on MiniKupo: its matches route is `/matches/{*pattern}`, and since MiniKupo also serves every route under `/v1`, each route has a second value with `/v1` in front, such as `/v1/metadata/{slot-no}`.
 - `http.request.method` is the standard method (`GET`, `POST`, …), or `_OTHER` for any other.

@@ -14,7 +14,7 @@ Dolos is a Cargo workspace. The code is split so that generic data-node abstract
 | `dolos-cardano` | `crates/cardano/` | The Cardano implementation of the core traits: block processing, ledger state, era rules, epoch transitions, and reward calculations. |
 | `dolos-redb3` | `crates/redb3/` | Storage backend built on [redb](https://github.com/cberner/redb) (embedded, ACID, B+tree). Implements the WAL and the mempool. |
 | `dolos-fjall` | `crates/fjall/` | Storage backend built on [fjall](https://github.com/fjall-rs/fjall) (LSM-tree), the persistent backend for the state and archive stores. |
-| `dolos-minibf` | `crates/minibf/` | Blockfrost-compatible HTTP API server. |
+| `dolos-blockfrost` | `crates/blockfrost/` | Blockfrost-compatible HTTP API server. |
 | `dolos-minikupo` | `crates/minikupo/` | Kupo-compatible HTTP API for datum/script resolution and pattern matching. |
 | `dolos-trp` | `crates/trp/` | Transaction Resolver Protocol (Tx3) JSON-RPC server. |
 | `dolos-testing` | `crates/testing/` | Shared test utilities and fixtures. |
@@ -32,7 +32,7 @@ flowchart BT
     core["dolos-core<br/><small>traits: Domain · ChainLogic · WorkUnit · stores</small>"]
     cardano["dolos-cardano<br/><small>ChainLogic impl</small>"]
     backends["dolos-redb3 / dolos-fjall<br/><small>StateStore/… impls</small>"]
-    services["dolos-minibf / minikupo / trp<br/><small>serving adapters over Domain</small>"]
+    services["dolos-blockfrost / minikupo / trp<br/><small>serving adapters over Domain</small>"]
     bin["dolos<br/><small>root binary: CLI · sync · relay · serve · adapters</small>"]
 
     cardano --> core

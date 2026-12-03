@@ -15,7 +15,7 @@ The user-facing docs live in `docs/content/`. Each section has exactly one sourc
 | ------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------- |
 | Configuration schema            | `docs/content/configuration/schema.mdx`      | `crates/core/src/config.rs` (`RootConfig` and the per-section structs)  |
 | CLI subcommands & operation modes | `docs/content/operations/modes.mdx`        | `src/bin/dolos/main.rs` (`Command` enum) + `src/bin/dolos/<cmd>.rs` Args |
-| MiniBF endpoint coverage        | `docs/content/apis/minibf.mdx`               | `crates/minibf/src/lib.rs` (`build_router_with_facade`)                 |
+| MiniBF endpoint coverage        | `docs/content/apis/minibf.mdx`               | `crates/blockfrost/src/lib.rs` (`build_router_with_facade`)                 |
 | MiniKupo endpoint coverage      | `docs/content/apis/minikupo.mdx`             | `crates/minikupo/src/lib.rs` (`api_router`)                             |
 | Bootstrap, installation, etc.   | `docs/content/bootstrap/*`, `installation/*` | Behavior in `src/bin/dolos/bootstrap/`, `init.rs`, README, etc.         |
 
@@ -65,12 +65,12 @@ Note that `modes.mdx` today only documents `daemon`, `sync`, and `serve`. If a n
 
 ## Section: MiniBF endpoints
 
-Source: `crates/minibf/src/lib.rs`, function `build_router_with_facade`. Each `.route("...", get(...))` or `.route("...", post(...))` line is one endpoint.
+Source: `crates/blockfrost/src/lib.rs`, function `build_router_with_facade`. Each `.route("...", get(...))` or `.route("...", post(...))` line is one endpoint.
 
 Steps:
 1. Extract the full list of route paths from `build_router_with_facade`. A reliable shell snippet:
    ```bash
-   rg -N '\.route\(' crates/minibf/src/lib.rs | sed -E 's/.*route\("([^"]+)".*/\1/'
+   rg -N '\.route\(' crates/blockfrost/src/lib.rs | sed -E 's/.*route\("([^"]+)".*/\1/'
    ```
 2. Compare against the table in `docs/content/apis/minibf.mdx` under "Coverage".
 3. Add any missing routes, remove any deleted routes, and keep the table sorted in the same order it currently uses (roughly: root/health/metrics first, then alphabetical-ish by resource: `accounts`, `addresses`, `assets`, `blocks`, `epochs`, `genesis`, `governance`, `metadata`, `network`, `pools`, `scripts`, `tx`, `txs`).

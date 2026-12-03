@@ -80,7 +80,7 @@ struct InterpreterRow {
 
 async fn network_eras(domain: &ToyDomain) -> Vec<MinibfRow> {
     let config = MinibfConfig::new("[::]:0".parse().unwrap());
-    let response = dolos_minibf::build_router(config, domain.clone())
+    let response = dolos_blockfrost::build_router(config, domain.clone())
         .oneshot(
             HttpRequest::get("/network/eras")
                 .body(Body::empty())

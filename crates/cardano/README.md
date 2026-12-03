@@ -62,6 +62,6 @@ let logic: Box<dyn ChainLogic> = Box::new(cardano_logic);
 
 - [`dolos-core`](../dolos-core/README.md) - Core traits this crate implements
 - [`dolos-redb3`](../dolos-redb3/README.md) - Storage backend for Cardano data
-- [`dolos-minibf`](../dolos-minibf/README.md) - API layer exposing Cardano data
+- [`dolos-blockfrost`](../blockfrost/README.md) - API layer exposing Cardano data
 
 For more information about the overall architecture, see the main [AGENTS.md](../../AGENTS.md) documentation.
