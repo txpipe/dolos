@@ -12,9 +12,8 @@ mod chainsync;
 mod convert;
 mod hanshake;
 
-// TODO: add tests
-// #[cfg(test)]
-// mod tests;
+#[cfg(test)]
+mod session_tests;
 
 #[cfg(test)]
 mod accept_tests;
