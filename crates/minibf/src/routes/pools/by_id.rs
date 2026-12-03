@@ -546,7 +546,8 @@ mod tests {
     }
 
     /// The delegator count goes out as an integer, as Blockfrost writes it,
-    /// while a whole margin stays a float there.
+    /// while the whole ratios and margin stay floats there and a fractional
+    /// ratio keeps its decimals.
     #[tokio::test]
     async fn pool_by_id_writes_the_delegator_count_as_an_integer() {
         let app = TestApp::new();
@@ -561,10 +562,17 @@ mod tests {
         let body = String::from_utf8(bytes).unwrap();
         let pool: Pool = serde_json::from_str(&body).unwrap();
         assert!(pool.live_delegators > 0.0, "{body}");
+        assert!(pool.live_saturation.fract() != 0.0, "{body}");
 
         for token in [
             format!(r#""live_delegators":{},"#, pool.live_delegators as u64),
+            r#""live_size":1.0,"#.to_string(),
+            r#""active_size":0.0,"#.to_string(),
             r#""margin_cost":0.0,"#.to_string(),
+            format!(
+                r#""live_saturation":{},"#,
+                serde_json::to_string(&pool.live_saturation).unwrap()
+            ),
         ] {
             assert!(body.contains(&token), "{token} missing from {body}");
         }
