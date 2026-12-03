@@ -1,5 +1,4 @@
 use chrono::{Datelike, Timelike};
-use dolos_cardano::load_era_summary;
 use dolos_core::StateStore;
 use pallas::codec::utils::AnyCbor;
 use pallas::ledger::traverse::MultiEraBlock;
@@ -13,7 +12,7 @@ use crate::serve::o7s_unix::utils;
 use utils::{
     build_account_state_response, build_pool_state_response, build_protocol_params,
     build_stake_pool_params_response, build_stake_pools_response, build_stake_snapshots_response,
-    build_utxo_by_address_response, load_era_history_response,
+    build_utxo_by_address_response, load_chain_summary, load_era_history_response,
 };
 
 pub struct Session<D: Domain> {
@@ -242,8 +241,7 @@ impl<D: Domain> Session<D> {
             ))) => {
                 debug!("GetCurrentEra query");
 
-                let chain_summary = load_era_summary::<D>(self.domain.state())
-                    .map_err(|e| Error::server(format!("failed to load era summary: {}", e)))?;
+                let chain_summary = load_chain_summary(&self.domain)?;
 
                 let edge = chain_summary.edge();
                 let era_index = match edge.protocol {
@@ -278,8 +276,7 @@ impl<D: Domain> Session<D> {
                 q16::BlockQuery::GetEpochNo,
             ))) => {
                 debug!("GetEpochNo query");
-                let chain_summary = load_era_summary::<D>(self.domain.state())
-                    .map_err(|e| Error::server(format!("failed to load era summary: {}", e)))?;
+                let chain_summary = load_chain_summary(&self.domain)?;
 
                 let tip_slot = match self.tip_cursor()? {
                     ChainPoint::Specific(s, _) => s,
