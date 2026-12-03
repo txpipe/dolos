@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use dolos_cardano::EraState as DolosEraState;
+use dolos_cardano::{ChainSummary, EraState as DolosEraState};
 use pallas::codec::minicbor::{self, Encoder};
 use pallas::codec::utils::AnyCbor;
 
@@ -94,6 +94,19 @@ impl<'a, C> minicbor::Encode<C> for EraHistoryResponse<'a> {
         }
         Ok(())
     }
+}
+
+/// The era summary of the domain's state, or an error when state holds no era
+/// rows. Queries read the summary's edge era, which an empty summary lacks.
+pub fn load_chain_summary<D: Domain>(domain: &D) -> Result<ChainSummary, Error> {
+    let summary = dolos_cardano::load_era_summary::<D>(domain.state())
+        .map_err(|e| Error::server(format!("failed to load era summary: {e}")))?;
+
+    if summary.is_empty() {
+        return Err(Error::server("era summary is empty"));
+    }
+
+    Ok(summary)
 }
 
 /// The `GetInterpreter` answer: the era table, as the node's era history.

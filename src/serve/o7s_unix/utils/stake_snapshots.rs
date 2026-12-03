@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use dolos_cardano::{load_epoch, load_era_summary, AccountState, EraKey, PoolState};
+use dolos_cardano::{load_epoch, AccountState, EraKey, PoolState};
 use dolos_core::StateStore;
 use pallas::codec::minicbor;
 use pallas::codec::utils::{AnyCbor, Bytes, KeyValuePairs, TagWrap};
@@ -14,8 +14,7 @@ pub fn build_stake_snapshots_response<D: Domain>(
 ) -> Result<AnyCbor, Error> {
     let state = domain.state();
 
-    let chain_summary = load_era_summary::<D>(state)
-        .map_err(|e| Error::server(format!("failed to load era summary: {e}")))?;
+    let chain_summary = super::load_chain_summary(domain)?;
 
     let epoch_state = load_epoch::<D>(state)
         .map_err(|e| Error::server(format!("failed to load epoch: {}", e)))?;
