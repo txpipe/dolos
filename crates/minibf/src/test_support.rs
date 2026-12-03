@@ -554,6 +554,7 @@ impl TestApp {
             fault: None,
             setup: None,
             genesis_pools: Vec::new(),
+            max_scan_items: None,
         }
     }
 
@@ -1153,6 +1154,7 @@ pub struct TestAppBuilder {
     fault: Option<TestFault>,
     setup: Option<TestAppSetup>,
     genesis_pools: Vec<[u8; 28]>,
+    max_scan_items: Option<u64>,
 }
 
 impl TestAppBuilder {
@@ -1187,6 +1189,12 @@ impl TestAppBuilder {
         self
     }
 
+    /// Caps scans at `max_scan_items` in the app's minibf config.
+    pub fn with_max_scan_items(mut self, max_scan_items: u64) -> Self {
+        self.max_scan_items = Some(max_scan_items);
+        self
+    }
+
     pub fn build(self) -> TestApp {
         let force_protocol = self.force_protocol;
         let genesis_pools = self.genesis_pools;
@@ -1207,7 +1215,12 @@ impl TestAppBuilder {
             setup(&domain, &vectors);
         }
 
-        let minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
+        let mut minibf = MinibfConfig::new("[::]:0".parse().expect("invalid listen address"));
+
+        if let Some(max_scan_items) = self.max_scan_items {
+            minibf = minibf.with_max_scan_items(max_scan_items);
+        }
+
         TestApp::from_domain(domain, Some(vectors), self.fault, minibf)
     }
 }

@@ -392,8 +392,9 @@ where
     let retired = parse_bool_filter(params.retired.as_deref())?;
     let expired = parse_bool_filter(params.expired.as_deref())?;
 
+    // no scan limit: every page loads and sorts the whole list, so a deep
+    // page costs what the first one does
     let pagination = Pagination::try_from(params.pagination())?;
-    pagination.enforce_max_scan_limit(domain.config.max_scan_items())?;
 
     let DrepsPage {
         rows,
@@ -1083,17 +1084,54 @@ mod tests {
         assert_eq!(paged, whole);
     }
 
+    /// Every page answers whatever `max_scan_items` is, and a page past the
+    /// end answers `[]`, on the plain listing and the joined one alike.
     #[tokio::test]
-    async fn governance_dreps_list_scan_limit() {
+    async fn governance_dreps_list_ignores_scan_limit() {
+        let app = TestApp::builder()
+            .with_cfg(SyntheticBlockConfig::default())
+            .with_setup(|domain, _| seed_amounts(domain))
+            .with_max_scan_items(1)
+            .build();
+
+        let ids =
+            |models: Vec<DrepsInner>| models.into_iter().map(|x| x.drep_id).collect::<Vec<_>>();
+
+        for query in ["", "&order_by=amount", "&expired=false"] {
+            let whole =
+                ids(get_dreps_list(&app, &format!("/governance/dreps?count=100{query}")).await);
+            assert!(whole.len() > 2, "too few dreps to page past the limit");
+
+            for (index, drep_id) in whole.iter().enumerate() {
+                let path = format!("/governance/dreps?count=1&page={}{query}", index + 1);
+                assert_eq!(
+                    ids(get_dreps_list(&app, &path).await),
+                    vec![drep_id.clone()]
+                );
+            }
+
+            let past = format!("/governance/dreps?count=1&page={}{query}", whole.len() + 1);
+            assert!(get_dreps_list(&app, &past).await.is_empty());
+
+            let deep = format!("/governance/dreps?count=100&page=1000{query}");
+            assert!(get_dreps_list(&app, &deep).await.is_empty());
+        }
+    }
+
+    /// The scan limit is gone, but Pagination's bounds still answer 400;
+    /// `governance_dreps_list_bad_request` covers the other parameters.
+    #[tokio::test]
+    async fn governance_dreps_list_bad_pagination() {
         let app = TestApp::new();
 
-        // page * count above `max_scan_items` (default 3000)
-        assert_status(
-            &app,
-            "/governance/dreps?page=1000&count=100",
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
+        for path in [
+            "/governance/dreps?count=101",
+            "/governance/dreps?page=0",
+            "/governance/dreps?page=x",
+            "/governance/dreps?count=1.5",
+        ] {
+            assert_status(&app, path, StatusCode::BAD_REQUEST).await;
+        }
     }
 
     #[tokio::test]
