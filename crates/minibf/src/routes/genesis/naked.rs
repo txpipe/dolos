@@ -20,18 +20,8 @@ pub async fn naked<D: Domain>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestApp, TestFault};
+    use crate::test_support::{assert_status, TestApp, TestFault};
     use blockfrost_openapi::models::genesis_content::GenesisContent;
-
-    async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-    }
 
     #[tokio::test]
     async fn genesis_happy_path() {

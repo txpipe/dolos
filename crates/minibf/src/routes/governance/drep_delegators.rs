@@ -137,6 +137,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::tip_epoch_of;
     use crate::{
         mapping::{bech32_drep, stake_cred_to_address},
         routes::governance::testing::*,
@@ -145,10 +146,7 @@ mod tests {
     use dolos_cardano::model::{DRepDelegation, DRepExpiry, DRepKey, EpochValue, Stake};
     use dolos_core::{StateStore as _, StateWriter as _};
     use dolos_testing::{synthetic::SyntheticBlockConfig, toy_domain::ToyDomain};
-    use pallas::ledger::{
-        addresses::Network,
-        primitives::{conway::DRep, Epoch},
-    };
+    use pallas::ledger::{addresses::Network, primitives::conway::DRep};
 
     fn drep_delegators_path(drep: &str) -> String {
         format!("/governance/dreps/{drep}/delegators")
@@ -196,18 +194,6 @@ mod tests {
         (last.slot, last.tx_hashes.len() - 1)
     }
 
-    fn tip_epoch(domain: &ToyDomain) -> Epoch {
-        let summary = dolos_cardano::eras::load_era_summary::<ToyDomain>(domain.state())
-            .expect("era summary");
-        let tip = domain
-            .state()
-            .read_cursor()
-            .expect("cursor read failed")
-            .expect("missing tip")
-            .slot();
-        summary.slot_epoch(tip).0
-    }
-
     fn seeded_credential(seed: u8) -> StakeCredential {
         StakeCredential::AddrKeyhash([seed; 28].into())
     }
@@ -227,7 +213,7 @@ mod tests {
         delegated_at: (BlockSlot, TxOrder),
         utxo_sum: u64,
     ) {
-        let epoch = tip_epoch(domain);
+        let epoch = tip_epoch_of(domain);
         let credential = seeded_credential(seed);
 
         let mut account = AccountState::new(epoch, credential.clone());

@@ -142,6 +142,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::tip_epoch_of;
     use crate::{
         routes::accounts::testing::*,
         test_support::{TestApp, TestAppBuilder, TestFault},
@@ -369,19 +370,6 @@ mod tests {
                 retiring_epoch: None,
             }
         }
-    }
-
-    fn tip_epoch_of(domain: &ToyDomain) -> Epoch {
-        let summary = dolos_cardano::eras::load_era_summary::<ToyDomain>(domain.state())
-            .expect("era summary");
-        let tip = domain
-            .state()
-            .read_cursor()
-            .expect("cursor read failed")
-            .expect("missing tip")
-            .slot();
-
-        summary.slot_epoch(tip).0
     }
 
     /// A value at `at` whose `mark` is `mark` and whose live value is `live`.

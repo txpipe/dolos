@@ -1,7 +1,12 @@
 use axum::http::StatusCode;
 use blockfrost_openapi::models::account_content::AccountContent;
 use dolos_cardano::{model::AccountState, ChainSummary};
-use pallas::ledger::addresses::StakeAddress;
+use dolos_core::{async_query::BlockRefMeta, TxHash, TxoIdx, TxoRef, UtxoValue};
+use pallas::ledger::{addresses::StakeAddress, traverse::MultiEraOutput};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use crate::mapping::{bech32_drep, bech32_pool, IntoModel};
 
@@ -68,4 +73,51 @@ impl<'a> IntoModel<AccountContent> for AccountModelBuilder<'a> {
 
         Ok(out)
     }
+}
+
+pub struct AssetAggregate {
+    pub quantity: u128,
+    pub oldest: Option<(u64, usize, TxoIdx)>,
+    pub newest: Option<(u64, usize, TxoIdx)>,
+}
+
+/// Adds the asset quantities of `utxos` to `by_unit`, tracking the chain
+/// position of the oldest and newest utxo holding each asset — Blockfrost
+/// orders account assets by these. The BTreeMap keeps units sorted,
+/// providing the tie-break order for assets sharing a position.
+pub fn add_account_assets(
+    by_unit: &mut BTreeMap<String, AssetAggregate>,
+    utxos: &HashMap<TxoRef, Arc<UtxoValue>>,
+    block_deps: &HashMap<TxHash, BlockRefMeta>,
+) -> Result<(), StatusCode> {
+    for (txo_ref, cbor) in utxos.iter() {
+        let output = MultiEraOutput::try_from(cbor.as_ref())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let position = block_deps
+            .get(&txo_ref.0)
+            .map(|meta| (meta.slot, meta.tx_index, txo_ref.1));
+
+        for ma in output.value().assets() {
+            for asset in ma.assets() {
+                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
+                let quantity = asset.output_coin().unwrap_or_default() as u128;
+
+                let agg = by_unit.entry(unit).or_insert(AssetAggregate {
+                    quantity: 0,
+                    oldest: None,
+                    newest: None,
+                });
+
+                agg.quantity += quantity;
+
+                if let Some(position) = position {
+                    agg.oldest = Some(agg.oldest.map_or(position, |x| x.min(position)));
+                    agg.newest = Some(agg.newest.map_or(position, |x| x.max(position)));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
