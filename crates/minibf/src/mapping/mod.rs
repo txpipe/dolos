@@ -1,4 +1,8 @@
-use axum::{http::StatusCode, Json};
+use axum::{
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
@@ -1823,6 +1827,11 @@ pub fn integral_json<T: Serialize>(model: T) -> Result<Json<serde_json::Value>, 
 /// Above 2^53 an `f64` no longer holds every integer, so it stays a float.
 const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
 
+/// The integer an integral `f64` holds exactly, if it holds one.
+fn exact_integer(float: f64) -> Option<i64> {
+    (float.fract() == 0.0 && float.abs() <= MAX_EXACT_F64_INT).then_some(float as i64)
+}
+
 fn write_integral_as_int(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Number(number) => {
@@ -1830,13 +1839,110 @@ fn write_integral_as_int(value: &mut serde_json::Value) {
                 return;
             };
 
-            if float.fract() == 0.0 && float.abs() <= MAX_EXACT_F64_INT {
-                *number = (float as i64).into();
+            if let Some(integer) = exact_integer(float) {
+                *number = integer.into();
             }
         }
         serde_json::Value::Array(items) => items.iter_mut().for_each(write_integral_as_int),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(write_integral_as_int),
         _ => (),
+    }
+}
+
+/// A model served as `application/json` like `Json`, but with the integral
+/// floats of the named fields written as integers.
+///
+/// Blockfrost writes some `f64` fields of a model as integers and others,
+/// such as the ratios of `/pools/{id}`, as floats, so each route names the
+/// fields it writes as integers. Unlike [`integral_json`], the model keeps
+/// its own field order.
+pub struct IntegralJson<T> {
+    model: T,
+    fields: &'static [&'static str],
+}
+
+impl<T> IntegralJson<T> {
+    pub fn new(model: T, fields: &'static [&'static str]) -> Self {
+        Self { model, fields }
+    }
+}
+
+impl<T: Serialize> IntoResponse for IntegralJson<T> {
+    fn into_response(self) -> Response {
+        let mut body = Vec::with_capacity(128);
+        let formatter = IntegralFormatter {
+            fields: self.fields,
+            key: String::new(),
+            in_key: false,
+        };
+        let mut serializer = serde_json::Serializer::with_formatter(&mut body, formatter);
+
+        match self.model.serialize(&mut serializer) {
+            Ok(()) => (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                body,
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                )],
+                err.to_string(),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// serde_json's compact output, but an integral `f64` under one of `fields`
+/// goes out as an integer. It reads each object key as it is written, so a
+/// value is matched to the key just before it.
+struct IntegralFormatter {
+    fields: &'static [&'static str],
+    key: String,
+    in_key: bool,
+}
+
+impl serde_json::ser::Formatter for IntegralFormatter {
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.key.clear();
+        self.in_key = true;
+        serde_json::ser::CompactFormatter.begin_object_key(writer, first)
+    }
+
+    fn end_object_key<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.in_key = false;
+        serde_json::ser::CompactFormatter.end_object_key(writer)
+    }
+
+    fn write_string_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        if self.in_key {
+            self.key.push_str(fragment);
+        }
+
+        serde_json::ser::CompactFormatter.write_string_fragment(writer, fragment)
+    }
+
+    fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+        let named = self.fields.contains(&self.key.as_str());
+
+        match exact_integer(value).filter(|_| named) {
+            Some(integer) => self.write_i64(writer, integer),
+            None => serde_json::ser::CompactFormatter.write_f64(writer, value),
+        }
     }
 }
 
@@ -2659,6 +2765,31 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&value).unwrap(),
             r#"{"fifteen":15,"fraction":0.0577,"huge":1e+300,"integer":42,"negative":-3,"negative_zero":0,"nested":{"list":[1,0.5,null,true]},"past_exact":1.8446744073709552e+19,"past_i64":18446744073709551615,"text":"15.0","tiny":0.0000721,"zero":0}"#
+        );
+    }
+
+    /// Only the named fields lose the fraction of an integral float, at any
+    /// depth; other floats, fractions and integers keep their encoding.
+    #[tokio::test]
+    async fn integral_json_response_writes_named_integral_fields_as_integers() {
+        use http_body_util::BodyExt as _;
+
+        let model = serde_json::json!({
+            "count": 12.0,
+            "ratio": 0.0,
+            "items": [{"count": 3.0, "ratio": 1.0}, {"count": 0.5}],
+            "huge": {"count": 1e300},
+            "text": "count",
+            "integer": 42,
+        });
+
+        let response = IntegralJson::new(model, &["count"]).into_response();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            r#"{"count":12,"huge":{"count":1e+300},"integer":42,"items":[{"count":3,"ratio":1.0},{"count":0.5}],"ratio":0.0,"text":"count"}"#
         );
     }
 
