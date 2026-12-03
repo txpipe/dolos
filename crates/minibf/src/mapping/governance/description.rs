@@ -63,6 +63,11 @@ fn ledger_ratio_json(x: &RationalNumber) -> Value {
     let reduced = num_rational::Ratio::new(x.numerator, x.denominator);
     let (n, d) = (*reduced.numer(), *reduced.denom());
 
+    // A whole ratio is an integer to the ledger, `15` rather than `15.0`.
+    if d == 1 {
+        return json!(n);
+    }
+
     // The decimal terminates iff only 2s and 5s remain, in
     // max(twos, fives) places: each pair of one 2 and one 5 is a single
     // power of ten.
@@ -404,6 +409,19 @@ mod tests {
             drep_deposit: None,
             drep_inactivity_period: None,
             minfee_refscript_cost_per_byte: None,
+        }
+    }
+
+    /// A whole ratio is an integer, as the ledger writes it, zero included.
+    #[test]
+    fn ledger_ratio_renders_whole_ratios_as_integers() {
+        for (numerator, denominator, expected) in [(15, 1, "15"), (30, 2, "15"), (0, 7, "0")] {
+            let ratio = RationalNumber {
+                numerator,
+                denominator,
+            };
+            let json = serde_json::to_string(&ledger_ratio_json(&ratio)).unwrap();
+            assert_eq!(json, expected);
         }
     }
 

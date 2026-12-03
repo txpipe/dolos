@@ -3,7 +3,6 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Json,
 };
 use blockfrost_openapi::models::{pool::Pool, pool_calidus_key::PoolCalidusKey};
 use dolos_cardano::{
@@ -21,6 +20,7 @@ use crate::{
     log_and_500,
     mapping::{
         bech32_calidus, bech32_pool, rational_to_f64, stake_cred_to_address, vkey_to_stake_address,
+        IntegralJson,
     },
     scan::ENTITY_CHUNK,
     Facade,
@@ -31,7 +31,7 @@ use super::{compute_pool_metrics, load_active_pools, parse_pool_id_unbounded, re
 pub async fn by_id<D>(
     Path(id): Path<String>,
     State(domain): State<Facade<D>>,
-) -> Result<Json<Pool>, Error>
+) -> Result<IntegralJson<Pool>, Error>
 where
     D: Domain + Clone + Send + Sync + 'static,
     Option<PoolState>: From<D::Entity>,
@@ -131,7 +131,9 @@ where
         calidus_key: calidus_key.map(Box::new),
     };
 
-    Ok(Json(response))
+    // Blockfrost writes the delegator count as an integer and the ratios as
+    // floats, `0.0` included.
+    Ok(IntegralJson::new(response, &["live_delegators"]))
 }
 
 fn safe_ratio(part: u64, total: u64) -> f64 {
@@ -541,6 +543,31 @@ mod tests {
         let pool: Pool = serde_json::from_slice(&bytes).expect("failed to parse pool response");
         let calidus = pool.calidus_key.expect("missing calidus key");
         assert_eq!(calidus.pub_key, hex::encode([0x57; 32]));
+    }
+
+    /// The delegator count goes out as an integer, as Blockfrost writes it,
+    /// while a whole margin stays a float there.
+    #[tokio::test]
+    async fn pool_by_id_writes_the_delegator_count_as_an_integer() {
+        let app = TestApp::new();
+        let pool_id = app.vectors().pool_id.as_str();
+        let (status, headers, bytes) = app.get_with_headers(&format!("/pools/{pool_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[axum::http::header::CONTENT_TYPE],
+            "application/json"
+        );
+
+        let body = String::from_utf8(bytes).unwrap();
+        let pool: Pool = serde_json::from_str(&body).unwrap();
+        assert!(pool.live_delegators > 0.0, "{body}");
+
+        for token in [
+            format!(r#""live_delegators":{},"#, pool.live_delegators as u64),
+            r#""margin_cost":0.0,"#.to_string(),
+        ] {
+            assert!(body.contains(&token), "{token} missing from {body}");
+        }
     }
 
     #[tokio::test]

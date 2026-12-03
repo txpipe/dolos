@@ -1,13 +1,12 @@
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    Json,
 };
 use blockfrost_openapi::models::tx_content_pool_certs_inner::TxContentPoolCertsInner;
 use dolos_core::Domain;
 
 use crate::{
-    mapping::{txs::TxModelBuilder, IntoModel as _},
+    mapping::{txs::TxModelBuilder, IntegralJson, IntoModel as _},
     Facade,
 };
 
@@ -16,7 +15,7 @@ use super::parse_tx_hash;
 pub async fn by_hash_pool_updates<D>(
     Path(tx_hash): Path<String>,
     State(domain): State<Facade<D>>,
-) -> Result<Json<Vec<TxContentPoolCertsInner>>, StatusCode>
+) -> Result<IntegralJson<Vec<TxContentPoolCertsInner>>, StatusCode>
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
@@ -34,7 +33,10 @@ where
     tx.fetch_pool_metadata().await?;
     tx.set_pool_registrations(&domain)?;
 
-    tx.into_response()
+    // Blockfrost writes a whole margin here as an integer, unlike on the pool
+    // routes.
+    tx.into_model()
+        .map(|updates| IntegralJson::new(updates, &["margin_cost"]))
 }
 
 #[cfg(test)]
@@ -343,6 +345,48 @@ mod tests {
         let (active, deposit) = pool_updates_of(&app, 1, 1, &[ACROSS]).await;
         assert_eq!(active, [3]);
         assert_eq!(deposit, baseline);
+    }
+
+    /// Whole margins go out as integers, as Blockfrost writes them, and a
+    /// fractional one keeps its decimals.
+    #[tokio::test]
+    async fn txs_pool_updates_write_whole_margins_as_integers() {
+        use dolos_testing::synthetic::SyntheticBlockConfig;
+        use pallas::ledger::primitives::{conway::Certificate, RationalNumber};
+
+        let with_margin = |operator: [u8; 28], numerator, denominator| {
+            let mut cert = register(operator);
+            if let Certificate::PoolRegistration { margin, .. } = &mut cert {
+                *margin = RationalNumber {
+                    numerator,
+                    denominator,
+                };
+            }
+            cert
+        };
+
+        let app = TestApp::new_with_cfg(SyntheticBlockConfig {
+            block_count: 1,
+            extra_certs_by_block: vec![vec![vec![
+                with_margin([0x71; 28], 0, 1),
+                with_margin([0x72; 28], 1, 1),
+                with_margin([0x73; 28], 1, 3),
+            ]]],
+            ..Default::default()
+        });
+
+        let tx = app.vectors().blocks[0].tx_hashes[0].clone();
+        let (status, bytes) = app.get_bytes(&format!("/txs/{tx}/pool_updates")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let body = String::from_utf8(bytes).unwrap();
+        for token in [
+            r#""margin_cost":0,"#,
+            r#""margin_cost":1,"#,
+            r#""margin_cost":0.333,"#,
+        ] {
+            assert!(body.contains(token), "{token} missing from {body}");
+        }
     }
 
     #[tokio::test]

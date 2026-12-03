@@ -217,6 +217,33 @@ mod tests {
         })
     }
 
+    /// The proposal's description writes a whole ratio as an integer, as the
+    /// ledger does, and a fraction with its decimals.
+    #[tokio::test]
+    async fn governance_proposal_description_writes_whole_ratios_as_integers() {
+        let app = parameters_app();
+        let tx = tx_hash_of_block(&app, 0);
+        let (status, bytes) = app
+            .get_bytes(&format!("/governance/proposals/{tx}/0"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // the description's keys come in no fixed order
+        let body = String::from_utf8(bytes).unwrap();
+        for (key, value) in [
+            ("minFeeRefScriptCostPerByte", "999"),
+            ("monetaryExpansion", "0.005"),
+        ] {
+            let token = format!(r#""{key}":{value}"#);
+            assert!(
+                [",", "}"]
+                    .iter()
+                    .any(|end| body.contains(&format!("{token}{end}"))),
+                "{token} missing from {body}"
+            );
+        }
+    }
+
     async fn get_parameters(app: &TestApp, path: &str) -> ProposalParameters {
         let (status, bytes) = app.get_bytes(path).await;
         assert_eq!(
