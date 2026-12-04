@@ -141,12 +141,14 @@ impl<'a> IntoModel<Vec<NetworkErasInner>> for ChainModelBuilder<'a> {
             .filter(|(protocol, _)| known_hardforks.contains(protocol))
             .collect();
 
+        let safe_zone = mutable_slots(self.genesis);
+
         for (_, era) in eras {
             let start_time = era.slot_time(era.start.slot);
             let start_delta = start_time - system_start;
 
             // Calculate for the final one. The rest will be overwritten
-            let (end_slot, end_epoch) = (self.tip, era.slot_epoch(self.tip).0);
+            let (end_slot, end_epoch) = safe_zone_horizon(era, self.tip, safe_zone);
             let end_time = era.slot_time(end_slot);
             let end_delta = end_time - system_start;
 
@@ -169,7 +171,7 @@ impl<'a> IntoModel<Vec<NetworkErasInner>> for ChainModelBuilder<'a> {
                 parameters: Box::new(NetworkErasInnerParameters {
                     epoch_length: era.epoch_length as i32,
                     slot_length: era.slot_length as i32,
-                    safe_zone: dolos_cardano::mutable_slots(self.genesis) as i32,
+                    safe_zone: safe_zone as i32,
                 }),
             };
 
@@ -180,6 +182,21 @@ impl<'a> IntoModel<Vec<NetworkErasInner>> for ChainModelBuilder<'a> {
 
         Ok(out)
     }
+}
+
+/// Where the open era ends: the first epoch boundary at or after
+/// `max(tip + 1, era start) + safe_zone`, as cardano-node's era history and
+/// Blockfrost report it. Clients that convert slots to time (Hydra, Atlas)
+/// need the era to reach past the tip.
+fn safe_zone_horizon(era: &EraSummary, tip: BlockSlot, safe_zone: u64) -> (BlockSlot, u64) {
+    let from = tip.saturating_add(1).max(era.start.slot);
+    let reach = from + safe_zone - era.start.slot;
+    let epochs = reach.div_ceil(era.epoch_length);
+
+    (
+        era.start.slot + epochs * era.epoch_length,
+        era.start.epoch + epochs,
+    )
 }
 
 pub async fn eras<D: Domain>(
@@ -312,6 +329,7 @@ mod tests {
     use super::*;
     use crate::test_support::{TestApp, TestFault};
     use blockfrost_openapi::models::{network::Network, network_eras_inner::NetworkErasInner};
+    use dolos_cardano::EraBoundary;
 
     async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
         let (status, bytes) = app.get_bytes(path).await;
@@ -362,5 +380,173 @@ mod tests {
     async fn network_eras_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
         assert_status(&app, "/network/eras", StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    /// Era rows as the store holds them, from `(protocol, epoch)` pairs past
+    /// Byron, given where the first Shelley-based era starts (epoch, slot and
+    /// seconds since system start). Every such era has 1-second slots.
+    fn shelley_rows(
+        genesis: &Genesis,
+        anchor: (u64, u64, u64),
+        protocols: &[(u16, u64)],
+    ) -> Vec<(u16, EraSummary)> {
+        let system_start =
+            parse_datetime_into_timestamp(genesis.shelley.system_start.as_ref().unwrap()).unwrap()
+                as u64;
+        let epoch_length = genesis.shelley.epoch_length.unwrap() as u64;
+        let (anchor_epoch, anchor_slot, anchor_time) = anchor;
+
+        protocols
+            .iter()
+            .map(|&(protocol, epoch)| {
+                let offset = (epoch - anchor_epoch) * epoch_length;
+                let era = EraSummary {
+                    start: EraBoundary {
+                        epoch,
+                        slot: anchor_slot + offset,
+                        timestamp: system_start + anchor_time + offset,
+                    },
+                    end: None,
+                    epoch_length,
+                    slot_length: 1,
+                    protocol,
+                };
+                (protocol, era)
+            })
+            .collect()
+    }
+
+    fn mainnet() -> (Genesis, Vec<(u16, EraSummary)>) {
+        let genesis = dolos_cardano::include::mainnet::load();
+        let eras = shelley_rows(
+            &genesis,
+            (208, 4492800, 89856000),
+            &[
+                (2, 208),
+                (3, 236),
+                (4, 251),
+                (5, 290),
+                (6, 298),
+                (7, 365),
+                (8, 394),
+                (9, 507),
+                (10, 537),
+            ],
+        );
+        (genesis, eras)
+    }
+
+    fn preprod() -> (Genesis, Vec<(u16, EraSummary)>) {
+        let genesis = dolos_cardano::include::preprod::load();
+        let eras = shelley_rows(
+            &genesis,
+            (4, 86400, 1728000),
+            &[(2, 4), (3, 5), (4, 6), (5, 7), (7, 12), (9, 163)],
+        );
+        (genesis, eras)
+    }
+
+    fn preview() -> (Genesis, Vec<(u16, EraSummary)>) {
+        let genesis = dolos_cardano::include::preview::load();
+        let eras = shelley_rows(&genesis, (0, 0, 0), &[(6, 0), (7, 3), (9, 646)]);
+        (genesis, eras)
+    }
+
+    fn eras_json(
+        (genesis, eras): (Genesis, Vec<(u16, EraSummary)>),
+        tip: BlockSlot,
+    ) -> serde_json::Value {
+        let model = ChainModelBuilder {
+            tip,
+            eras,
+            genesis: &genesis,
+        }
+        .into_model()
+        .unwrap();
+
+        serde_json::to_value(model).unwrap()
+    }
+
+    fn open_era_end(network: (Genesis, Vec<(u16, EraSummary)>), tip: BlockSlot) -> (i32, i32, i32) {
+        let rows: Vec<NetworkErasInner> = serde_json::from_value(eras_json(network, tip)).unwrap();
+        let end = &rows.last().unwrap().end;
+        (end.time, end.slot, end.epoch)
+    }
+
+    /// Each file is hosted Blockfrost's whole `/network/eras` response, named
+    /// by the slot `/blocks/latest` gave just before and after it.
+    #[test]
+    fn the_table_matches_hosted_blockfrost() {
+        let cases = [
+            (
+                mainnet(),
+                204828773,
+                include_str!("../../testdata/blockfrost-network-eras/mainnet-204828773.json"),
+            ),
+            (
+                preprod(),
+                140711802,
+                include_str!("../../testdata/blockfrost-network-eras/preprod-140711802.json"),
+            ),
+            (
+                preview(),
+                129739062,
+                include_str!("../../testdata/blockfrost-network-eras/preview-129739062.json"),
+            ),
+        ];
+
+        for (network, tip, recorded) in cases {
+            let recorded: serde_json::Value = serde_json::from_str(recorded).unwrap();
+            assert_eq!(eras_json(network, tip), recorded, "tip {tip}");
+        }
+    }
+
+    #[test]
+    fn the_reported_preprod_tip_ends_the_open_era_at_the_safe_zone_horizon() {
+        assert_eq!(
+            open_era_end(preprod(), 140675239),
+            (142560000, 140918400, 330)
+        );
+    }
+
+    #[test]
+    fn the_horizon_skips_a_boundary_once_the_tip_is_inside_the_safe_zone() {
+        // preprod epoch 329 starts at slot 140486400; its last 129600 slots
+        // start at 140788800 (epoch_length - safe_zone into the epoch)
+        let end_epoch = |tip| open_era_end(preprod(), tip).2;
+
+        assert_eq!(end_epoch(140486400), 330);
+        assert_eq!(end_epoch(140788799), 330);
+        assert_eq!(end_epoch(140788800), 331);
+        assert_eq!(end_epoch(140918399), 331);
+    }
+
+    #[test]
+    fn a_tip_behind_the_open_era_counts_the_safe_zone_from_its_start() {
+        // preprod's Conway row starts at slot 68774400, epoch 163
+        assert_eq!(open_era_end(preprod(), 68774399).2, 164);
+    }
+
+    #[test]
+    fn the_horizon_lands_on_epoch_boundaries() {
+        let era = EraSummary {
+            start: EraBoundary {
+                epoch: 10,
+                slot: 1000,
+                timestamp: 0,
+            },
+            end: None,
+            epoch_length: 100,
+            slot_length: 1,
+            protocol: 9,
+        };
+
+        assert_eq!(safe_zone_horizon(&era, 1000, 30), (1100, 11));
+        assert_eq!(safe_zone_horizon(&era, 1068, 30), (1100, 11));
+        assert_eq!(safe_zone_horizon(&era, 1069, 30), (1100, 11));
+        assert_eq!(safe_zone_horizon(&era, 1070, 30), (1200, 12));
+        assert_eq!(safe_zone_horizon(&era, 1099, 30), (1200, 12));
+        assert_eq!(safe_zone_horizon(&era, 1100, 30), (1200, 12));
+        assert_eq!(safe_zone_horizon(&era, 1000, 250), (1300, 13));
     }
 }
