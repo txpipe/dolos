@@ -548,5 +548,8 @@ mod tests {
         assert_eq!(safe_zone_horizon(&era, 1099, 30), (1200, 12));
         assert_eq!(safe_zone_horizon(&era, 1100, 30), (1200, 12));
         assert_eq!(safe_zone_horizon(&era, 1000, 250), (1300, 13));
+        // a tip more than one slot behind the era start counts from the start
+        assert_eq!(safe_zone_horizon(&era, 900, 30), (1100, 11));
+        assert_eq!(safe_zone_horizon(&era, 0, 30), (1100, 11));
     }
 }
