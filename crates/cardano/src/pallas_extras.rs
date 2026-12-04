@@ -873,6 +873,50 @@ mod tests {
         },
     };
 
+    /// The address of output 0 of preview transaction
+    /// `88fb40d473c9c3cac7ec9dc20d06c1b38f7931f8ec34de8583001b60b71ce3ce`
+    /// (slot 129752291). Its pointer is `(129000000, 2, 0)`, and preview has
+    /// no block at slot 129000000.
+    #[test]
+    fn pointer_address_with_unregistered_pointer_has_no_stake_cred() {
+        let address = Address::from_bech32(
+            "addr_test1gquc8vumn4yxqustvwznwsft4lz3v6glh524h3mcu3hvgzdac8zyqqsq7jzad6",
+        )
+        .unwrap();
+
+        let Address::Shelley(shelley) = &address else {
+            panic!("expected a shelley address");
+        };
+
+        let ShelleyDelegationPart::Pointer(pointer) = shelley.delegation() else {
+            panic!("expected a pointer address");
+        };
+
+        assert_eq!(
+            (pointer.slot(), pointer.tx_idx(), pointer.cert_idx()),
+            (129000000, 2, 0)
+        );
+
+        assert_eq!(address_as_stake_cred(&address), None);
+        assert_eq!(address_account(&address), None);
+    }
+
+    /// A pointer the table has never seen resolves to no stake credential.
+    #[test]
+    fn pointer_address_with_unknown_pointer_has_no_stake_cred() {
+        let address = Address::Shelley(ShelleyAddress::new(
+            Network::Testnet,
+            ShelleyPaymentPart::Key(Hash::new([7; 28])),
+            ShelleyDelegationPart::Pointer(pallas::ledger::addresses::Pointer::new(
+                987_654_321,
+                7,
+                3,
+            )),
+        ));
+
+        assert_eq!(address_as_stake_cred(&address), None);
+    }
+
     static REWARD_ACCOUNT: [u8; 29] = [
         224, 185, 111, 206, 243, 185, 53, 26, 246, 131, 75, 216, 80, 227, 169, 120, 89, 215, 189,
         91, 114, 157, 36, 191, 54, 70, 174, 172, 207,
