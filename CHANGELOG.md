@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.4] - 2026-12-02
+
+### 🐛 Bug Fixes
+
+- *(lts/v1)* Add enacted governance actions missing from the outcome tables (#1575)
+- *(lts/v1)* Fixed page order for UTxOs without block data (#1577)
+- *(lts/v1)* Offer unacknowledged txs again on a new submit session (#1574)
+- *(lts/v1)* Gate the roll crawl on transaction validity (#1705)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(lts/v1)* Bump pallas to 1.5.1 (#1685)
+
 ## [1.6.3] - 2026-11-03
 
 ### 🐛 Bug Fixes
@@ -15,6 +28,10 @@ All notable changes to this project will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(lts/v1)* Bump pallas to 1.4.0 (#1556)
+
+### Release
+
+- V1.6.3
 
 ## [1.6.2] - 2026-10-21
 
