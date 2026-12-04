@@ -30,6 +30,29 @@ impl EraState {
         self.start.slot + (epoch - self.start.epoch) * self.epoch_length
     }
 
+    /// The end the node's era history gives this era while it is open: the
+    /// first epoch boundary at or after `safe_zone` slots past the slot that
+    /// follows the ledger `tip`, or past the era's start when the tip is
+    /// still behind it. No hard fork can close the era before then, so a
+    /// client may convert any slot or time before it.
+    ///
+    /// The end is exclusive, as in `summarize` of ouroboros-consensus
+    /// (`Ouroboros.Consensus.HardFork.History.Summary`), which the node
+    /// answers `GetInterpreter` with and Blockfrost's `/network/eras` agrees
+    /// with.
+    pub fn horizon(&self, tip: BlockSlot, safe_zone: u64) -> EraBoundary {
+        let from = tip.saturating_add(1).max(self.start.slot);
+        let reach = from + safe_zone - self.start.slot;
+        let epochs = reach.div_ceil(self.epoch_length);
+        let slot = self.start.slot + epochs * self.epoch_length;
+
+        EraBoundary {
+            epoch: self.start.epoch + epochs,
+            slot,
+            timestamp: self.slot_time(slot),
+        }
+    }
+
     pub fn define_end(&mut self, at_epoch: u64) {
         let epoch_delta = at_epoch - self.start.epoch;
 
@@ -277,6 +300,16 @@ pub fn load_chain_summary_from_state(state: &impl StateStore) -> Result<ChainSum
     Ok(chain)
 }
 
+/// The safe zone of an era opened by `protocol`: 2k in Byron, and the
+/// stability window 3k/f from Shelley on, as the node's era parameters set it.
+pub fn era_safe_zone(protocol: u16, genesis: &Genesis) -> u64 {
+    if protocol < 2 {
+        genesis.byron.protocol_consts.k as u64 * 2
+    } else {
+        crate::mutable_slots(genesis)
+    }
+}
+
 /// The protocol versions that open an era. A bump inside an era keeps its row.
 const ERA_OPENING_PROTOCOLS: [u16; 6] = [2, 3, 4, 5, 7, 9];
 
@@ -479,6 +512,75 @@ mod tests {
             slot_length: 1,
             protocol,
         }
+    }
+
+    /// Mainnet's Conway era: 432000-slot epochs, 1 s slots.
+    fn conway() -> EraState {
+        EraState {
+            start: EraBoundary {
+                epoch: 507,
+                slot: 133_660_800,
+                timestamp: 1_506_203_091 + 219_024_000,
+            },
+            end: None,
+            epoch_length: 432_000,
+            slot_length: 1,
+            protocol: 9,
+        }
+    }
+
+    /// Mainnet's stability window, 3k/f.
+    const SAFE_ZONE: u64 = 129_600;
+
+    fn horizon_epoch(slot_in_epoch_671: u64) -> u64 {
+        let era = conway();
+        era.horizon(era.epoch_start(671) + slot_in_epoch_671, SAFE_ZONE)
+            .epoch
+    }
+
+    #[test]
+    fn the_horizon_is_the_next_boundary_while_the_safe_zone_fits_in_the_epoch() {
+        assert_eq!(horizon_epoch(0), 672);
+        assert_eq!(horizon_epoch(200_000), 672);
+        // the slot after the tip plus the safe zone lands on the boundary itself
+        assert_eq!(horizon_epoch(432_000 - SAFE_ZONE - 1), 672);
+    }
+
+    #[test]
+    fn the_horizon_skips_a_boundary_inside_the_safe_zone() {
+        assert_eq!(horizon_epoch(432_000 - SAFE_ZONE), 673);
+        assert_eq!(horizon_epoch(431_999), 673);
+    }
+
+    #[test]
+    fn the_horizon_carries_the_boundary_slot_and_time() {
+        // hosted Blockfrost, mainnet, 2026-12-04T14:38:08Z: tip 204828773
+        let end = conway().horizon(204_828_773, SAFE_ZONE);
+
+        assert_eq!(end.epoch, 673);
+        assert_eq!(end.slot, 205_372_800);
+        assert_eq!(end.timestamp, 1_506_203_091 + 290_736_000);
+    }
+
+    #[test]
+    fn a_tip_behind_the_era_counts_the_safe_zone_from_its_start() {
+        // the era row exists before the tip enters it, or a rollback took the
+        // tip back across the boundary
+        let era = conway();
+        let end = era.horizon(era.start.slot - 10, SAFE_ZONE);
+
+        assert_eq!((end.epoch, end.slot), (508, 133_660_800 + 432_000));
+    }
+
+    #[test]
+    fn a_safe_zone_longer_than_an_epoch_reaches_past_several() {
+        let era = EraState {
+            epoch_length: 100,
+            ..conway()
+        };
+
+        // 1 + 250 slots past the start of the era
+        assert_eq!(era.horizon(era.start.slot, 250).epoch, 510);
     }
 
     #[test]

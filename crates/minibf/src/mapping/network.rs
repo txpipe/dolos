@@ -6,7 +6,7 @@ use blockfrost_openapi::models::{
     network_eras_inner_start::NetworkErasInnerStart, network_stake::NetworkStake,
     network_supply::NetworkSupply,
 };
-use dolos_cardano::{model::EpochState, mutable_slots, EraBoundary, EraState};
+use dolos_cardano::{era_safe_zone, model::EpochState, EraState};
 use dolos_core::{BlockSlot, Genesis};
 
 use super::{parse_datetime_into_timestamp, IntoModel};
@@ -33,22 +33,17 @@ impl<'a> IntoModel<Vec<NetworkErasInner>> for ChainModelBuilder<'a> {
         let table = dolos_cardano::era_table(&self.eras, self.genesis)
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let byron_safe_zone = self.genesis.byron.protocol_consts.k as i32 * 2;
-        let shelley_safe_zone = mutable_slots(self.genesis) as i32;
-
         Ok(table
             .iter()
             .map(|era| {
-                // the tip ends the open era, and a rollback can leave it behind that era
-                let end = era.end.clone().unwrap_or_else(|| {
-                    let slot = self.tip.max(era.start.slot);
+                let safe_zone = era_safe_zone(era.protocol, self.genesis);
 
-                    EraBoundary {
-                        epoch: era.slot_epoch(slot).0,
-                        slot,
-                        timestamp: era.slot_time(slot),
-                    }
-                });
+                // the open era ends at the node's horizon, not at the tip:
+                // clients convert future times with it
+                let end = era
+                    .end
+                    .clone()
+                    .unwrap_or_else(|| era.horizon(self.tip, safe_zone));
 
                 NetworkErasInner {
                     start: Box::new(NetworkErasInnerStart {
@@ -64,11 +59,7 @@ impl<'a> IntoModel<Vec<NetworkErasInner>> for ChainModelBuilder<'a> {
                     parameters: Box::new(NetworkErasInnerParameters {
                         epoch_length: era.epoch_length as i32,
                         slot_length: era.slot_length as i32,
-                        safe_zone: if era.protocol < 2 {
-                            byron_safe_zone
-                        } else {
-                            shelley_safe_zone
-                        },
+                        safe_zone: safe_zone as i32,
                     }),
                 }
             })
@@ -178,7 +169,7 @@ mod tests {
                 ),
                 row(
                     (219024000, 133660800, 507),
-                    (287855307, 202492107, 666),
+                    (288144000, 202780800, 667),
                     shelley
                 ),
             ])
@@ -200,7 +191,7 @@ mod tests {
                 row((5184000, 3542400, 12), (70416000, 68774400, 163), shelley),
                 row(
                     (70416000, 68774400, 163),
-                    (140016791, 138375191, 324),
+                    (140400000, 138758400, 325),
                     shelley
                 ),
             ])
@@ -222,7 +213,7 @@ mod tests {
                 row((259200, 259200, 3), (55814400, 55814400, 646), shelley),
                 row(
                     (55814400, 55814400, 646),
-                    (127402390, 127402390, 1474),
+                    (127440000, 127440000, 1475),
                     shelley
                 ),
             ])
@@ -247,7 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn a_tip_behind_the_open_era_ends_it_at_its_start() {
+    fn a_tip_behind_the_open_era_counts_the_safe_zone_from_its_start() {
+        // a rollback can leave the tip behind the open era
         let mainnet = PublicNetwork::mainnet();
         let table = eras_json(&mainnet, mainnet.eras.clone(), 0);
 
@@ -255,10 +247,69 @@ mod tests {
             table.as_array().unwrap().last().unwrap(),
             &row(
                 (219024000, 133660800, 507),
-                (219024000, 133660800, 507),
+                (219456000, 134092800, 508),
                 (432000, 1, 129600)
             )
         );
+    }
+
+    /// The open era ends where hosted Blockfrost ends it at the same tip:
+    /// each file is its whole `/network/eras` response, named by the slot of
+    /// `/blocks/latest` read just before and after it.
+    #[test]
+    fn the_table_matches_hosted_blockfrost() {
+        let cases = [
+            (
+                PublicNetwork::mainnet(),
+                204828773,
+                include_str!("../../testdata/blockfrost-network-eras/mainnet-204828773.json"),
+            ),
+            (
+                PublicNetwork::preprod(),
+                140711802,
+                include_str!("../../testdata/blockfrost-network-eras/preprod-140711802.json"),
+            ),
+            (
+                PublicNetwork::preview(),
+                129739062,
+                include_str!("../../testdata/blockfrost-network-eras/preview-129739062.json"),
+            ),
+        ];
+
+        for (network, tip, recorded) in cases {
+            let recorded: Value = serde_json::from_str(recorded).unwrap();
+            assert_eq!(eras_json(&network, network.eras.clone(), tip), recorded);
+        }
+    }
+
+    #[test]
+    fn the_reported_preprod_capture_ends_at_the_safe_zone_horizon() {
+        // txpipe/dolos#1729: Blockfrost at 2026-12-04T04:27:24Z, tip 140675239
+        let preprod = PublicNetwork::preprod();
+        let table = eras_json(&preprod, preprod.eras.clone(), 140675239);
+
+        assert_eq!(
+            table.as_array().unwrap().last().unwrap(),
+            &row(
+                (70416000, 68774400, 163),
+                (142560000, 140918400, 330),
+                (432000, 1, 129600)
+            )
+        );
+    }
+
+    #[test]
+    fn the_horizon_moves_by_whole_epochs_as_the_tip_crosses_into_the_safe_zone() {
+        let preprod = PublicNetwork::preprod();
+        // epoch 329 starts at slot 140486400; its last 129600 slots start at 140788800
+        let end_epoch = |tip| {
+            let table = eras_json(&preprod, preprod.eras.clone(), tip);
+            table.as_array().unwrap().last().unwrap()["end"]["epoch"].clone()
+        };
+
+        assert_eq!(end_epoch(140486400), json!(330));
+        assert_eq!(end_epoch(140788799), json!(330));
+        assert_eq!(end_epoch(140788800), json!(331));
     }
 
     #[test]
