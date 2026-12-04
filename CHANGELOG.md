@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.5] - 2026-12-04
+
+### 🐛 Bug Fixes
+
+- *(cardano)* Resolve an unknown pointer to no stake credential (lts/v1) (#1734)
+
 ## [1.6.4] - 2026-12-02
 
 ### 🐛 Bug Fixes
@@ -14,6 +20,10 @@ All notable changes to this project will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(lts/v1)* Bump pallas to 1.5.1 (#1685)
+
+### Release
+
+- V1.6.4
 
 ## [1.6.3] - 2026-11-03
 
