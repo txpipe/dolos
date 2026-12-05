@@ -4,7 +4,7 @@ use axum::{
     Json,
 };
 use blockfrost_openapi::models::asset_transactions_inner::AssetTransactionsInner;
-use dolos_cardano::indexes::{AsyncCardanoQueryExt, SlotOrder};
+use dolos_cardano::indexes::{archive_dimensions, AsyncCardanoQueryExt, SlotOrder};
 use dolos_core::Domain;
 use futures_util::StreamExt;
 
@@ -17,6 +17,12 @@ use crate::{
 };
 
 use super::find_txs;
+
+/// Dependency reads for a scan matching outputs that hold `subject`: only the
+/// txs in blocks the archive tags with it.
+fn subject_deps(subject: &[u8]) -> InputDeps {
+    InputDeps::default().with_tag_filter(archive_dimensions::ASSET, subject.to_vec())
+}
 
 pub async fn by_subject_transactions<D>(
     Path(subject): Path<String>,
@@ -44,7 +50,7 @@ where
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut matches = Vec::new();
-    let mut deps = InputDeps::default();
+    let mut deps = subject_deps(&subject);
     let mut stream = Box::pin(stream);
 
     while let Some(res) = stream.next().await {
@@ -80,6 +86,129 @@ mod tests {
         routes::assets::testing::*,
         test_support::{TestApp, TestFault},
     };
+
+    use crate::{pagination::Order, test_support::spending_chain::SpendingChain};
+
+    /// The rows of `subject` over `pagination`, scanned as the route scans
+    /// them but reading every dependency tx.
+    async fn unfiltered_rows(
+        chain: &SpendingChain,
+        pagination: &Pagination,
+    ) -> Vec<AssetTransactionsInner> {
+        let domain = chain.app.facade();
+        let summary = domain.get_chain_summary().unwrap();
+        let (start, end) = pagination.start_and_end_slots(&domain).await.unwrap();
+        let stream = domain.query().blocks_by_asset_stream(
+            &chain.subject,
+            start,
+            end,
+            SlotOrder::from(pagination.order),
+        );
+
+        let mut deps = InputDeps::default();
+        let mut rows = vec![];
+        let mut stream = Box::pin(stream);
+        while let Some(res) = stream.next().await {
+            if let (_, Some(block)) = res.unwrap() {
+                rows.extend(
+                    find_txs(
+                        &domain,
+                        &mut deps,
+                        &chain.subject,
+                        &summary,
+                        pagination,
+                        block,
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }
+        }
+        assert_eq!(deps.skips(), 0);
+
+        rows
+    }
+
+    /// Reading only the dependency txs in blocks tagged with the asset answers
+    /// what reading them all answers, in both orders and over ranges cutting a
+    /// block between its txs.
+    #[tokio::test]
+    async fn assets_by_subject_transactions_tagged_and_unfiltered_reads_agree() {
+        let chain = SpendingChain::new().await;
+        let path = format!("/assets/{}/transactions", chain.subject_hex());
+
+        for order in [Order::Asc, Order::Desc] {
+            for (from, to) in chain.bounds() {
+                let (pagination, query) = SpendingChain::pagination(order, from, to);
+                let routed: Vec<AssetTransactionsInner> = chain.rows(&path, &query).await;
+                assert!(!routed.is_empty(), "{query}");
+                assert_eq!(
+                    routed,
+                    unfiltered_rows(&chain, &pagination).await,
+                    "{query}"
+                );
+            }
+        }
+
+        // the synthetic chain's own rows come first; the names pick the
+        // spending chain's
+        let [first, .., last] = chain.heights;
+        let (_, query) = SpendingChain::pagination(Order::Asc, Some((first, None)), (last, None));
+        let rows: Vec<AssetTransactionsInner> = chain.rows(&path, &query).await;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            chain.names(rows.iter().map(|row| &row.tx_hash)),
+            ["paid", "refunded", "spend", "fail", "drain"]
+        );
+    }
+
+    /// A dependency tx in a block not tagged with the asset produced no output
+    /// holding it: it is recorded as a miss and never read.
+    #[tokio::test]
+    async fn assets_by_subject_transactions_never_read_a_dependency_in_an_untagged_block() {
+        let chain = SpendingChain::new().await;
+        let domain = chain.app.facade();
+        let summary = domain.get_chain_summary().unwrap();
+        let pagination = Pagination {
+            order: Order::Desc,
+            ..Default::default()
+        };
+
+        let mut tagged = subject_deps(&chain.subject);
+        let rows = find_txs(
+            &domain,
+            &mut tagged,
+            &chain.subject,
+            &summary,
+            &pagination,
+            chain.spending.to_vec(),
+        )
+        .await
+        .unwrap();
+
+        // the same block, the first one and the unknown hash are located; the
+        // second block's tx and the unknown hash are skipped
+        assert_eq!((tagged.fetches(), tagged.skips()), (3, 2));
+        assert!(tagged.held(&[chain.unowned])[&chain.unowned].is_none());
+
+        let mut unfiltered = InputDeps::default();
+        let expected = find_txs(
+            &domain,
+            &mut unfiltered,
+            &chain.subject,
+            &summary,
+            &pagination,
+            chain.spending.to_vec(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unfiltered.fetches(), 5);
+        assert_eq!(rows, expected);
+        assert_eq!(
+            chain.names(rows.iter().map(|row| &row.tx_hash)),
+            ["fail", "spend"]
+        );
+    }
 
     #[tokio::test]
     async fn assets_by_subject_transactions_happy_path() {
