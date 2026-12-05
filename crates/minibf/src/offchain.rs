@@ -25,11 +25,13 @@ use crate::mapping::{
 // a list page asks for up to a hundred anchors at a time.
 // Pool metadata is fetched by `pool_offchain_body`.
 
-/// How many anchor fetches the whole process runs at a time, whichever
-/// requests asked for them, in each of the DRep and proposal namespaces. A
-/// page answers by its deadline and leaves the fetches it started running, so
-/// without this bound pages served back to back could stack outbound
-/// connections well past what any one page opens. Cache hits never wait on it.
+/// How many anchor fetches for list pages the whole process runs at a time,
+/// in each of the DRep and proposal namespaces. A page answers by its deadline
+/// and leaves the fetches it started running, so without this bound pages
+/// served back to back could stack outbound connections well past what any
+/// one page opens. Single-anchor requests ([`OnOverload::Inline`]) have as
+/// many again of their own, so they never queue behind a page's fetches.
+/// Cache hits never wait on either.
 pub const MAX_CONCURRENT_FETCHES: usize = 16;
 
 /// How many anchor fetches the whole process keeps under way, those waiting
@@ -47,17 +49,27 @@ pub const MAX_PENDING_LOADS: usize = 4 * MAX_CONCURRENT_FETCHES;
 pub const MAX_CONCURRENT_POOL_FETCHES: usize = 64;
 
 /// The pending fill limit of the pool bodies namespace, twice the concurrent
-/// one. A single-pool request never waits for a fill permit
-/// ([`OnOverload::Inline`]).
+/// one. A single-pool request is never refused by it, and never queues behind
+/// list fetches ([`OnOverload::Inline`]).
 pub const MAX_PENDING_POOL_LOADS: usize = 2 * MAX_CONCURRENT_POOL_FETCHES;
 
 /// A failed fetch is answered from the cache for this long, so a dead host
 /// costs one timeout per window instead of one per page render.
 const FAILURE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// How long a single-pool request waits on a fetch of its body already under
-/// way before it fetches its own url.
+/// How long a single-pool request waits on a running fetch of its body before
+/// it fetches its own url: twice the fetch's own timeout, so only a fetch
+/// that overran it is given up on.
 const POOL_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// What a single-anchor request allows a running fetch of its body beyond the
+/// fetch's own timeouts, for keeping its result, before it fetches its own url.
+const ANCHOR_JOIN_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long a single-anchor request waits on a running fetch of its body.
+fn anchor_request_deadline(url: &str, ipfs_gateways: &[String]) -> Duration {
+    anchor_fetch_budget(url, ipfs_gateways) + ANCHOR_JOIN_MARGIN
+}
 
 /// Verified DRep bodies, keyed by the content hash of their anchor. The hash
 /// pins the content, so a body is immutable input and is kept in both tiers;
@@ -196,10 +208,12 @@ pub enum OnOverload {
     /// Its anchor alone, unfetched, the way a list row past its page deadline
     /// goes out: a page shows what it has rather than wait on a backlog.
     Unfetched,
-    /// The fetch all the same, never waiting for a fill permit: an endpoint
-    /// that serves one anchor owes its client the fetch or its error. It
-    /// waits on a fetch of the same body already under way for at most the
-    /// duration, then fetches its own url, within that fetch's own timeouts.
+    /// The fetch all the same, never queued behind list fetches: an endpoint
+    /// that serves one anchor owes its client the fetch or its error. It joins
+    /// a fetch of the same body already under way, moving it ahead of the list
+    /// fetches if it still waits, and waits for at most the duration once it
+    /// runs. Then it fetches its own url, within that fetch's own timeouts,
+    /// and later requests for the body share that fetch.
     Inline(Duration),
 }
 
@@ -387,13 +401,13 @@ pub async fn cached_drep_metadata<C: CacheStore>(
 
 /// The metadata of `anchor` for `/governance/dreps/{drep_id}/metadata`: from
 /// the cache `/governance/dreps` fills, else fetched and kept there. Waits on
-/// a fetch already under way for at most [`anchor_fetch_budget`].
+/// a running fetch of its body for at most [`anchor_request_deadline`].
 pub async fn fetch_drep_metadata<C: CacheStore>(
     cache: &C,
     ipfs_gateways: &[String],
     anchor: &Anchor,
 ) -> DrepsInnerMetadata {
-    let on_overload = OnOverload::Inline(anchor_fetch_budget(&anchor.url, ipfs_gateways));
+    let on_overload = OnOverload::Inline(anchor_request_deadline(&anchor.url, ipfs_gateways));
 
     fetch_anchor_metadata(cache, DREP_CACHE, ipfs_gateways, anchor, on_overload).await
 }
@@ -428,14 +442,14 @@ async fn fetch_anchor_body(
 }
 
 /// The metadata of a proposal anchor, from the cache, else fetched and kept.
-/// Waits on a fetch already under way for at most [`anchor_fetch_budget`],
-/// then fetches its own url, whose timeouts add up to the same budget.
+/// Waits on a running fetch of its body for at most
+/// [`anchor_request_deadline`], then fetches its own url.
 pub async fn fetch_proposal_metadata<C: CacheStore>(
     cache: &C,
     ipfs_gateways: &[String],
     anchor: &Anchor,
 ) -> DrepsInnerMetadata {
-    let on_overload = OnOverload::Inline(anchor_fetch_budget(&anchor.url, ipfs_gateways));
+    let on_overload = OnOverload::Inline(anchor_request_deadline(&anchor.url, ipfs_gateways));
 
     fetch_anchor_metadata(cache, PROPOSAL_CACHE, ipfs_gateways, anchor, on_overload).await
 }
@@ -503,7 +517,7 @@ pub async fn cached_pool_metadata<C: CacheStore>(
 }
 
 /// The metadata of a pool and its last fetch error, for a single-pool request.
-/// Waits on a fetch already under way for at most [`POOL_REQUEST_DEADLINE`],
+/// Waits on a running fetch of its body for at most [`POOL_REQUEST_DEADLINE`],
 /// then fetches its own url, within the fetch's own timeout.
 pub async fn fetch_pool_metadata<C: CacheStore>(
     cache: &C,
@@ -636,9 +650,9 @@ where
     settle(cache, location, namespaces, filled, &fetch).await
 }
 
-/// [`load_missed`] for a single-item request. It waits until `deadline` on
-/// fills of its body already under way, at another url maybe, and otherwise
-/// fetches its own url without waiting for a fill permit.
+/// [`load_missed`] for a single-item request. It waits on a fill of its body
+/// already under way, at another url maybe, for at most `deadline` once that
+/// fill runs, and otherwise fetches its own url ahead of list fills.
 async fn load_now<C, F, Fut>(
     cache: &C,
     location: &MetadataLocation,
@@ -651,13 +665,10 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
 {
-    let join_by = tokio::time::Instant::now() + deadline;
-
     let fill = || {
         let fill = fill_body(cache.clone(), location.clone(), namespaces, fetch());
-        let join_within = join_by.saturating_duration_since(tokio::time::Instant::now());
 
-        cache.get_or_fill_now(namespaces.bodies, &location.hash, fill, join_within)
+        cache.get_or_fill_now(namespaces.bodies, &location.hash, fill, deadline)
     };
 
     // a joined fill can fail at another url: retry the own url in one shared
@@ -2094,6 +2105,146 @@ mod tests {
         holding.open();
         for fill in held {
             within(fill).await.unwrap().unwrap();
+        }
+    }
+
+    /// A single-anchor request that finds a list fetch of its anchor still
+    /// waiting for a fill slot moves it ahead and shares it: it answers at
+    /// once, with one fetch. The limits are shortened here to one fetch at
+    /// once and four pending.
+    #[tokio::test]
+    async fn a_single_anchor_request_moves_a_queued_list_fetch_ahead() {
+        let cache = memory_cache();
+        cache
+            .register(CacheNamespace::immutable(DREP_OFFCHAIN.name, 1).with_fill_limits(1, 4))
+            .unwrap();
+
+        let holding = Gated::default();
+        let held_body = br#"{"body":"held"}"#.to_vec();
+        let held = tokio::spawn({
+            let (cache, anchor, fetch) = (
+                cache.clone(),
+                anchor(&held_body),
+                holding.fetch(held_body.clone()),
+            );
+            async move {
+                load_anchor_metadata(&cache, DREP_CACHE, &anchor, OnOverload::Unfetched, fetch)
+                    .await
+            }
+        });
+        holding.wait_for_running(1).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let body: &'static [u8] = br#"{"body":"queued"}"#;
+        let queued = tokio::spawn({
+            let (cache, anchor, fetch) = (cache.clone(), anchor(body), serving(body, &calls));
+            async move {
+                load_anchor_metadata(&cache, DREP_CACHE, &anchor, OnOverload::Unfetched, fetch)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the list fetch is queued");
+
+        let requested = anchor(body);
+        let request = load_anchor_metadata(
+            &cache,
+            DREP_CACHE,
+            &requested,
+            INLINE,
+            serving(body, &calls),
+        );
+        let fetched = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("the request waited on the queued list fetch");
+        assert!(fetched.json_metadata.is_some());
+        assert!(within(queued).await.unwrap().json_metadata.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        holding.open();
+        assert!(within(held).await.unwrap().json_metadata.is_some());
+    }
+
+    /// Holds a running fill of `key` in `namespace` until `holding` opens.
+    async fn hold_a_running_fill<C: CacheStore>(
+        cache: &C,
+        namespace: &'static str,
+        key: Vec<u8>,
+        holding: &Gated,
+    ) -> tokio::task::JoinHandle<Result<Bytes, CacheError>> {
+        let running = holding.running.load(Ordering::SeqCst);
+        let (cache, fetch) = (cache.clone(), holding.fetch(b"held".to_vec()));
+
+        let fill = tokio::spawn(async move {
+            let fill = async move {
+                let fetched = fetch(anchor(&[0; 4])).await;
+                Ok::<_, Infallible>(CacheEntry::new(fetched.unwrap(), 0))
+            };
+            cache.get_or_fill_async(namespace, &key, fill).await
+        });
+
+        holding.wait_for_running(running + 1).await;
+        fill
+    }
+
+    /// The single-pool, single-proposal and single-DRep endpoints wait on a
+    /// running fetch of their body for their deadline, no less and not much
+    /// more, then fetch their own url. Time is paused, so the held fetches
+    /// never end and the deadlines pass at once; the own fetches fail at a
+    /// loopback url, without the network.
+    #[tokio::test(start_paused = true)]
+    async fn single_item_endpoints_wait_their_deadline_on_a_running_fetch() {
+        let cache = memory_cache();
+        let holding = Gated::default();
+        let url = "http://127.0.0.1:9/metadata.json".to_string();
+
+        let answers_by = |deadline: Duration| {
+            let started = tokio::time::Instant::now();
+            move || {
+                let waited = started.elapsed();
+                assert!(waited >= deadline, "answered after {waited:?}");
+                assert!(
+                    waited < deadline + Duration::from_secs(1),
+                    "answered after {waited:?}"
+                );
+            }
+        };
+
+        let pool = PoolMetadata {
+            url: url.clone(),
+            hash: Hasher::<256>::hash(POOL_BODY).to_vec().into(),
+        };
+        let held_pool =
+            hold_a_running_fill(&cache, POOL_OFFCHAIN.name, pool.hash.to_vec(), &holding).await;
+        let check = answers_by(POOL_REQUEST_DEADLINE);
+        let (missing, error) = fetch_pool_metadata(&cache, &pool).await;
+        check();
+        assert!(missing.is_none());
+        assert_eq!(error.unwrap().code, MetadataError::ConnectionError);
+
+        let anchor = Anchor {
+            url,
+            content_hash: Hasher::<256>::hash(b"anchor"),
+        };
+        let deadline = anchor_fetch_budget(&anchor.url, &[]) + ANCHOR_JOIN_MARGIN;
+        let key = anchor.content_hash.to_vec();
+        let mut held = vec![held_pool];
+
+        held.push(hold_a_running_fill(&cache, PROPOSAL_OFFCHAIN.name, key.clone(), &holding).await);
+        let check = answers_by(deadline);
+        let proposal = fetch_proposal_metadata(&cache, &[], &anchor).await;
+        check();
+        assert_eq!(proposal.error.unwrap().code, MetadataError::ConnectionError);
+
+        held.push(hold_a_running_fill(&cache, DREP_OFFCHAIN.name, key, &holding).await);
+        let check = answers_by(deadline);
+        let drep = fetch_drep_metadata(&cache, &[], &anchor).await;
+        check();
+        assert_eq!(drep.error.unwrap().code, MetadataError::ConnectionError);
+
+        holding.open();
+        for fill in held {
+            fill.await.unwrap().unwrap();
         }
     }
 
