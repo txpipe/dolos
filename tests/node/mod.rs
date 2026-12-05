@@ -10,11 +10,12 @@
 // binary does not reach look dead to it. They are not.
 #![allow(dead_code)]
 
-use std::process::Command;
-use std::sync::Arc;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use dolos::adapters::DomainAdapter;
 use dolos::engine::DomainBuilder;
+use dolos::storage::Stores;
 use dolos_cardano::CardanoLogic;
 use dolos_core::{
     config::{CardanoConfig, ChainConfig, CustomUtxo, GenesisConfig, RootConfig},
@@ -24,6 +25,47 @@ use dolos_core::{
 };
 use dolos_testing::synthetic::{build_synthetic_blocks, SyntheticBlockConfig};
 use pallas::ledger::traverse::MultiEraBlock;
+
+/// Taken shared while this binary starts a process, and exclusively while it
+/// opens stores in process.
+///
+/// redb 3.1 never unlocks a read-only database, nor does a fjall read-only
+/// view unlock its database's lock file: each shared lock goes with its file. A
+/// store open views the WAL, and an existing state or archive, read-only before
+/// opening it writable, and a child a sibling test starts in between holds a
+/// copy of the view's file until it executes, so the writable open finds the
+/// store in use.
+static SPAWNING: RwLock<()> = RwLock::new(());
+
+/// Start `command` while no store opens in this process.
+pub fn spawn(command: &mut Command) -> Child {
+    let _spawning = SPAWNING.read().unwrap_or_else(PoisonError::into_inner);
+
+    command.spawn().unwrap()
+}
+
+/// `command` run to its end by [`spawn`], its output captured and its stdin
+/// closed, as [`Command::output`] leaves them.
+pub fn output(command: &mut Command) -> Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    spawn(command).wait_with_output().unwrap()
+}
+
+/// Run `open`, which opens stores in this process, while no process starts.
+pub fn opening<T>(open: impl FnOnce() -> T) -> T {
+    let _alone = SPAWNING.write().unwrap_or_else(PoisonError::into_inner);
+
+    open()
+}
+
+/// The stores `config` names, opened by [`opening`].
+pub fn open_data_stores(config: &RootConfig) -> Stores<dolos_cardano::CardanoDelta> {
+    opening(|| dolos::storage::open_data_stores(config).unwrap())
+}
 
 /// A path as a TOML string *value*, quotes and escapes included.
 ///
@@ -138,8 +180,7 @@ impl Node {
     ) {
         dolos::storage::ensure_storage_path(&self.config).unwrap();
 
-        let stores =
-            dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&self.config).unwrap();
+        let stores = open_data_stores(&self.config);
 
         let (blocks, _, chain_config) = build_synthetic_blocks(blocks);
 
@@ -222,8 +263,7 @@ impl Node {
         use dolos_core::{ArchiveStore as _, ArchiveWriter as _, StateWriter as _};
         use dolos_testing::blocks::make_conway_block_with_prev;
 
-        let stores =
-            dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&self.config).unwrap();
+        let stores = open_data_stores(&self.config);
 
         let summary = dolos_cardano::eras::load_chain_summary_from_state(&stores.state).unwrap();
         let start = summary.epoch_start(epoch);
@@ -255,8 +295,7 @@ impl Node {
     pub fn write_snapshot(&self, output: &std::path::Path) {
         use dolos_snapshot::facade::{Selection, SnapshotSource as _, StoreSnapshot};
 
-        let stores =
-            dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&self.config).unwrap();
+        let stores = open_data_stores(&self.config);
         let genesis = dolos_cardano::include::preview::load();
         let snapshot = StoreSnapshot::new(
             &stores.archive,
@@ -282,7 +321,7 @@ impl Node {
 
         command.args(["bootstrap", "stelae", "--force", "--source", source]);
 
-        command.output().unwrap()
+        output(&mut command)
     }
 
     /// The same, naming which snapshot in a repository to read.
@@ -299,7 +338,7 @@ impl Node {
             point,
         ]);
 
-        command.output().unwrap()
+        output(&mut command)
     }
 
     /// `dolos bootstrap <flags>` with no subcommand and no terminal.
@@ -316,22 +355,18 @@ impl Node {
             .args(flags)
             .stdin(std::process::Stdio::null());
 
-        command.output().unwrap()
+        output(&mut command)
     }
 
     /// `dolos <args>` against the node's `dolos.toml`.
     pub fn run(&self, args: &[&str]) -> std::process::Output {
-        self.command().args(args).output().unwrap()
+        output(self.command().args(args))
     }
 
     /// [`Self::run`] from the node's directory, which a relative
     /// `storage.path` resolves against.
     pub fn run_in_root(&self, args: &[&str]) -> std::process::Output {
-        self.command()
-            .current_dir(self.root.path())
-            .args(args)
-            .output()
-            .unwrap()
+        output(self.command().current_dir(self.root.path()).args(args))
     }
 
     /// `dolos` against the node's `dolos.toml`, to run or spawn.
@@ -374,9 +409,11 @@ pub fn fixture(tables: &str) -> (Node, Arc<Genesis>, Vec<RawBlock>) {
 }
 
 pub fn start(node: &Node, genesis: &Arc<Genesis>) -> DomainAdapter {
-    DomainBuilder::new(&node.config, genesis.clone())
-        .build()
-        .unwrap()
+    opening(|| {
+        DomainBuilder::new(&node.config, genesis.clone())
+            .build()
+            .unwrap()
+    })
 }
 
 pub fn point(block: &RawBlock) -> ChainPoint {
@@ -442,8 +479,7 @@ fn drain_until_crash(chain: &mut CardanoLogic, domain: &DomainAdapter, crash: Cr
 
 /// The WAL tip, state cursor and archive tip, read without recovery.
 pub fn store_positions(node: &Node) -> (Option<ChainPoint>, Option<ChainPoint>, Option<u64>) {
-    let stores =
-        dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&node.config).unwrap();
+    let stores = open_data_stores(&node.config);
 
     let wal = stores.wal.find_tip().unwrap().map(|(point, _)| point);
     let state = stores.state.read_cursor().unwrap();

@@ -19,7 +19,10 @@ use dolos_core::{
     ExactRecord, Genesis, KeyRange, LogValue, RawBlock, StateStore, StateWriter as _, SyncExt as _,
     TagEntry, TagOrder, TagRecord, TagStart, UtxoEntry, WalStore as _,
 };
-use node::{feed_until_crash, fixture, point, start, store_positions, CrashAfter, Node};
+use node::{
+    feed_until_crash, fixture, open_data_stores, opening, point, spawn, start, store_positions,
+    CrashAfter, Node,
+};
 
 const EPHEMERAL_ARCHIVE: &str = r#"
 [storage.archive]
@@ -96,7 +99,7 @@ fn empty_wal(node: &Node) {
 fn set_state_cursor(node: &Node, to: ChainPoint) {
     use dolos_core::{StateStore as _, StateWriter as _};
 
-    let state = dolos::storage::open_state_store(&node.config).unwrap();
+    let state = opening(|| dolos::storage::open_state_store(&node.config).unwrap());
 
     let writer = state.start_writer().unwrap();
     writer.set_cursor(to).unwrap();
@@ -109,7 +112,7 @@ fn set_state_cursor(node: &Node, to: ChainPoint) {
 fn utxo_set(node: &Node) -> Vec<String> {
     use dolos_core::StateStore as _;
 
-    let state = dolos::storage::open_state_store(&node.config).unwrap();
+    let state = opening(|| dolos::storage::open_state_store(&node.config).unwrap());
 
     let mut utxos: Vec<_> = state
         .iter_utxos()
@@ -150,8 +153,7 @@ fn pad_wal(node: &Node, past: &ChainPoint, count: u64) {
 /// Roll the WAL and the state back to `to` and leave the archive where it
 /// is, ahead of them.
 fn roll_back_past_the_archive(node: &Node, genesis: &Arc<Genesis>, to: &ChainPoint) {
-    let mut stores =
-        dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&node.config).unwrap();
+    let mut stores = open_data_stores(&node.config);
     stores.archive.shutdown().unwrap();
     stores.archive = dolos::storage::ArchiveStoreBackend::noop();
 
@@ -502,7 +504,7 @@ impl ReplayContents {
     }
 
     fn read_node(node: &Node, genesis: &Arc<Genesis>) -> Self {
-        let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+        let stores = open_data_stores(&node.config);
         let domain = DomainBuilder::new(&node.config, genesis.clone())
             .assemble(&stores)
             .unwrap();
@@ -518,19 +520,23 @@ fn wal_bytes(node: &Node) -> Vec<(ChainPoint, Vec<u8>)> {
         wal::{DbChainPoint, DbLogValue},
     };
 
-    let db = ReadOnlyDatabase::open(node.config.wal_path().unwrap()).unwrap();
-    let tx = db.begin_read().unwrap();
-    let table = tx
-        .open_table(TableDefinition::<DbChainPoint, DbLogValue>::new("wal"))
-        .unwrap();
-    table
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            (key.value().into(), value.value())
-        })
-        .collect()
+    // Read and closed under `opening`: redb never unlocks a read-only
+    // database, so a child started while it is open would keep the WAL in use.
+    opening(|| {
+        let db = ReadOnlyDatabase::open(node.config.wal_path().unwrap()).unwrap();
+        let tx = db.begin_read().unwrap();
+        let table = tx
+            .open_table(TableDefinition::<DbChainPoint, DbLogValue>::new("wal"))
+            .unwrap();
+        table
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (key.value().into(), value.value())
+            })
+            .collect()
+    })
 }
 
 fn segment_bytes(node: &Node) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -572,7 +578,7 @@ fn interrupted_rollback_reconciles_existing_and_missing_archive_blocks() {
         let segments = segment_bytes(&node);
 
         {
-            let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+            let stores = open_data_stores(&node.config);
             assert!(matches!(
                 stores.state,
                 dolos::storage::StateStoreBackend::Fjall(_)
@@ -727,7 +733,7 @@ fn a_conflicting_archived_suffix_is_refused_before_any_state_replay() {
     let (node, genesis, blocks) = synced_on("");
     let to = point(&blocks[1]);
     {
-        let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+        let stores = open_data_stores(&node.config);
         let domain = DomainBuilder::new(&node.config, genesis.clone())
             .assemble(&stores)
             .unwrap();
@@ -755,7 +761,7 @@ fn an_uncovered_state_replay_is_refused_before_any_commit() {
     let (node, genesis, blocks) = synced_on("");
     let to = point(&blocks[1]);
     {
-        let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+        let stores = open_data_stores(&node.config);
         let domain = DomainBuilder::new(&node.config, genesis.clone())
             .assemble(&stores)
             .unwrap();
@@ -912,7 +918,7 @@ fn a_store_at_a_boundary_block_is_behind(number: u64) {
         inputs: Default::default(),
     };
 
-    let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+    let stores = open_data_stores(&node.config);
     stores
         .wal
         .append_entries(vec![
@@ -951,7 +957,7 @@ fn a_store_at_a_boundary_block_is_behind(number: u64) {
     set_state_cursor(&node, main.clone());
     assert_eq!(disagreements(&node), (Some(0), vec![]), "{case}");
 
-    let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+    let stores = open_data_stores(&node.config);
     let writer = stores.archive.start_writer().unwrap();
     writer.undo(&main).unwrap();
     writer.commit().unwrap();
@@ -1430,7 +1436,7 @@ fn a_wal_holding_the_block_an_archive_lacks_at_its_tip_slot_is_kept() {
             inputs: Default::default(),
         };
 
-        let stores = dolos::storage::open_data_stores::<CardanoDelta>(&node.config).unwrap();
+        let stores = open_data_stores(&node.config);
         stores
             .wal
             .append_entries(vec![
@@ -2068,14 +2074,14 @@ fn catchup_syncs_from_an_emulator_to_a_stop_epoch() {
 
     let log = node.root.path().join("catchup.log");
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_dolos"))
-        .arg("--config")
-        .arg(node.config_path())
-        .args(["sync", "catchup", "--stop-epoch", "1"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        std::process::Command::new(env!("CARGO_BIN_EXE_dolos"))
+            .arg("--config")
+            .arg(node.config_path())
+            .args(["sync", "catchup", "--stop-epoch", "1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap()),
+    );
 
     // One block a second, ten slots an epoch.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
