@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers[axum::http::header::CONTENT_TYPE],
-            "application/json"
+            "application/json; charset=utf-8"
         );
 
         let body = String::from_utf8(bytes).unwrap();

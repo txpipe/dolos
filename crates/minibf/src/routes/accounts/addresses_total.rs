@@ -114,7 +114,10 @@ mod tests {
         assert_serde_bytes(&item, &bytes);
 
         assert_eq!(item.stake_address, stake_address);
-        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
 
         // every synthetic tx produces a single output to one of the account
         // addresses, so the account totals cover all txs in all blocks
