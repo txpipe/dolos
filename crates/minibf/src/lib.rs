@@ -38,6 +38,7 @@ pub(crate) mod hacks;
 #[cfg(test)]
 mod heavy_scan_tests;
 pub(crate) mod inputs;
+mod live_stake;
 pub(crate) mod mapping;
 mod metrics;
 pub(crate) mod offchain;
@@ -48,9 +49,9 @@ pub(crate) mod scan;
 mod test_support;
 pub(crate) mod utxos;
 
-/// Registers the `/network` namespace, as the router does, for tools that
+/// Registers the live-stake namespace, as the router does, for tools that
 /// work on the cache without serving.
-pub use routes::network::register_cache as register_network_cache;
+pub use live_stake::register_cache as register_live_stake_cache;
 
 /// Registers the off-chain metadata namespaces, as the router does, for tools
 /// that work on the cache without serving.
@@ -363,8 +364,8 @@ where
     Option<MetadataLabelState>: From<D::Entity>,
 {
     // tip-scoped, so it opens no disk tier and cannot fail in practice
-    if let Err(error) = routes::network::register_cache(facade.cache()) {
-        tracing::error!(%error, "failed to register the /network cache namespace");
+    if let Err(error) = live_stake::register_cache(facade.cache()) {
+        tracing::error!(%error, "failed to register the live-stake cache namespace");
     }
 
     offchain::register(facade.cache());
@@ -668,17 +669,11 @@ where
             get(routes::pools::by_id_updates::<D>),
         )
         .route("/pools/{id}/votes", get(routes::pools::by_id_votes::<D>))
-        .route(
-            "/pools/extended",
-            get(routes::pools::all_extended::<D>).layer(heavy.clone()),
-        )
+        .route("/pools/extended", get(routes::pools::all_extended::<D>))
         .route("/pools/retiring", get(routes::pools::all_retiring::<D>))
         .route("/pools/retired", get(routes::pools::all_retired::<D>))
         .route("/pools", get(routes::pools::all::<D>))
-        .route(
-            "/pools/{id}",
-            get(routes::pools::by_id::<D>).layer(heavy.clone()),
-        )
+        .route("/pools/{id}", get(routes::pools::by_id::<D>))
         .route("/governance/dreps", get(routes::governance::all_dreps::<D>))
         .route(
             "/governance/committee",

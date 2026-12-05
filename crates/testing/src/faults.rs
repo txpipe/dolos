@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -102,6 +103,12 @@ impl FaultyToyDomain {
         self.state.scans.load(Ordering::SeqCst)
     }
 
+    /// How many scans of the entities of `ns` the state store has started.
+    pub fn entity_scans_of(&self, ns: Namespace) -> usize {
+        let counts = self.state.scans_by_ns.lock().expect("scan counts");
+        counts.get(ns).copied().unwrap_or_default()
+    }
+
     /// How many tx hashes the archive has looked up by
     /// [`ArchiveStore::slot_by_tx_hash`].
     pub fn tx_lookups(&self) -> usize {
@@ -180,6 +187,7 @@ pub struct FaultyStateStore {
     fault: TestFault,
     commits: Arc<AtomicU32>,
     scans: Arc<AtomicUsize>,
+    scans_by_ns: Arc<Mutex<HashMap<Namespace, usize>>>,
     tag_page_hook: Arc<Mutex<Option<TagPageHook>>>,
     entity_read_hook: Arc<Mutex<Option<EntityReadHook>>>,
 }
@@ -195,6 +203,7 @@ impl FaultyStateStore {
             fault,
             commits,
             scans: Default::default(),
+            scans_by_ns: Default::default(),
             tag_page_hook: Default::default(),
             entity_read_hook: Default::default(),
         }
@@ -285,6 +294,12 @@ impl StateStore for FaultyStateStore {
             return Err(self.fault_err());
         }
         self.scans.fetch_add(1, Ordering::SeqCst);
+        *self
+            .scans_by_ns
+            .lock()
+            .expect("scan counts")
+            .entry(ns)
+            .or_default() += 1;
         self.slow_state_scan();
         self.inner.iter_entities(ns, range)
     }

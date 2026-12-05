@@ -1,10 +1,7 @@
 //! The `/pools` routes: the shared pool id parsing, the point read of a
 //! pool's row, the live metrics and the listing order the endpoints share.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use blockfrost_openapi::models::pool_list_retire_inner::PoolListRetireInner;
@@ -55,92 +52,6 @@ pub use retiring::all_retiring;
 pub use updates::by_id_updates;
 pub use votes::by_id_votes;
 
-type ActivePools = HashSet<PoolHash>;
-
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-struct PoolMetrics {
-    live_stake: u64,
-    live_delegators: u64,
-    total_live_stake: u64,
-    live_pledge: u64,
-}
-
-impl PoolMetrics {
-    fn merge(mut self, other: Self) -> Self {
-        self.live_stake += other.live_stake;
-        self.live_delegators += other.live_delegators;
-        self.total_live_stake += other.total_live_stake;
-        self.live_pledge += other.live_pledge;
-        self
-    }
-}
-
-fn live_stake_pool(account: &AccountState) -> Option<PoolHash> {
-    if !account.is_registered() {
-        return None;
-    }
-
-    account.delegated_pool_live().copied()
-}
-
-fn live_stake_denominator_pool(
-    account: &AccountState,
-    active_pools: &ActivePools,
-) -> Option<PoolHash> {
-    if !account.is_registered() {
-        return None;
-    }
-
-    let pool = account.delegated_pool_live()?;
-
-    active_pools.contains(pool).then_some(*pool)
-}
-
-fn reduce_account_chunk(
-    accounts: &[AccountState],
-    target_pool: PoolHash,
-    active_pools: &ActivePools,
-) -> PoolMetrics {
-    accounts
-        .iter()
-        .fold(PoolMetrics::default(), |mut metrics, account| {
-            let live_stake = account.live_stake();
-
-            if live_stake_denominator_pool(account, active_pools).is_some() {
-                metrics.total_live_stake += live_stake;
-            }
-
-            if live_stake_pool(account).is_some_and(|hash| hash == target_pool) {
-                metrics.live_stake += live_stake;
-            }
-
-            if live_stake_pool(account).is_some_and(|hash| hash == target_pool) {
-                metrics.live_delegators += 1;
-            }
-
-            metrics
-        })
-}
-
-/// The pools whose live snapshot is not retired, `chunk` pools per blocking
-/// task.
-async fn load_active_pools<D>(domain: &Facade<D>, chunk: usize) -> Result<ActivePools, StatusCode>
-where
-    D: Domain + Clone + Send + Sync + 'static,
-    Option<PoolState>: From<D::Entity>,
-{
-    let active = EntityScan::<PoolState>::all(chunk)
-        .filter_map(domain, |_, pool| {
-            pool.snapshot
-                .live()
-                .is_some_and(|snapshot| !snapshot.is_retired)
-                .then_some(pool.operator)
-        })
-        .await?;
-
-    Ok(active.into_iter().collect())
-}
-
 fn compute_live_pledge<D: Domain>(
     domain: &Facade<D>,
     target_pool: PoolHash,
@@ -166,35 +77,6 @@ where
             Ok(acc)
         }
     })
-}
-
-/// The live stake metrics of `target_pool`, from a scan of every account,
-/// `chunk` accounts per blocking task.
-async fn compute_pool_metrics<D>(
-    domain: &Facade<D>,
-    target_pool: PoolHash,
-    active_pools: ActivePools,
-    owners: Vec<pallas::crypto::hash::Hash<28>>,
-    chunk: usize,
-) -> Result<PoolMetrics, StatusCode>
-where
-    D: Domain + Clone + Send + Sync + 'static,
-    Option<AccountState>: From<D::Entity>,
-{
-    let active_pools = Arc::new(active_pools);
-
-    let mut metrics = EntityScan::<AccountState>::all(chunk)
-        .fold(domain, PoolMetrics::default(), move |metrics, accounts| {
-            let accounts: Vec<_> = accounts.into_iter().map(|(_, account)| account).collect();
-            Ok(metrics.merge(reduce_account_chunk(&accounts, target_pool, &active_pools)))
-        })
-        .await?;
-
-    metrics.live_pledge = domain
-        .blocking(move |domain| compute_live_pledge(&domain, target_pool, &owners))
-        .await?;
-
-    Ok(metrics)
 }
 
 const POOL_HASH_LEN: usize = 28;
@@ -539,28 +421,6 @@ fn select_pools(
         .collect()
 }
 
-/// The live stake of every pool, from a scan of every account, `chunk`
-/// accounts per blocking task.
-async fn load_live_stakes<D>(
-    domain: &Facade<D>,
-    chunk: usize,
-) -> Result<HashMap<PoolHash, u64>, StatusCode>
-where
-    D: Domain + Clone + Send + Sync + 'static,
-    Option<AccountState>: From<D::Entity>,
-{
-    EntityScan::<AccountState>::all(chunk)
-        .fold(domain, HashMap::new(), |mut stakes, accounts| {
-            for (_, state) in &accounts {
-                if let Some(hash) = live_stake_pool(state) {
-                    *stakes.entry(hash).or_default() += state.live_stake();
-                }
-            }
-            Ok(stakes)
-        })
-        .await
-}
-
 /// The pools whose live snapshot is not retired, in key order, `chunk` pools
 /// per blocking task.
 async fn load_listed_pools<D>(
@@ -772,7 +632,7 @@ where
 }
 
 #[cfg(test)]
-pub(super) mod testing {
+pub(crate) mod testing {
     use super::*;
     use crate::test_support::{TestApp, REG_POOL_ID};
     use blockfrost_openapi::models::pool_list_retire_inner::PoolListRetireInner;
@@ -1005,9 +865,7 @@ pub(super) mod testing {
 mod tests {
     use super::*;
     use crate::{
-        routes::pools::testing::{
-            error_mismatch, registered_pool_app, vector_pool, NOT_FOUND_MESSAGE,
-        },
+        routes::pools::testing::{error_mismatch, registered_pool_app, NOT_FOUND_MESSAGE},
         test_support::{
             bech32_encode_values, bech32_values_from_bytes, pool_id_cases, replicated_app,
             PoolIdCase, TestApp, REG_POOL_HEX, REG_POOL_ID,
@@ -1505,59 +1363,16 @@ mod tests {
     async fn chunked_pool_scans_match_unchunked() {
         let app = replicated_app();
         let facade = app.facade();
-        let operator = vector_pool(&app);
-        let owners = facade
-            .read_cardano_entity::<PoolState>(&PoolKey(operator))
-            .expect("pool read")
-            .expect("pool state")
-            .snapshot
-            .live()
-            .expect("live snapshot")
-            .params
-            .pool_owners
-            .clone();
 
-        let active = load_active_pools(&facade, usize::MAX).await.expect("pools");
-        assert!(active.len() > 2, "too few pools to split into chunks");
-
-        let metrics = compute_pool_metrics(
-            &facade,
-            operator,
-            active.clone(),
-            owners.clone(),
-            usize::MAX,
-        )
-        .await
-        .expect("metrics");
-        assert!(
-            metrics.live_delegators > 2,
-            "too few accounts to split into chunks"
-        );
-
-        let stakes = load_live_stakes(&facade, usize::MAX).await.expect("stakes");
         let listed: Vec<_> = load_listed_pools(&facade, usize::MAX)
             .await
             .expect("pools")
             .into_iter()
             .map(|(key, _)| key)
             .collect();
+        assert!(listed.len() > 2, "too few pools to split into chunks");
 
         for chunk in [1, 2] {
-            assert_eq!(
-                load_active_pools(&facade, chunk).await.expect("pools"),
-                active
-            );
-            assert_eq!(
-                compute_pool_metrics(&facade, operator, active.clone(), owners.clone(), chunk)
-                    .await
-                    .expect("metrics"),
-                metrics
-            );
-            assert_eq!(
-                load_live_stakes(&facade, chunk).await.expect("stakes"),
-                stakes
-            );
-
             let chunked: Vec<_> = load_listed_pools(&facade, chunk)
                 .await
                 .expect("pools")
