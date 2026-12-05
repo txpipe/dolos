@@ -458,7 +458,7 @@ fn drain_until_crash(chain: &mut CardanoLogic, domain: &DomainAdapter, crash: Cr
         WorkUnit::<DomainAdapter>::initialize(&mut work, domain).unwrap();
 
         let shards = WorkUnit::<DomainAdapter>::start_shard(&work)
-            ..WorkUnit::<DomainAdapter>::total_shards(&work);
+            ..WorkUnit::<DomainAdapter>::total_shards(&work).get();
 
         for shard in shards {
             WorkUnit::<DomainAdapter>::load(&mut work, domain, shard).unwrap();

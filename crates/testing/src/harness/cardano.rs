@@ -338,7 +338,7 @@ impl LedgerHarness {
             use dolos_core::WorkUnit;
             WorkUnit::<HarnessDomain>::initialize(&mut work, &self.domain)?;
 
-            let total_shards = WorkUnit::<HarnessDomain>::total_shards(&work);
+            let total_shards = WorkUnit::<HarnessDomain>::total_shards(&work).get();
             for shard in 0..total_shards {
                 WorkUnit::<HarnessDomain>::load(&mut work, &self.domain, shard)?;
                 WorkUnit::<HarnessDomain>::compute(&mut work, shard)?;

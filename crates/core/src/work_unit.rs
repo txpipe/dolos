@@ -5,6 +5,8 @@
 //! allows the core crate to remain chain-agnostic while supporting different
 //! blockchain implementations.
 
+use std::num::NonZeroU32;
+
 use crate::{ArchiveIndexDelta, ChainPoint, Domain, DomainError, TipEvent, TxHash};
 
 /// An update for the mempool based on a confirmed block.
@@ -67,8 +69,12 @@ pub trait WorkUnit<D: Domain>: Send {
     /// must be valid after `initialize()` has run — implementations that
     /// derive the count from persisted state should compute it inside
     /// `initialize()` and cache it on `self`.
-    fn total_shards(&self) -> u32 {
-        1
+    ///
+    /// Never zero: a unit of no shards would run `initialize()`,
+    /// `finalize()` and its notifications without processing anything, and
+    /// still count as complete.
+    fn total_shards(&self) -> NonZeroU32 {
+        NonZeroU32::MIN
     }
 
     /// First shard the executor will run.

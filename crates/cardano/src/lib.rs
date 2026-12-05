@@ -113,14 +113,14 @@ where
         }
     }
 
-    fn total_shards(&self) -> u32 {
+    fn total_shards(&self) -> std::num::NonZeroU32 {
         match self {
             Self::Genesis(w) => <genesis::GenesisWorkUnit as WorkUnit<D>>::total_shards(w),
             Self::Roll(w) => <roll::RollWorkUnit as WorkUnit<D>>::total_shards(w),
             Self::Rupd(w) => <rupd::RupdWorkUnit as WorkUnit<D>>::total_shards(w),
             Self::Ewrap(w) => <ewrap::EwrapWorkUnit as WorkUnit<D>>::total_shards(w),
             Self::Estart(w) => <estart::EstartWorkUnit as WorkUnit<D>>::total_shards(w),
-            Self::ForcedStop => 1,
+            Self::ForcedStop => std::num::NonZeroU32::MIN,
         }
     }
 

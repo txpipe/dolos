@@ -23,7 +23,7 @@
 //! together. `finalize` is separately guarded to run exactly once (see
 //! `commit_finalize`).
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use dolos_core::{BlockSlot, Domain, DomainError, Genesis, WorkUnit};
 use tracing::{debug, info};
@@ -31,7 +31,7 @@ use tracing::{debug, info};
 use crate::{
     estart::{stake, AvvmReclamation, ShardInputs, WorkContext},
     load_epoch, load_era_summary,
-    shard::ACCOUNT_SHARDS,
+    shard::boundary_shards,
     CardanoLogic, EpochState,
 };
 
@@ -46,7 +46,7 @@ pub struct EstartWorkUnit {
     /// flight (so a value change across versions can't disrupt the
     /// in-progress pipeline) or from `crate::shard::ACCOUNT_SHARDS`
     /// for a fresh boundary.
-    total_shards: u32,
+    total_shards: NonZeroU32,
 
     /// First shard to run on this invocation. Populated in `initialize()`
     /// from `EpochState.estart_progress.committed` so a restart after a
@@ -79,7 +79,7 @@ impl EstartWorkUnit {
         Self {
             slot,
             genesis,
-            total_shards: 0,
+            total_shards: NonZeroU32::MIN,
             start_shard: 0,
             avvm_reclamation: AvvmReclamation::default(),
             inputs: Default::default(),
@@ -107,7 +107,7 @@ where
         "estart"
     }
 
-    fn total_shards(&self) -> u32 {
+    fn total_shards(&self) -> NonZeroU32 {
         self.total_shards
     }
 
@@ -128,7 +128,7 @@ where
         // back to a fresh boundary's defaults.
         let epoch = load_epoch::<D>(domain.state())?;
         let progress = epoch.estart_progress.as_ref();
-        self.total_shards = progress.map(|p| p.total).unwrap_or(ACCOUNT_SHARDS);
+        self.total_shards = boundary_shards("estart", progress.map(|p| p.total))?;
         self.start_shard = progress.map(|p| p.committed).unwrap_or(0);
 
         // Empty unless we're crossing the Shelley→Allegra hardfork — a
@@ -145,7 +145,7 @@ where
 
         debug!(
             slot = self.slot,
-            total = self.total_shards,
+            total = self.total_shards.get(),
             start = self.start_shard,
             avvm = self.avvm_reclamation.total,
             avvm_utxos = self.avvm_reclamation.utxos.len(),
@@ -161,7 +161,7 @@ where
         debug!(
             slot = self.slot,
             shard = shard_index,
-            total = self.total_shards,
+            total = self.total_shards.get(),
             "loading estart context"
         );
 
@@ -190,7 +190,7 @@ where
     }
 
     fn commit_state(&mut self, domain: &D, shard_index: u32) -> Result<(), DomainError> {
-        let ranges = crate::AccountKey::shard_ranges(shard_index, self.total_shards);
+        let ranges = crate::AccountKey::shard_ranges(shard_index, self.total_shards.get());
 
         let context = self
             .context
@@ -201,7 +201,7 @@ where
             domain.state(),
             domain.archive(),
             shard_index,
-            self.total_shards,
+            self.total_shards.get(),
             ranges,
         )?;
         Ok(())
