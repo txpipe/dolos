@@ -1048,6 +1048,35 @@ pub fn replicate_accounts_and_pools<D: Domain>(domain: &D, copies: u8) {
     writer.commit().expect("state commit");
 }
 
+/// The active epoch's state.
+pub fn active_epoch(app: &TestApp) -> dolos_cardano::model::EpochState {
+    dolos_cardano::load_epoch::<dolos_testing::faults::FaultyToyDomain>(app.facade().state())
+        .expect("epoch state")
+}
+
+/// Writes `state` as the active epoch's, as ESTART or a rollback's undo does.
+pub fn write_epoch(app: &TestApp, state: &dolos_cardano::model::EpochState) {
+    use dolos_core::StateWriter as _;
+
+    let facade = app.facade();
+    let writer = facade.state().start_writer().expect("state writer");
+    writer.write_entity_typed(&(), state).expect("epoch write");
+    writer.commit().expect("state commit");
+}
+
+/// Writes the next epoch's state, as ESTART would, with reserves moved to
+/// the treasury so the pots differ from every earlier epoch's.
+pub fn cross_into_next_epoch(app: &TestApp) -> dolos_cardano::model::EpochState {
+    let mut state = active_epoch(app);
+    state.number += 1;
+    state.initial_pots.reserves -= 1_000_000;
+    state.initial_pots.treasury += 1_000_000;
+
+    write_epoch(app, &state);
+
+    state
+}
+
 /// An app whose accounts and pools span several chunks of two.
 pub fn replicated_app() -> TestApp {
     replicated_app_with_fault(None)

@@ -59,16 +59,14 @@ fn heavy_paths(app: &TestApp) -> Vec<String> {
         format!("/accounts/{}/utxos", v.stake_address),
         format!("/scripts/{}/utxos", v.script_hash),
         format!("/assets/{}/addresses", v.asset_unit),
-        "/pools/extended".to_string(),
-        format!("/pools/{}", v.pool_id),
         format!("/pools/{}/delegators", v.pool_id),
         format!("/epochs/{epoch}/stakes/{}", v.pool_id),
         format!("/governance/dreps/{}/delegators", v.drep_id),
     ]
 }
 
-/// Routes outside the limit, the budgeted transaction scans and the epoch's
-/// pool blocks among them.
+/// Routes outside the limit, the budgeted transaction scans, the epoch's pool
+/// blocks and the routes that read the cached live stake among them.
 fn light_paths(app: &TestApp) -> Vec<String> {
     let v = app.vectors();
     let epoch = app.tip_epoch();
@@ -85,6 +83,9 @@ fn light_paths(app: &TestApp) -> Vec<String> {
         format!("/epochs/{epoch}/blocks/{}", v.pool_id),
         format!("/epochs/{epoch}/stakes"),
         "/pools".to_string(),
+        "/pools/extended".to_string(),
+        format!("/pools/{}", v.pool_id),
+        "/network".to_string(),
     ]
 }
 

@@ -10,7 +10,7 @@ use axum::{
 };
 use blockfrost_openapi::models::pool_list_extended_inner::PoolListExtendedInner;
 use dolos_cardano::{
-    model::{AccountState, PoolState},
+    model::{AccountState, EpochState, PoolState},
     pool_history, PoolHash, PoolKey,
 };
 use dolos_core::Domain;
@@ -19,7 +19,7 @@ use itertools::Itertools;
 
 use crate::{
     error::Error,
-    log_and_500,
+    live_stake, log_and_500,
     mapping::{bech32_pool, pools::build_pool_extended_metadata, rational_to_f64},
     offchain::{
         cached_pool_metadata, fetch_listed_pool_metadata, settle_within, PoolMetadataLoad,
@@ -30,7 +30,7 @@ use crate::{
     Facade,
 };
 
-use super::{listing_order, load_listed_pools, load_live_stakes, select_pools};
+use super::{listing_order, load_listed_pools, select_pools};
 
 /// How long `/pools/extended` waits for the metadata of its misses, the wait
 /// for a fill permit included.
@@ -102,15 +102,12 @@ where
     D: Domain + Clone + Send + Sync + 'static,
     Option<PoolState>: From<D::Entity>,
     Option<AccountState>: From<D::Entity>,
+    Option<EpochState>: From<D::Entity>,
 {
     let pagination = Pagination::try_from(params)?;
 
-    let live_stake_map = load_live_stakes(&domain, ENTITY_CHUNK).await?;
-
-    let circulating_supply = dolos_cardano::load_epoch::<D>(domain.state())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .initial_pots
-        .circulating();
+    let (epoch, stake) = live_stake::load(&domain).await?;
+    let circulating_supply = epoch.initial_pots.circulating();
     let optimal = domain
         .get_current_effective_pparams()?
         .ensure_k()
@@ -163,7 +160,10 @@ where
             .as_ref()
             .and_then(|x| build_pool_extended_metadata(x.pool_metadata.as_ref(), fetched_metadata));
 
-        let live = live_stake_map.get(&pool.operator).copied();
+        // a pool no registered account delegates to has no live stake
+        let live = Some(stake.pool(&pool.operator))
+            .filter(|live| live.delegators > 0)
+            .map(|live| live.stake);
         let active = pool.snapshot.set().and_then(|x| x.stake);
 
         out.push(PoolListExtendedInner {

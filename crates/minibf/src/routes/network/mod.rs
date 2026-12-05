@@ -2,7 +2,7 @@ mod eras;
 mod naked;
 
 pub use eras::eras;
-pub use naked::{naked, register_cache};
+pub use naked::naked;
 
 #[cfg(test)]
 mod testing {

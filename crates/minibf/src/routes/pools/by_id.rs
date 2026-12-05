@@ -8,7 +8,7 @@ use blockfrost_openapi::models::{pool::Pool, pool_calidus_key::PoolCalidusKey};
 use dolos_cardano::{
     cip151,
     indexes::{AsyncCardanoQueryExt, SlotOrder},
-    model::{AccountState, CalidusRegistration, PoolState},
+    model::{AccountState, CalidusRegistration, EpochState, PoolState},
     pallas_extras, pool_history, PoolHash,
 };
 use dolos_core::{ArchiveStore as _, Domain};
@@ -17,16 +17,15 @@ use pallas::ledger::traverse::MultiEraBlock;
 
 use crate::{
     error::Error,
-    log_and_500,
+    live_stake, log_and_500,
     mapping::{
         bech32_calidus, bech32_pool, rational_to_f64, stake_cred_to_address, vkey_to_stake_address,
         IntegralJson,
     },
-    scan::ENTITY_CHUNK,
     Facade,
 };
 
-use super::{compute_pool_metrics, load_active_pools, parse_pool_id_unbounded, read_pool_row};
+use super::{compute_live_pledge, parse_pool_id_unbounded, read_pool_row};
 
 pub async fn by_id<D>(
     Path(id): Path<String>,
@@ -36,6 +35,7 @@ where
     D: Domain + Clone + Send + Sync + 'static,
     Option<PoolState>: From<D::Entity>,
     Option<AccountState>: From<D::Entity>,
+    Option<EpochState>: From<D::Entity>,
 {
     let Some(hash) = parse_pool_id_unbounded(&id)? else {
         return Err(StatusCode::NOT_FOUND.into());
@@ -51,8 +51,7 @@ where
     let params = &snapshot.params;
 
     let network = domain.get_network_id()?;
-    let epoch = dolos_cardano::load_epoch::<D>(domain.state())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (epoch, stake) = live_stake::load(&domain).await?;
     let circulating_supply = epoch.initial_pots.circulating();
     let optimal = domain
         .get_current_effective_pparams()?
@@ -68,10 +67,13 @@ where
         .unwrap_or_default();
     let total_active_stake = epoch.active_stake.unwrap_or_default();
 
-    let active_pools = load_active_pools(&domain, ENTITY_CHUNK).await?;
-    let owners = params.pool_owners.clone();
-    let metrics =
-        compute_pool_metrics(&domain, pool.operator, active_pools, owners, ENTITY_CHUNK).await?;
+    let live = stake.pool(&pool.operator);
+    let live_pledge = {
+        let (operator, owners) = (pool.operator, params.pool_owners.clone());
+        domain
+            .blocking(move |domain| compute_live_pledge(&domain, operator, &owners))
+            .await?
+    };
 
     let (registration, retirement) = load_pool_cert_hashes(&domain, pool.operator).await?;
 
@@ -110,18 +112,18 @@ where
         vrf_key: params.vrf_keyhash.to_string(),
         blocks_minted: blocks_minted as i32,
         blocks_epoch: snapshot.blocks_minted as i32,
-        live_stake: metrics.live_stake.to_string(),
-        live_size: safe_ratio(metrics.live_stake, metrics.total_live_stake),
+        live_stake: live.stake.to_string(),
+        live_size: safe_ratio(live.stake, stake.active_pools_stake()),
         live_saturation: if circulating_supply == 0 {
             0.0
         } else {
-            metrics.live_stake as f64 * optimal as f64 / circulating_supply as f64
+            live.stake as f64 * optimal as f64 / circulating_supply as f64
         },
-        live_delegators: metrics.live_delegators as f64,
+        live_delegators: live.delegators as f64,
         active_stake: active_stake.to_string(),
         active_size: safe_ratio(active_stake, total_active_stake),
         declared_pledge: params.pledge.to_string(),
-        live_pledge: metrics.live_pledge.to_string(),
+        live_pledge: live_pledge.to_string(),
         margin_cost: rational_to_f64::<6>(&params.margin),
         fixed_cost: params.cost.to_string(),
         reward_account,
@@ -276,26 +278,18 @@ where
 mod tests {
     use super::*;
     use crate::{
-        routes::pools::{
-            reduce_account_chunk,
-            testing::{assert_error_message, assert_status, invalid_pool_id, missing_pool_id},
-            ActivePools,
+        routes::pools::testing::{
+            assert_error_message, assert_status, invalid_pool_id, missing_pool_id,
         },
         test_support::{TestApp, TestFault},
     };
     use blockfrost_openapi::models::{
         block_content::BlockContent, pool::Pool, pool_list_extended_inner::PoolListExtendedInner,
     };
-    use dolos_cardano::{
-        model::{DRepDelegation, EpochValue, PoolDelegation, Stake},
-        PoolKey,
-    };
+    use dolos_cardano::PoolKey;
     use dolos_core::{StateStore as _, StateWriter as _};
     use dolos_testing::synthetic::SyntheticBlockConfig;
-    use pallas::{
-        crypto::hash::Hash,
-        ledger::primitives::{alonzo, StakeCredential},
-    };
+    use pallas::ledger::primitives::alonzo;
 
     /// The cold key of the pool the calidus tests register.
     fn calidus_cold_key() -> pallas::crypto::key::ed25519::SecretKey {
@@ -598,160 +592,6 @@ mod tests {
         let pool_id = app.vectors().pool_id.as_str();
         let path = format!("/pools/{pool_id}");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
-    }
-
-    #[test]
-    fn pool_metrics_exclude_unregistered_retired_pool_stake() {
-        let target_pool = Hash::from([1u8; 28]);
-        let account = AccountState {
-            registered_at: None,
-            stake: EpochValue::with_live(
-                3,
-                Stake {
-                    utxo_sum: 42,
-                    ..Default::default()
-                },
-            ),
-            pool: EpochValue::with_live(3, PoolDelegation::NotDelegated),
-            drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-            vote_delegated_at: None,
-            deregistered_at: None,
-            credential: StakeCredential::AddrKeyhash(Hash::from([2u8; 28])),
-            retired_pool: Some(target_pool),
-        };
-
-        let metrics = reduce_account_chunk(&[account], target_pool, &ActivePools::default());
-
-        assert_eq!(metrics.live_stake, 0);
-        assert_eq!(metrics.live_pledge, 0);
-        assert_eq!(metrics.live_delegators, 0);
-        assert_eq!(metrics.total_live_stake, 0);
-    }
-
-    #[test]
-    fn pool_metrics_only_count_registered_accounts_with_pool_relation() {
-        let target_pool = Hash::from([1u8; 28]);
-        let other_active_pool = Hash::from([2u8; 28]);
-        let retired_pool = Hash::from([3u8; 28]);
-
-        let accounts = [
-            AccountState {
-                registered_at: Some(1),
-                stake: EpochValue::with_live(
-                    3,
-                    Stake {
-                        utxo_sum: 10,
-                        ..Default::default()
-                    },
-                ),
-                pool: EpochValue::with_live(3, PoolDelegation::Pool(target_pool)),
-                drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-                vote_delegated_at: None,
-                deregistered_at: None,
-                credential: StakeCredential::AddrKeyhash(Hash::from([2u8; 28])),
-                retired_pool: None,
-            },
-            AccountState {
-                registered_at: Some(1),
-                stake: EpochValue::with_live(
-                    3,
-                    Stake {
-                        utxo_sum: 20,
-                        ..Default::default()
-                    },
-                ),
-                pool: EpochValue::with_live(3, PoolDelegation::Pool(other_active_pool)),
-                drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-                vote_delegated_at: None,
-                deregistered_at: None,
-                credential: StakeCredential::AddrKeyhash(Hash::from([3u8; 28])),
-                retired_pool: None,
-            },
-            AccountState {
-                registered_at: Some(1),
-                stake: EpochValue::with_live(
-                    3,
-                    Stake {
-                        utxo_sum: 30,
-                        ..Default::default()
-                    },
-                ),
-                pool: EpochValue::with_live(3, PoolDelegation::Pool(retired_pool)),
-                drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-                vote_delegated_at: None,
-                deregistered_at: None,
-                credential: StakeCredential::AddrKeyhash(Hash::from([4u8; 28])),
-                retired_pool: Some(retired_pool),
-            },
-            AccountState {
-                registered_at: Some(1),
-                stake: EpochValue::with_live(
-                    3,
-                    Stake {
-                        utxo_sum: 40,
-                        ..Default::default()
-                    },
-                ),
-                pool: EpochValue::with_live(3, PoolDelegation::NotDelegated),
-                drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-                vote_delegated_at: None,
-                deregistered_at: None,
-                credential: StakeCredential::AddrKeyhash(Hash::from([5u8; 28])),
-                retired_pool: None,
-            },
-            AccountState {
-                registered_at: Some(1),
-                stake: EpochValue::with_live(
-                    3,
-                    Stake {
-                        utxo_sum: 50,
-                        ..Default::default()
-                    },
-                ),
-                pool: EpochValue::with_live(3, PoolDelegation::Pool(target_pool)),
-                drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-                vote_delegated_at: None,
-                deregistered_at: Some(2),
-                credential: StakeCredential::AddrKeyhash(Hash::from([6u8; 28])),
-                retired_pool: None,
-            },
-        ];
-
-        let active_pools = ActivePools::from([target_pool, other_active_pool]);
-        let metrics = reduce_account_chunk(&accounts, target_pool, &active_pools);
-
-        assert_eq!(metrics.live_stake, 10);
-        assert_eq!(metrics.live_pledge, 0);
-        assert_eq!(metrics.live_delegators, 1);
-        assert_eq!(metrics.total_live_stake, 30);
-    }
-
-    #[test]
-    fn pool_metrics_exclude_retired_pool_stake_for_registered_accounts() {
-        let target_pool = Hash::from([1u8; 28]);
-        let account = AccountState {
-            registered_at: Some(1),
-            stake: EpochValue::with_live(
-                3,
-                Stake {
-                    utxo_sum: 42,
-                    ..Default::default()
-                },
-            ),
-            pool: EpochValue::with_live(3, PoolDelegation::NotDelegated),
-            drep: EpochValue::with_live(3, DRepDelegation::NotDelegated),
-            vote_delegated_at: None,
-            deregistered_at: None,
-            credential: StakeCredential::AddrKeyhash(Hash::from([2u8; 28])),
-            retired_pool: Some(target_pool),
-        };
-
-        let metrics = reduce_account_chunk(&[account], target_pool, &ActivePools::default());
-
-        assert_eq!(metrics.live_stake, 0);
-        assert_eq!(metrics.live_pledge, 0);
-        assert_eq!(metrics.total_live_stake, 0);
-        assert_eq!(metrics.live_delegators, 0);
     }
 
     #[tokio::test]
