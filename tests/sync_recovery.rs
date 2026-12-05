@@ -20,8 +20,8 @@ use dolos_core::{
     TagEntry, TagOrder, TagRecord, TagStart, UtxoEntry, WalStore as _,
 };
 use node::{
-    feed_until_crash, fixture, open_data_stores, point, spawn, start, store_positions, CrashAfter,
-    Node,
+    feed_until_crash, fixture, open_data_stores, opening, point, spawn, start, store_positions,
+    CrashAfter, Node,
 };
 
 const EPHEMERAL_ARCHIVE: &str = r#"
@@ -99,7 +99,7 @@ fn empty_wal(node: &Node) {
 fn set_state_cursor(node: &Node, to: ChainPoint) {
     use dolos_core::{StateStore as _, StateWriter as _};
 
-    let state = dolos::storage::open_state_store(&node.config).unwrap();
+    let state = opening(|| dolos::storage::open_state_store(&node.config).unwrap());
 
     let writer = state.start_writer().unwrap();
     writer.set_cursor(to).unwrap();
@@ -112,7 +112,7 @@ fn set_state_cursor(node: &Node, to: ChainPoint) {
 fn utxo_set(node: &Node) -> Vec<String> {
     use dolos_core::StateStore as _;
 
-    let state = dolos::storage::open_state_store(&node.config).unwrap();
+    let state = opening(|| dolos::storage::open_state_store(&node.config).unwrap());
 
     let mut utxos: Vec<_> = state
         .iter_utxos()
@@ -520,19 +520,23 @@ fn wal_bytes(node: &Node) -> Vec<(ChainPoint, Vec<u8>)> {
         wal::{DbChainPoint, DbLogValue},
     };
 
-    let db = ReadOnlyDatabase::open(node.config.wal_path().unwrap()).unwrap();
-    let tx = db.begin_read().unwrap();
-    let table = tx
-        .open_table(TableDefinition::<DbChainPoint, DbLogValue>::new("wal"))
-        .unwrap();
-    table
-        .iter()
-        .unwrap()
-        .map(|row| {
-            let (key, value) = row.unwrap();
-            (key.value().into(), value.value())
-        })
-        .collect()
+    // Read and closed under `opening`: redb never unlocks a read-only
+    // database, so a child started while it is open would keep the WAL in use.
+    opening(|| {
+        let db = ReadOnlyDatabase::open(node.config.wal_path().unwrap()).unwrap();
+        let tx = db.begin_read().unwrap();
+        let table = tx
+            .open_table(TableDefinition::<DbChainPoint, DbLogValue>::new("wal"))
+            .unwrap();
+        table
+            .iter()
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                (key.value().into(), value.value())
+            })
+            .collect()
+    })
 }
 
 fn segment_bytes(node: &Node) -> BTreeMap<PathBuf, Vec<u8>> {
