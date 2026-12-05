@@ -1,14 +1,17 @@
 use crate::mapping::{
-    cost_models::{map_cost_models_named, map_cost_models_raw},
+    cost_models::{map_cost_models_named, map_cost_models_raw, LedgerOrder},
+    integral_json,
     protocol_params::protocol_params_model,
     rational_to_f64, IntoModel, Rounded,
 };
+use axum::{http::StatusCode, Json};
 use blockfrost_openapi::models::{
     epoch_content::EpochContent, epoch_param_content::EpochParamContent,
 };
 use dolos_cardano::{model::EpochState, PParamsSet};
 use dolos_core::{cbor, Genesis};
 use pallas::ledger::primitives::Epoch;
+use serde::{ser::SerializeMap as _, Serialize, Serializer};
 
 pub struct ParametersModelBuilder<'a> {
     pub epoch: Epoch,
@@ -68,6 +71,34 @@ impl<'a> IntoModel<EpochParamContent> for ParametersModelBuilder<'a> {
         );
 
         Ok(out)
+    }
+}
+
+/// The body of both epoch parameters routes: [`integral_json`]'s, with the
+/// named cost models in ledger order (see [`LedgerOrder`]).
+pub struct ParametersJson(serde_json::Value);
+
+impl ParametersJson {
+    pub fn new(model: EpochParamContent) -> Result<Json<Self>, StatusCode> {
+        let Json(value) = integral_json(model)?;
+        Ok(Json(Self(value)))
+    }
+}
+
+impl Serialize for ParametersJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(fields) = self.0.as_object() else {
+            return self.0.serialize(serializer);
+        };
+
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for (key, value) in fields {
+            match key.as_str() {
+                "cost_models" => map.serialize_entry(key, &LedgerOrder(value))?,
+                _ => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
     }
 }
 

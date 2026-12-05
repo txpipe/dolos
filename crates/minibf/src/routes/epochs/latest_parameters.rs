@@ -3,7 +3,10 @@ use dolos_core::Domain;
 
 use crate::{
     error::Error,
-    mapping::{epochs::ParametersModelBuilder, integral_json, IntoModel as _},
+    mapping::{
+        epochs::{ParametersJson, ParametersModelBuilder},
+        IntoModel as _,
+    },
     Facade,
 };
 
@@ -11,7 +14,7 @@ use super::current_epoch;
 
 pub async fn latest_parameters<D: Domain>(
     State(domain): State<Facade<D>>,
-) -> Result<Json<serde_json::Value>, Error> {
+) -> Result<Json<ParametersJson>, Error> {
     let (_, epoch) = current_epoch(&domain)?;
 
     let state = dolos_cardano::load_epoch::<D>(domain.state())
@@ -24,7 +27,7 @@ pub async fn latest_parameters<D: Domain>(
         nonce: state.nonces.map(|x| x.active.to_string()),
     };
 
-    Ok(integral_json(model.into_model()?)?)
+    Ok(ParametersJson::new(model.into_model()?)?)
 }
 
 #[cfg(test)]
