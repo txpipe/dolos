@@ -9,8 +9,8 @@ use dolos_testing::{
 
 use dolos_core::{
     async_query::BlockMetaResolver, indexes::ArchiveIndexDelta, ArchiveStore as _,
-    ArchiveWriter as _, AsyncQueryFacade, BlockSlot, ChainPoint, Domain, QueryLimiter, TxHash,
-    UtxoPosition, LOCATE_CHUNK,
+    ArchiveWriter as _, AsyncQueryFacade, BlockSlot, ChainPoint, Domain, QueryLimiter, Tag, TxHash,
+    UtxoPosition, LOCATE_CHUNK, LOCATE_FAN_CHUNK,
 };
 use pallas::ledger::traverse::MultiEraBlock;
 
@@ -732,4 +732,86 @@ async fn tx_cbor_batch_reads_each_body_once_however_many_of_its_txs_are_asked() 
     assert!(batch.iter().all(|(_, cbor)| cbor.is_some()));
     assert_eq!(reads() - before, 3);
     assert_eq!(domain.query_limiter().in_use(), 0);
+}
+
+#[tokio::test]
+async fn locate_txs_answers_in_the_order_asked_across_concurrent_chunks() {
+    let domain = measured_domain(QueryLimiter::new(8));
+    let hashes = load_shared_blocks(&domain, 3, 4);
+    let query = AsyncQueryFacade::new(domain.clone());
+    let config = SyntheticBlockConfig::default();
+    let slot_of = |block: usize| config.slot + block as u64 * config.slot_step;
+
+    // each known hash behind a chunk's worth of unknown ones, so the answers
+    // come from several chunks running at once
+    let filler: Vec<_> = absent(12 * LOCATE_FAN_CHUNK).collect();
+    let mut requested = vec![];
+    let mut expected = vec![];
+    for ((block, hash), filler) in hashes
+        .iter()
+        .enumerate()
+        .flat_map(|(block, txs)| txs.iter().map(move |hash| (block, *hash)))
+        .zip(filler.chunks(LOCATE_FAN_CHUNK))
+    {
+        requested.push(hash);
+        expected.push((hash, Some(slot_of(block))));
+        requested.extend(filler);
+        expected.extend(filler.iter().map(|hash| (*hash, None)));
+    }
+    assert!(query.fan_out() > 1);
+
+    let before = exact_lookups(&domain);
+    let located = query.locate_txs(requested.clone()).await.unwrap();
+
+    assert_eq!(located, expected);
+    assert_eq!(exact_lookups(&domain) - before, requested.len() as u64);
+    assert!(query.locate_txs(vec![]).await.unwrap().is_empty());
+    assert_eq!(domain.query_limiter().in_use(), 0);
+}
+
+#[tokio::test]
+async fn tagged_slots_keeps_the_slots_tagged_with_the_key_in_the_order_asked() {
+    let domain = ToyDomain::new(None, None);
+    let tagged = |slot: BlockSlot, key: &[u8]| ArchiveIndexDelta {
+        slot,
+        block_hash: [slot.to_be_bytes(); 4].concat(),
+        block_number: Some(slot),
+        tx_hashes: vec![],
+        tags: vec![Tag::new("stake", key.to_vec())],
+    };
+    let slots: Vec<BlockSlot> = (1..=3 * LOCATE_FAN_CHUNK as u64).collect();
+    let writer = domain.archive().start_writer().unwrap();
+    let deltas: Vec<_> = slots
+        .iter()
+        .map(|slot| match slot % 3 {
+            0 => tagged(*slot, b"key"),
+            1 => tagged(*slot, b"other"),
+            _ => ArchiveIndexDelta {
+                tags: vec![Tag::new("address", b"key".to_vec())],
+                ..tagged(*slot, b"")
+            },
+        })
+        .collect();
+    writer.apply_index(&deltas).unwrap();
+    writer.commit().unwrap();
+    let query = AsyncQueryFacade::new(domain);
+
+    let mut asked = slots.clone();
+    asked.reverse();
+    asked.push(10_000);
+    let found = query
+        .tagged_slots("stake", b"key".to_vec(), asked.clone())
+        .await
+        .unwrap();
+
+    let expected: Vec<_> = asked
+        .into_iter()
+        .filter(|slot| slot % 3 == 0 && *slot < 10_000)
+        .collect();
+    assert_eq!(found, expected);
+    assert!(query
+        .tagged_slots("stake", b"key".to_vec(), vec![])
+        .await
+        .unwrap()
+        .is_empty());
 }
