@@ -74,8 +74,71 @@ impl<'a> IntoModel<EpochParamContent> for ParametersModelBuilder<'a> {
     }
 }
 
+/// The top-level keys of an epoch parameters body, in the order hosted
+/// Blockfrost writes them on every network: `EpochParamContent`'s field
+/// order, but with `cost_models_raw` last.
+const HOSTED_KEY_ORDER: [&str; 56] = [
+    "epoch",
+    "min_fee_a",
+    "min_fee_b",
+    "max_block_size",
+    "max_tx_size",
+    "max_block_header_size",
+    "key_deposit",
+    "pool_deposit",
+    "e_max",
+    "n_opt",
+    "a0",
+    "rho",
+    "tau",
+    "decentralisation_param",
+    "extra_entropy",
+    "protocol_major_ver",
+    "protocol_minor_ver",
+    "min_utxo",
+    "min_pool_cost",
+    "nonce",
+    "cost_models",
+    "price_mem",
+    "price_step",
+    "max_tx_ex_mem",
+    "max_tx_ex_steps",
+    "max_block_ex_mem",
+    "max_block_ex_steps",
+    "max_val_size",
+    "collateral_percent",
+    "max_collateral_inputs",
+    "coins_per_utxo_size",
+    "coins_per_utxo_word",
+    "pvt_motion_no_confidence",
+    "pvt_committee_normal",
+    "pvt_committee_no_confidence",
+    "pvt_hard_fork_initiation",
+    "dvt_motion_no_confidence",
+    "dvt_committee_normal",
+    "dvt_committee_no_confidence",
+    "dvt_update_to_constitution",
+    "dvt_hard_fork_initiation",
+    "dvt_p_p_network_group",
+    "dvt_p_p_economic_group",
+    "dvt_p_p_technical_group",
+    "dvt_p_p_gov_group",
+    "dvt_treasury_withdrawal",
+    "committee_min_size",
+    "committee_max_term_length",
+    "gov_action_lifetime",
+    "gov_action_deposit",
+    "drep_deposit",
+    "drep_activity",
+    "pvtpp_security_group",
+    "pvt_p_p_security_group",
+    "min_fee_ref_script_cost_per_byte",
+    "cost_models_raw",
+];
+
 /// The body of both epoch parameters routes: [`integral_json`]'s, with the
-/// named cost models in ledger order (see [`LedgerOrder`]).
+/// top-level keys in [`HOSTED_KEY_ORDER`] and the named cost models in ledger
+/// order (see [`LedgerOrder`]). A key outside the table goes last.
 pub struct ParametersJson(serde_json::Value);
 
 impl ParametersJson {
@@ -91,8 +154,15 @@ impl Serialize for ParametersJson {
             return self.0.serialize(serializer);
         };
 
+        let known = HOSTED_KEY_ORDER
+            .iter()
+            .filter_map(|key| fields.get_key_value(*key));
+        let unknown = fields
+            .iter()
+            .filter(|(key, _)| !HOSTED_KEY_ORDER.contains(&key.as_str()));
+
         let mut map = serializer.serialize_map(Some(fields.len()))?;
-        for (key, value) in fields {
+        for (key, value) in known.chain(unknown) {
             match key.as_str() {
                 "cost_models" => map.serialize_entry(key, &LedgerOrder(value))?,
                 _ => map.serialize_entry(key, value)?,
@@ -148,5 +218,37 @@ impl IntoModel<EpochContent> for EpochContentModelBuilder {
         };
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field Blockfrost adds to the model would go out last, after the
+    /// table's keys, until the table names its place.
+    #[test]
+    fn hosted_key_order_names_every_field_of_the_model() {
+        let hosted = include_str!("../../testdata/blockfrost-epoch-parameters/mainnet-671.json");
+        let model: EpochParamContent = serde_json::from_str(hosted).unwrap();
+        let Json(value) = integral_json(model).unwrap();
+
+        let mut fields: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        let mut table = HOSTED_KEY_ORDER.to_vec();
+        fields.sort_unstable();
+        table.sort_unstable();
+        assert_eq!(fields, table);
+    }
+
+    #[test]
+    fn parameters_json_writes_a_key_outside_the_table_last() {
+        let value = serde_json::json!({"zz_new": 1, "a0": 0.3, "epoch": 5, "aa_new": 2});
+        let body = serde_json::to_string(&ParametersJson(value)).unwrap();
+        assert_eq!(body, r#"{"epoch":5,"a0":0.3,"aa_new":2,"zz_new":1}"#);
     }
 }

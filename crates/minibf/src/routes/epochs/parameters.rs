@@ -287,6 +287,16 @@ mod tests {
 
     /// Both parameters bodies of an app whose live cost models are `raw`.
     async fn served_cost_models(raw: &Entries<Vec<i64>>) -> Vec<(String, CostModelsBody)> {
+        served_bodies(raw)
+            .await
+            .into_iter()
+            .map(|(path, bytes)| (path, serde_json::from_slice(&bytes).unwrap()))
+            .collect()
+    }
+
+    /// The bytes of both parameters bodies of an app whose live cost models
+    /// are `raw`.
+    async fn served_bodies(raw: &Entries<Vec<i64>>) -> Vec<(String, Vec<u8>)> {
         use dolos_cardano::{EpochValue, PParamValue};
         use dolos_core::{StateStore as _, StateWriter as _};
         use dolos_testing::{synthetic::SyntheticBlockConfig, toy_domain::ToyDomain};
@@ -322,7 +332,7 @@ mod tests {
         ] {
             let (status, bytes) = app.get_bytes(&path).await;
             assert_eq!(status, StatusCode::OK);
-            bodies.push((path, serde_json::from_slice(&bytes).unwrap()));
+            bodies.push((path, bytes));
         }
         bodies
     }
@@ -363,6 +373,69 @@ mod tests {
                     .collect();
 
                 assert_eq!(Entries(rebuilt), served.cost_models_raw, "{network} {path}");
+            }
+        }
+    }
+
+    /// A parameters body's keys in the order its bytes write them: the top
+    /// level, then each named cost model's.
+    #[derive(Debug, PartialEq)]
+    struct KeySequence {
+        top: Vec<String>,
+        cost_models: Vec<(String, Vec<String>)>,
+    }
+
+    fn key_sequence(bytes: &[u8]) -> KeySequence {
+        #[derive(serde::Deserialize)]
+        struct Named {
+            cost_models: Entries<Entries<serde::de::IgnoredAny>>,
+        }
+
+        let top: Entries<serde::de::IgnoredAny> = serde_json::from_slice(bytes).unwrap();
+        let named: Named = serde_json::from_slice(bytes).unwrap();
+        let owned = |keys: Vec<&str>| keys.into_iter().map(String::from).collect();
+
+        KeySequence {
+            top: owned(top.keys()),
+            cost_models: named
+                .cost_models
+                .0
+                .iter()
+                .map(|(language, model)| (language.clone(), owned(model.keys())))
+                .collect(),
+        }
+    }
+
+    /// Hosted Blockfrost's whole `/epochs/{number}/parameters` body on each
+    /// network, as it sent it.
+    fn hosted_bodies() -> [(&'static str, &'static [u8]); 3] {
+        [
+            (
+                "mainnet",
+                include_bytes!("../../../testdata/blockfrost-epoch-parameters/mainnet-671.json"),
+            ),
+            (
+                "preprod",
+                include_bytes!("../../../testdata/blockfrost-epoch-parameters/preprod-329.json"),
+            ),
+            (
+                "preview",
+                include_bytes!("../../../testdata/blockfrost-epoch-parameters/preview-1502.json"),
+            ),
+        ]
+    }
+
+    /// Both routes write the top-level keys, and each named cost model's,
+    /// in the order hosted Blockfrost's bytes carry them.
+    #[tokio::test]
+    async fn epochs_parameters_write_top_level_keys_in_hosted_order() {
+        for (network, hosted) in hosted_bodies() {
+            let raw: CostModelsBody = serde_json::from_slice(hosted).unwrap();
+            let expected = key_sequence(hosted);
+            assert_eq!(expected.top.len(), 56, "{network}");
+
+            for (path, served) in served_bodies(&raw.cost_models_raw).await {
+                assert_eq!(key_sequence(&served), expected, "{network} {path}");
             }
         }
     }
