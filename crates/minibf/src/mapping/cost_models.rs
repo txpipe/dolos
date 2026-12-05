@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use pallas::ledger::primitives::conway::CostModels;
 use serde::{ser::SerializeMap as _, Serialize, Serializer};
@@ -1057,13 +1057,11 @@ fn ledger_names(language: &str) -> &'static [&'static str] {
 /// each model's operations in the order of its raw vector, as Blockfrost
 /// writes them. `serde_json::Value` would sort them, and a client that reads
 /// the values in arrival order would rebuild a wrong raw vector.
-pub(crate) struct LedgerOrder<'a>(pub &'a Value);
+pub(crate) struct LedgerOrder<'a>(pub &'a BTreeMap<String, Value>);
 
 impl Serialize for LedgerOrder<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Some(models) = self.0.as_object() else {
-            return self.0.serialize(serializer);
-        };
+        let models = self.0;
 
         let mut map = serializer.serialize_map(Some(models.len()))?;
         for (language, model) in models {
@@ -1134,9 +1132,9 @@ fn cost_models_to_key_value(cost_models: &CostModels) -> Vec<(&'static str, &[i6
 ///
 /// `/governance/proposals/…/parameters` returns exactly this, while the epoch
 /// endpoints run the vectors through [`map_cost_models_named`] first.
-pub(crate) fn map_cost_models_raw(
+pub(crate) fn map_cost_models_raw<M: FromIterator<(String, Value)>>(
     cost_models: &CostModels,
-) -> Option<Option<HashMap<String, serde_json::Value>>> {
+) -> Option<Option<M>> {
     let as_vec = cost_models_to_key_value(cost_models);
     if as_vec.is_empty() {
         None
@@ -1150,9 +1148,7 @@ pub(crate) fn map_cost_models_raw(
     }
 }
 
-pub(crate) fn map_cost_models_named(
-    cost_models: &CostModels,
-) -> Option<HashMap<String, serde_json::Value>> {
+pub(crate) fn map_cost_models_named(cost_models: &CostModels) -> Option<BTreeMap<String, Value>> {
     let as_vec = cost_models_to_key_value(cost_models);
     if as_vec.is_empty() {
         None
