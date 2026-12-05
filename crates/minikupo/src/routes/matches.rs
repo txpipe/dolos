@@ -4,10 +4,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use dolos_cardano::{indexes::CardanoStateIndexExt, network_from_genesis, pallas_extras};
+use dolos_cardano::{indexes::utxo_dimensions, network_from_genesis, pallas_extras};
 use dolos_core::async_query::BlockMetaResolver;
 use dolos_core::{
-    ArchiveStore as _, AsyncQueryFacade, Domain, EraCbor, StateStore as _, TxoRef, UtxoSet,
+    ArchiveStore as _, AsyncQueryFacade, Domain, EraCbor, StateStore as _, TagDimension, TxoRef,
+    UtxoSet,
 };
 use pallas::codec::minicbor;
 use pallas::crypto::hash::Hash;
@@ -20,6 +21,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{bad_request, heavy_scan_limit, patterns, Facade};
+
+use window::SlotWindow;
+
+mod window;
+
+#[cfg(test)]
+mod window_tests;
 
 /// UTxO refs read, decoded and filtered per blocking task. A heavy match
 /// releases its permit between chunks, and a dropped one stops at the next
@@ -63,16 +71,17 @@ async fn respond<D: Domain>(
     filters: MatchesFilters,
 ) -> Response {
     let query = facade.query();
+    let window = SlotWindow::new(filters.created_after, filters.created_before);
     let refs = match parsed {
         patterns::Pattern::Address(pattern) => {
             blocking(&query, move |domain| {
-                refs_for_address_pattern(&domain, &pattern)
+                refs_for_address_pattern(&domain, &pattern, window)
             })
             .await
         }
         patterns::Pattern::Asset(pattern) => {
             blocking(&query, move |domain| {
-                refs_for_asset_pattern(&domain, &pattern)
+                refs_for_asset_pattern(&domain, &pattern, window)
             })
             .await
         }
@@ -277,9 +286,28 @@ enum OutputFilter {
     Asset(AssetFilter),
 }
 
+/// The live refs of the tag `(dimension, key)`: the whole tag, or with a
+/// `window` only the refs created inside it (and those with no creation
+/// position, see [`window::refs_in_window`]).
+fn tag_refs<D: Domain>(
+    domain: &D,
+    dimension: TagDimension,
+    key: &[u8],
+    window: Option<SlotWindow>,
+) -> Result<UtxoSet, MatchError> {
+    let state = domain.state();
+
+    match window {
+        None => state.utxos_by_tag(dimension, key),
+        Some(window) => window::refs_in_window(state, dimension, key, window),
+    }
+    .map_err(|_| MatchError::Internal)
+}
+
 fn refs_for_address_pattern<D: Domain>(
     domain: &D,
     pattern: &patterns::AddressPattern,
+    window: Option<SlotWindow>,
 ) -> Result<(UtxoSet, OutputFilter), MatchError> {
     match pattern {
         patterns::AddressPattern::Full(bytes) => {
@@ -289,10 +317,7 @@ fn refs_for_address_pattern<D: Domain>(
             match address {
                 Address::Stake(stake) => {
                     let stake_bytes = stake.to_vec();
-                    let refs = domain
-                        .state()
-                        .utxos_by_stake(&stake_bytes)
-                        .map_err(|_| MatchError::Internal)?;
+                    let refs = tag_refs(domain, utxo_dimensions::STAKE, &stake_bytes, window)?;
                     let delegation = stake_credential_pattern(&stake);
                     let filter = patterns::AddressPattern::Credentials {
                         payment: patterns::CredentialPattern::Any,
@@ -301,10 +326,7 @@ fn refs_for_address_pattern<D: Domain>(
                     Ok((refs, OutputFilter::Address(filter)))
                 }
                 _ => {
-                    let refs = domain
-                        .state()
-                        .utxos_by_address(bytes)
-                        .map_err(|_| MatchError::Internal)?;
+                    let refs = tag_refs(domain, utxo_dimensions::ADDRESS, bytes, window)?;
                     Ok((refs, OutputFilter::None))
                 }
             }
@@ -324,18 +346,14 @@ fn refs_for_address_pattern<D: Domain>(
 
             let mut refs = payment_key
                 .as_ref()
-                .map(|key| domain.state().utxos_by_payment(key))
-                .transpose()
-                .map_err(|_| MatchError::Internal)?
+                .map(|key| tag_refs(domain, utxo_dimensions::PAYMENT, key, window))
+                .transpose()?
                 .unwrap_or_default();
 
             if let Some(stake_keys) = stake_keys {
                 let mut stake_refs = UtxoSet::new();
                 for key in stake_keys {
-                    let next = domain
-                        .state()
-                        .utxos_by_stake(&key)
-                        .map_err(|_| MatchError::Internal)?;
+                    let next = tag_refs(domain, utxo_dimensions::STAKE, &key, window)?;
                     stake_refs.extend(next);
                 }
 
@@ -354,6 +372,7 @@ fn refs_for_address_pattern<D: Domain>(
 fn refs_for_asset_pattern<D: Domain>(
     domain: &D,
     pattern: &patterns::AssetPattern,
+    window: Option<SlotWindow>,
 ) -> Result<(UtxoSet, OutputFilter), MatchError> {
     let filter = match pattern.name() {
         patterns::AssetNamePattern::Any => OutputFilter::Asset(AssetFilter {
@@ -367,17 +386,13 @@ fn refs_for_asset_pattern<D: Domain>(
     };
 
     let refs = match pattern.name() {
-        patterns::AssetNamePattern::Any => domain
-            .state()
-            .utxos_by_policy(pattern.policy())
-            .map_err(|_| MatchError::Internal)?,
+        patterns::AssetNamePattern::Any => {
+            tag_refs(domain, utxo_dimensions::POLICY, pattern.policy(), window)?
+        }
         patterns::AssetNamePattern::Exact(name) => {
             let mut subject = pattern.policy().to_vec();
             subject.extend_from_slice(name);
-            domain
-                .state()
-                .utxos_by_asset(&subject)
-                .map_err(|_| MatchError::Internal)?
+            tag_refs(domain, utxo_dimensions::ASSET, &subject, window)?
         }
     };
 
@@ -732,6 +747,8 @@ fn map_value(value: MultiEraValue<'_>) -> ValueResponse {
 
 fn apply_filters(mut matches: Vec<MatchResponse>, filters: &MatchesFilters) -> Vec<MatchResponse> {
     matches.retain(|item| {
+        // A windowed walk already read only the window; these checks stay as
+        // its backstop and serve the patterns that do not walk a tag.
         if let Some(min_slot) = filters.created_after {
             if item.created_at.slot_no < min_slot {
                 return false;
@@ -1281,7 +1298,8 @@ mod tests {
             Ok(patterns::Pattern::Asset(pattern)) => pattern,
             other => panic!("unexpected policy pattern {other:?}"),
         };
-        let (refs, filter) = refs_for_asset_pattern(app.domain(), &pattern).expect("policy refs");
+        let (refs, filter) =
+            refs_for_asset_pattern(app.domain(), &pattern, None).expect("policy refs");
         let query = AsyncQueryFacade::new(app.domain().clone());
 
         let mut candidates = select_candidates(&query, refs, filter, resolve_hashes, chunk)
