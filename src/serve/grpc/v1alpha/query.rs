@@ -11,6 +11,7 @@ use tracing::{info, warn};
 use crate::prelude::*;
 use crate::serve::grpc::block_refs::BlockRefData;
 use crate::serve::grpc::masking::apply_mask;
+use crate::serve::grpc::selection::Selection;
 use dolos_cardano::indexes::AsyncCardanoQueryExt;
 
 fn to_chain_point(data: &BlockRefData) -> u5c::query::ChainPoint {
@@ -213,6 +214,27 @@ impl IntoSet for u5c::query::AnyUtxoPattern {
             _ => Ok(HashSet::new()),
         }
     }
+}
+
+/// The UTxOs `predicate` selects: those matching its pattern, all of its
+/// `all_of`, any of its `any_of` and none of its `not`, as the Watch service
+/// reads a predicate.
+fn select<S: CardanoStateIndexExt>(
+    predicate: u5c::query::UtxoPredicate,
+    state: &S,
+) -> Result<Selection, Status> {
+    let pattern = predicate.r#match.map(|x| x.into_set(state)).transpose()?;
+
+    let children = |predicates: Vec<u5c::query::UtxoPredicate>| -> Result<Vec<_>, Status> {
+        predicates.into_iter().map(|x| select(x, state)).collect()
+    };
+
+    Ok(Selection::of_predicate(
+        pattern,
+        children(predicate.all_of)?,
+        children(predicate.any_of)?,
+        children(predicate.not)?,
+    ))
 }
 
 fn from_u5c_txoref(txo: u5c::query::TxoRef) -> Result<TxoRef, Status> {
@@ -905,21 +927,12 @@ where
 
         info!("received new grpc query - search_utxos");
 
-        let set = match message.predicate {
-            Some(x) => match x.r#match {
-                Some(x) => x.into_set(self.domain.state())?,
-                _ => {
-                    return Err(Status::invalid_argument(
-                        "only 'match' predicate is supported by Dolos",
-                    ));
-                }
-            },
-            _ => {
-                return Err(Status::invalid_argument(
-                    "criteria too broad, narrow it down",
-                ));
-            }
-        };
+        let set = message
+            .predicate
+            .map(|predicate| select(predicate, self.domain.state()))
+            .transpose()?
+            .and_then(Selection::into_bounded)
+            .ok_or_else(|| Status::invalid_argument("criteria too broad, narrow it down"))?;
 
         let utxos = StateStore::get_utxos(self.domain.state(), set.into_iter().collect_vec())
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -1090,6 +1103,161 @@ mod tests {
     use pallas::interop::utxorpc::v1alpha::spec::query::query_service_server::QueryService;
 
     use super::*;
+
+    // --- search_utxos predicates ---
+
+    fn address_match(pattern: u5c::cardano::AddressPattern) -> u5c::query::UtxoPredicate {
+        u5c::query::UtxoPredicate {
+            r#match: Some(u5c::query::AnyUtxoPattern {
+                utxo_pattern: Some(UtxoPattern::Cardano(u5c::cardano::TxOutputPattern {
+                    address: Some(pattern),
+                    asset: None,
+                })),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn paying_to(payment: &[u8]) -> u5c::query::UtxoPredicate {
+        address_match(u5c::cardano::AddressPattern {
+            payment_part: payment.to_vec().into(),
+            ..Default::default()
+        })
+    }
+
+    fn at(address: &[u8]) -> u5c::query::UtxoPredicate {
+        address_match(u5c::cardano::AddressPattern {
+            exact_address: address.to_vec().into(),
+            ..Default::default()
+        })
+    }
+
+    async fn search(
+        service: &QueryServiceImpl<ToyDomain>,
+        predicate: Option<u5c::query::UtxoPredicate>,
+    ) -> Result<HashSet<TxoRef>, Status> {
+        let request = u5c::query::SearchUtxosRequest {
+            predicate,
+            ..Default::default()
+        };
+
+        let response = QueryService::search_utxos(service, Request::new(request))
+            .await?
+            .into_inner();
+
+        Ok(response
+            .items
+            .into_iter()
+            .map(|item| {
+                let txo = item.txo_ref.expect("txo ref");
+                TxoRef(
+                    pallas::crypto::hash::Hash::from(txo.hash.as_ref()),
+                    txo.index,
+                )
+            })
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn search_utxos_unites_any_of() {
+        use crate::serve::grpc::test_utxos::{address_chain, PAYMENT_A, PAYMENT_B};
+
+        let chain = address_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let found = search(
+            &service,
+            Some(u5c::query::UtxoPredicate {
+                any_of: vec![paying_to(&PAYMENT_A), paying_to(&PAYMENT_B)],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found, HashSet::from([chain.a, chain.a_delegated, chain.b]));
+    }
+
+    #[tokio::test]
+    async fn search_utxos_intersects_all_of() {
+        use crate::serve::grpc::test_utxos::{address_chain, PAYMENT_A};
+
+        let chain = address_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let found = search(
+            &service,
+            Some(u5c::query::UtxoPredicate {
+                all_of: vec![paying_to(&PAYMENT_A), at(&chain.a_delegated_address)],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(found, HashSet::from([chain.a_delegated]));
+    }
+
+    #[tokio::test]
+    async fn search_utxos_leaves_out_what_not_matches() {
+        use crate::serve::grpc::test_utxos::{address_chain, PAYMENT_A};
+
+        let chain = address_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        // As a sibling of `match`, and nested in `all_of`.
+        let beside_match = u5c::query::UtxoPredicate {
+            not: vec![at(&chain.a_delegated_address)],
+            ..paying_to(&PAYMENT_A)
+        };
+        let nested = u5c::query::UtxoPredicate {
+            all_of: vec![
+                paying_to(&PAYMENT_A),
+                u5c::query::UtxoPredicate {
+                    not: vec![at(&chain.a_delegated_address)],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        for predicate in [beside_match, nested] {
+            let found = search(&service, Some(predicate)).await.unwrap();
+            assert_eq!(found, HashSet::from([chain.a.clone()]));
+        }
+    }
+
+    #[tokio::test]
+    async fn search_utxos_refuses_an_unbounded_predicate() {
+        use crate::serve::grpc::test_utxos::{address_chain, PAYMENT_A};
+
+        let chain = address_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let unbounded = [
+            None,
+            Some(u5c::query::UtxoPredicate::default()),
+            Some(u5c::query::UtxoPredicate {
+                not: vec![paying_to(&PAYMENT_A)],
+                ..Default::default()
+            }),
+            Some(u5c::query::UtxoPredicate {
+                any_of: vec![
+                    paying_to(&PAYMENT_A),
+                    u5c::query::UtxoPredicate {
+                        not: vec![paying_to(&PAYMENT_A)],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        ];
+
+        for predicate in unbounded {
+            let status = search(&service, predicate.clone()).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{predicate:?}");
+        }
+    }
 
     #[test]
     fn maps_known_networks_to_caip2() {
