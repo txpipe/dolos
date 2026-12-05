@@ -3,6 +3,8 @@ use axum::http::StatusCode;
 mod by_hash;
 mod cbor;
 mod delegations;
+#[cfg(test)]
+mod invalid;
 mod metadata;
 mod metadata_cbor;
 mod mirs;
