@@ -6,11 +6,10 @@ use axum::{
 use blockfrost_openapi::models::tx_content::TxContent;
 use dolos_cardano::{AccountState, DRepState, PoolState};
 use dolos_core::Domain;
-use pallas::ledger::traverse::Era;
 
 use crate::{
     hacks::genesis_tx,
-    inputs::InputDeps,
+    inputs::{fee_reads_inputs, InputDeps},
     mapping::{txs::TxModelBuilder, IntoModel as _},
     Facade,
 };
@@ -43,7 +42,7 @@ where
         .with_chain(chain)
         .with_historical_pparams::<D>(&domain)?;
 
-    if builder.era() == Era::Byron {
+    if fee_reads_inputs(&builder.tx()?) {
         let mut deps = InputDeps::default();
         let mut resolver = {
             let tx = builder.tx()?;
@@ -97,6 +96,19 @@ mod tests {
                 (4_700_000 - paid).to_string()
             );
         }
+    }
+
+    /// An invalid tx without a total collateral, as every Alonzo one,
+    /// forfeits what its collateral carries beyond its collateral return.
+    #[tokio::test]
+    async fn invalid_tx_without_total_collateral_reports_its_forfeited_collateral() {
+        use crate::test_support::{byron_app, invalid_tx_without_total_collateral};
+
+        let (blocks, hash) = invalid_tx_without_total_collateral(170_000, 5_000_000, 4_200_000);
+        let app = byron_app(blocks);
+        let parsed: TxContent = get_ok(&app, &format!("/txs/{hash}")).await;
+        assert!(!parsed.valid_contract);
+        assert_eq!(parsed.fees, "800000");
     }
 
     #[tokio::test]
