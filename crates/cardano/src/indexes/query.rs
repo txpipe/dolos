@@ -203,6 +203,13 @@ pub trait AsyncCardanoQueryExt<D: Domain> {
 
     async fn get_datum(&self, datum_hash: &Hash<32>) -> Result<Option<Vec<u8>>, DomainError>;
 
+    /// The CBOR of the datum `datum_hash` names, as the chain carried it.
+    ///
+    /// The state answers first, for a datum a live UTxO references; the
+    /// archive then answers for any datum a block carried, the way
+    /// [`Self::plutus_data`] finds it. `None` when neither holds it.
+    async fn datum_cbor(&self, datum_hash: &Hash<32>) -> Result<Option<Vec<u8>>, DomainError>;
+
     /// The script `script_hash` names if `/scripts` lists it, the way
     /// cardano-db-sync's `script` table has it: a script only a
     /// phase-2-invalid tx witnessed is not found.
@@ -509,47 +516,12 @@ where
     }
 
     async fn plutus_data(&self, datum_hash: &Hash<32>) -> Result<Option<PlutusData>, DomainError> {
-        let end_slot = self
-            .run_blocking(move |domain| {
-                Ok(domain
-                    .archive()
-                    .get_tip()?
-                    .map(|(slot, _)| slot)
-                    .unwrap_or_default())
-            })
-            .await?;
-
         let datum_hash = *datum_hash;
-        find_first_by_tag(
-            self,
-            archive::DATUM,
-            datum_hash.as_slice().to_vec(),
-            0,
-            end_slot,
-            |block| {
-                for tx in block.txs() {
-                    // Check witnesses
-                    if let Some(plutus_data) = tx.find_plutus_data(&datum_hash) {
-                        return Some(plutus_data.clone().unwrap());
-                    }
-                    // Check inline datums
-                    for (_, output) in tx.produces() {
-                        if let Some(DatumOption::Data(data)) = output.datum() {
-                            if data.original_hash() == datum_hash {
-                                return Some(data.clone().unwrap().unwrap());
-                            }
-                        }
-                    }
-                    // Check redeemer data
-                    for redeemer in tx.redeemers() {
-                        if redeemer.data().compute_hash() == datum_hash {
-                            return Some(redeemer.data().clone());
-                        }
-                    }
-                }
-                None
-            },
-        )
+
+        find_datum_in_archive(self, &datum_hash, |block| {
+            datum_cbor_in_block(block, &datum_hash)
+                .and_then(|cbor| pallas::codec::minicbor::decode(&cbor).ok())
+        })
         .await
     }
 
@@ -561,6 +533,19 @@ where
             Ok(datum_state
                 .map(|s| s.bytes)
                 .filter(|bytes| !bytes.is_empty()))
+        })
+        .await
+    }
+
+    async fn datum_cbor(&self, datum_hash: &Hash<32>) -> Result<Option<Vec<u8>>, DomainError> {
+        if let Some(cbor) = self.get_datum(datum_hash).await? {
+            return Ok(Some(cbor));
+        }
+
+        let datum_hash = *datum_hash;
+
+        find_datum_in_archive(self, &datum_hash, |block| {
+            datum_cbor_in_block(block, &datum_hash)
         })
         .await
     }
@@ -835,6 +820,65 @@ fn staged_script_slot<D: Domain>(
     let rows = state.read_entities_typed::<FirstScriptSet>(&keys.iter().collect::<Vec<_>>())?;
 
     Ok(rows.into_iter().flatten().map(|row| row.slot).min())
+}
+
+/// The first `found` answer for a block the archive's `datum` tag files
+/// under `datum_hash`, from the first block to the archive's tip.
+async fn find_datum_in_archive<D, F, T>(
+    facade: &AsyncQueryFacade<D>,
+    datum_hash: &Hash<32>,
+    found: F,
+) -> Result<Option<T>, DomainError>
+where
+    D: Domain + Clone + Send + Sync + 'static,
+    F: FnMut(&MultiEraBlock) -> Option<T>,
+{
+    let end_slot = facade
+        .run_blocking(move |domain| {
+            Ok(domain
+                .archive()
+                .get_tip()?
+                .map(|(slot, _)| slot)
+                .unwrap_or_default())
+        })
+        .await?;
+
+    find_first_by_tag(
+        facade,
+        archive::DATUM,
+        datum_hash.as_slice().to_vec(),
+        0,
+        end_slot,
+        found,
+    )
+    .await
+}
+
+/// The CBOR of the datum `datum_hash` names, if `block` carries it: as a
+/// witness datum or an inline output datum, in the bytes the chain carried,
+/// or as redeemer data, which hashes over its encoding.
+fn datum_cbor_in_block(block: &MultiEraBlock, datum_hash: &Hash<32>) -> Option<Vec<u8>> {
+    for tx in block.txs() {
+        if let Some(datum) = tx.find_plutus_data(datum_hash) {
+            return Some(datum.raw_cbor().to_vec());
+        }
+
+        for (_, output) in tx.produces() {
+            if let Some(DatumOption::Data(datum)) = output.datum() {
+                if datum.original_hash() == *datum_hash {
+                    return Some(datum.raw_cbor().to_vec());
+                }
+            }
+        }
+
+        for redeemer in tx.redeemers() {
+            if redeemer.data().compute_hash() == *datum_hash {
+                return pallas::codec::minicbor::to_vec(redeemer.data()).ok();
+            }
+        }
+    }
+
+    None
 }
 
 /// Find the first match in blocks tagged with a specific dimension/key.

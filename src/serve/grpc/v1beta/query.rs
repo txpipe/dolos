@@ -731,6 +731,37 @@ fn map_era_summary(
     }
 }
 
+/// A datum as `read_data` answers it: its CBOR as the chain carried it and,
+/// when that decodes, the Plutus data it holds.
+fn into_u5c_datum<S: LedgerContext>(
+    mapper: &interop::Mapper<S>,
+    hash: &pallas::crypto::hash::Hash<32>,
+    cbor: Vec<u8>,
+) -> u5c::query::AnyChainDatum {
+    let parsed_state = match pallas::codec::minicbor::decode::<
+        pallas::ledger::primitives::conway::PlutusData,
+    >(&cbor)
+    {
+        Ok(data) => Some(u5c::query::any_chain_datum::ParsedState::Cardano(
+            mapper.map_plutus_datum(&data),
+        )),
+        Err(e) => {
+            warn!(
+                datum_hash = hex::encode(hash),
+                error = %e,
+                "Failed to decode datum value from storage"
+            );
+            None
+        }
+    };
+
+    u5c::query::AnyChainDatum {
+        native_bytes: cbor.into(),
+        key: hash.to_vec().into(),
+        parsed_state,
+    }
+}
+
 async fn into_u5c_utxo<S: Domain + LedgerContext>(
     txo: &TxoRef,
     body: &EraCbor,
@@ -846,11 +877,47 @@ where
         &self,
         request: Request<u5c::query::ReadDataRequest>,
     ) -> Result<Response<u5c::query::ReadDataResponse>, Status> {
-        let _message = request.into_inner();
+        let message = request.into_inner();
 
         info!("received new grpc query - read_data");
 
-        todo!()
+        let keys: Vec<_> = message
+            .keys
+            .iter()
+            .map(crate::serve::grpc::convert::bytes_to_hash32)
+            .try_collect()?;
+
+        let query = dolos_core::AsyncQueryFacade::new(self.domain.clone());
+
+        // One value per datum found, in the order its key was first asked
+        // for; a key no datum answers to has none, as `read_utxos` leaves out
+        // a ref no UTxO answers to.
+        let mut values = Vec::new();
+
+        for key in keys.into_iter().unique() {
+            let Some(cbor) = query.datum_cbor(&key).await.map_err(into_status)? else {
+                continue;
+            };
+
+            values.push(into_u5c_datum(&self.mapper, &key, cbor));
+        }
+
+        let ledger_tip = self
+            .domain
+            .state()
+            .read_cursor()
+            .map_err(into_status)?
+            .as_ref()
+            .map(|p| point_to_u5c(&self.domain, p));
+
+        let mut response = u5c::query::ReadDataResponse { values, ledger_tip };
+
+        if let Some(mask) = message.field_mask {
+            response = apply_mask(response, mask.paths)
+                .map_err(|e| Status::internal(format!("failed to apply field mask: {e}")))?;
+        }
+
+        Ok(Response::new(response))
     }
 
     async fn read_utxos(
@@ -1309,5 +1376,115 @@ mod tests {
             }
             _ => panic!("missing cardano era summaries"),
         }
+    }
+
+    // --- read_data ---
+
+    fn read_data_request(keys: &[&[u8]]) -> u5c::query::ReadDataRequest {
+        u5c::query::ReadDataRequest {
+            keys: keys.iter().map(|key| key.to_vec().into()).collect(),
+            field_mask: None,
+        }
+    }
+
+    async fn read_data(
+        service: &QueryServiceImpl<ToyDomain>,
+        request: u5c::query::ReadDataRequest,
+    ) -> Result<u5c::query::ReadDataResponse, Status> {
+        QueryService::read_data(service, Request::new(request))
+            .await
+            .map(Response::into_inner)
+    }
+
+    fn parsed(datum: &u5c::query::AnyChainDatum) -> &u5c::cardano::PlutusData {
+        match datum.parsed_state.as_ref() {
+            Some(u5c::query::any_chain_datum::ParsedState::Cardano(data)) => data,
+            other => panic!("unexpected parsed state: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_data_answers_live_and_spent_datums_in_the_bytes_the_chain_carried() {
+        let chain = crate::serve::grpc::test_chain::datum_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let response = read_data(
+            &service,
+            read_data_request(&[chain.spent.0.as_ref(), chain.live.0.as_ref()]),
+        )
+        .await
+        .unwrap();
+
+        let values = &response.values;
+        assert_eq!(values.len(), 2);
+
+        // In the order asked for: the spent datum answers from the archive.
+        assert_eq!(values[0].key.as_ref(), chain.spent.0.as_ref());
+        assert_eq!(values[0].native_bytes.as_ref(), chain.spent.1.as_slice());
+        assert!(matches!(
+            parsed(&values[0]).plutus_data,
+            Some(u5c::cardano::plutus_data::PlutusData::Constr(ref constr))
+                if constr.tag == 121 && constr.fields.len() == 2
+        ));
+
+        assert_eq!(values[1].key.as_ref(), chain.live.0.as_ref());
+        assert_eq!(values[1].native_bytes.as_ref(), chain.live.1.as_slice());
+        assert!(matches!(
+            parsed(&values[1]).plutus_data,
+            Some(u5c::cardano::plutus_data::PlutusData::BigInt(_))
+        ));
+
+        let tip = response.ledger_tip.expect("ledger tip");
+        assert_eq!(tip.slot, 20);
+    }
+
+    #[tokio::test]
+    async fn read_data_leaves_out_unknown_datums_and_repeated_keys() {
+        let chain = crate::serve::grpc::test_chain::datum_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let response = read_data(
+            &service,
+            read_data_request(&[
+                chain.unknown.as_ref(),
+                chain.live.0.as_ref(),
+                chain.live.0.as_ref(),
+            ]),
+        )
+        .await
+        .unwrap();
+
+        let keys: Vec<_> = response.values.iter().map(|v| v.key.to_vec()).collect();
+        assert_eq!(keys, vec![chain.live.0.to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn read_data_refuses_a_key_that_is_not_a_datum_hash() {
+        let chain = crate::serve::grpc::test_chain::datum_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let status = read_data(
+            &service,
+            read_data_request(&[chain.live.0.as_ref(), &[0u8; 31]]),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn read_data_applies_field_mask() {
+        let chain = crate::serve::grpc::test_chain::datum_chain();
+        let service = QueryServiceImpl::new(chain.domain.clone());
+
+        let mut request = read_data_request(&[chain.live.0.as_ref()]);
+        request.field_mask = Some(Default::default());
+        request.field_mask.as_mut().unwrap().paths = vec!["values".into()];
+
+        let response = read_data(&service, request).await.unwrap();
+
+        assert_eq!(response.values.len(), 1);
+        assert!(response.ledger_tip.is_none());
     }
 }

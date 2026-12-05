@@ -14,6 +14,8 @@ mod convert;
 mod masking;
 mod metrics;
 mod stream;
+#[cfg(test)]
+mod test_chain;
 mod v1alpha;
 mod v1beta;
 
