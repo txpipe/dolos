@@ -329,8 +329,11 @@ Where and how the node keeps its data.
 | field | type | default |
 | ----- | ---- | ------- |
 | `path` | path, relative to the working directory | `data` |
+| `temporary` | bool | `false` |
 
 The root directory for the stores. It also holds `scratch/`, where `dolos bootstrap stelae` stages layers moved over an OCI registry; a mainnet transfer stages gigabytes, so it defaults to the volume already sized for the data.
+
+With `temporary = true`, each command keeps its stores in a fresh `dolos-*` directory under the OS temporary directory (`TMPDIR` on Unix) instead of `path`, which it ignores, and removes that directory when it exits: on its own, on an error, or on SIGINT (Ctrl+C) or SIGTERM. Paths relative to `storage.path` resolve inside that directory. It suits a node beside a throwaway local chain, which should start from an empty store every run and leave nothing behind. Every command gets a directory of its own, so the data does not outlive the command that wrote it: `dolos bootstrap` fills a directory that is gone when it returns, and `dolos health` cannot read a running daemon's status file. A process killed outright (SIGKILL) leaves its directory behind.
 
 ### `storage.state` and `storage.archive`
 
