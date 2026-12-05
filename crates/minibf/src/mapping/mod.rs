@@ -1835,6 +1835,27 @@ fn exact_integer(float: f64) -> Option<i64> {
     (float.fract() == 0.0 && float.abs() <= MAX_EXACT_F64_INT).then_some(float as i64)
 }
 
+/// A float field Blockfrost writes as an integer when its value is whole
+/// (`15`, not `15.0`) and as a float otherwise. Reads either form back.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct IntegralF64(pub f64);
+
+impl From<f64> for IntegralF64 {
+    fn from(value: f64) -> Self {
+        Self(value)
+    }
+}
+
+impl Serialize for IntegralF64 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match exact_integer(self.0) {
+            Some(integer) => serializer.serialize_i64(integer),
+            None => serializer.serialize_f64(self.0),
+        }
+    }
+}
+
 fn write_integral_as_int(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Number(number) => {
@@ -2041,15 +2062,16 @@ pub struct AssetAggregate {
 pub fn add_account_assets(
     by_unit: &mut BTreeMap<String, AssetAggregate>,
     utxos: &HashMap<TxoRef, Arc<UtxoValue>>,
-    block_deps: &HashMap<TxHash, BlockRefMeta>,
 ) -> Result<(), StatusCode> {
     for (txo_ref, cbor) in utxos.iter() {
         let output = MultiEraOutput::try_from(cbor.as_ref())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let position = block_deps
-            .get(&txo_ref.0)
-            .map(|meta| (meta.slot, meta.tx_index, txo_ref.1));
+        // the stored creation position, so no block is read to locate the tx;
+        // a UTxO no block produced (genesis, AVVM, configured) has none
+        let position = cbor
+            .position()
+            .map(|at| (at.slot, usize::from(at.tx_index), txo_ref.1));
 
         for ma in output.value().assets() {
             for asset in ma.assets() {
@@ -2769,6 +2791,34 @@ mod tests {
             serde_json::to_string(&value).unwrap(),
             r#"{"fifteen":15,"fraction":0.0577,"huge":1e+300,"integer":42,"negative":-3,"negative_zero":0,"nested":{"list":[1,0.5,null,true]},"past_exact":1.8446744073709552e+19,"past_i64":18446744073709551615,"text":"15.0","tiny":0.0000721,"zero":0}"#
         );
+    }
+
+    /// A whole value is written as an integer up to 2^53, past which an
+    /// `f64` no longer holds every integer; any other value as a float.
+    /// Both forms read back to the same value.
+    #[test]
+    fn integral_f64_writes_whole_values_as_integers() {
+        let cases = [
+            (15.0, "15"),
+            (-3.0, "-3"),
+            (0.0577, "0.0577"),
+            (0.5, "0.5"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (MAX_EXACT_F64_INT, "9007199254740992"),
+            (2.0 * MAX_EXACT_F64_INT, "1.8014398509481984e+16"),
+            (f64::NAN, "null"),
+        ];
+
+        for (value, written) in cases {
+            let json = serde_json::to_string(&IntegralF64(value)).unwrap();
+            assert_eq!(json, written, "{value}");
+        }
+
+        for (json, value) in [("15", 15.0), ("15.0", 15.0), ("0.0577", 0.0577), ("0", 0.0)] {
+            let read: IntegralF64 = serde_json::from_str(json).unwrap();
+            assert_eq!(read, IntegralF64(value), "{json}");
+        }
     }
 
     /// Only the named fields lose the fraction of an integral float, at any
