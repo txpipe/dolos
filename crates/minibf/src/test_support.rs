@@ -1457,3 +1457,406 @@ pub fn byron_app(blocks: Vec<dolos_core::BlockBody>) -> TestApp {
         writer.commit().unwrap();
     })
 }
+
+/// Blocks past the synthetic chain's tip where the outputs of one address, of
+/// its payment credential and of the synthetic asset are spent in a later
+/// block and in the same block, by valid txs and through the collateral and
+/// collateral return of phase-2-invalid ones. One block is tagged with the
+/// payment credential alone, through an enterprise address sharing it, and
+/// one holds all three keys only in a collateral return.
+pub mod spending_chain {
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::Arc,
+    };
+
+    use axum::http::StatusCode;
+    use dolos_cardano::{indexes::CardanoIndexDeltaBuilder, owned::OwnedMultiEraOutput};
+    use dolos_core::{
+        ArchiveStore as _, ArchiveWriter as _, BlockSlot, ChainPoint, Domain, EraCbor, RawBlock,
+        TxHash, TxoRef, UtxoValue,
+    };
+    use dolos_testing::blocks::make_conway_block_with_txs_at;
+    use pallas::{
+        codec::utils::{Bytes, KeepRaw, NonEmptySet},
+        crypto::hash::Hash,
+        ledger::{
+            addresses::Address,
+            primitives::conway::{
+                PositiveCoin, PostAlonzoTransactionOutput, TransactionBody, TransactionInput,
+                TransactionOutput, Value,
+            },
+            traverse::{ComputeHash as _, MultiEraBlock},
+        },
+    };
+    use serde::de::DeserializeOwned;
+
+    use super::{stake_address_accounts, TestApp};
+    use crate::pagination::{Order, Pagination, PaginationNumberAndIndex};
+
+    /// Archive `blocks` indexed the way the roll indexes them: every consumed
+    /// input resolved against the outputs the blocks produce.
+    pub fn archive_indexed<D: Domain>(domain: &D, blocks: &[&RawBlock]) {
+        let mut produced = HashMap::new();
+        for raw in blocks {
+            let block = MultiEraBlock::decode(raw).unwrap();
+            for tx in block.txs() {
+                for (index, output) in tx.produces() {
+                    let value = UtxoValue::new(EraCbor::from(output), None);
+                    let output = OwnedMultiEraOutput::decode(Arc::new(value)).unwrap();
+                    produced.insert(TxoRef(tx.hash(), index as _), output);
+                }
+            }
+        }
+
+        let writer = domain.archive().start_writer().unwrap();
+        let mut indexes = CardanoIndexDeltaBuilder::new();
+        for raw in blocks {
+            let block = MultiEraBlock::decode(raw).unwrap();
+            writer
+                .apply(&ChainPoint::Specific(block.slot(), block.hash()), raw)
+                .unwrap();
+            indexes.index_block(&block, &produced);
+        }
+        writer.apply_index(&indexes.build()).unwrap();
+        writer.commit().unwrap();
+    }
+
+    fn output(address: &[u8], subject: Option<&[u8]>) -> TransactionOutput<'static> {
+        let value = match subject {
+            None => Value::Coin(1_000_000),
+            Some(subject) => {
+                let (policy, name) = subject.split_at(28);
+                let assets = BTreeMap::from_iter([(
+                    Bytes::from(name.to_vec()),
+                    PositiveCoin::try_from(5).unwrap(),
+                )]);
+                let policy: [u8; 28] = policy.try_into().unwrap();
+                Value::Multiasset(
+                    1_000_000,
+                    BTreeMap::from_iter([(Hash::from(policy), assets)]),
+                )
+            }
+        };
+
+        TransactionOutput::PostAlonzo(KeepRaw::from(PostAlonzoTransactionOutput {
+            address: address.to_vec().into(),
+            value,
+            datum_option: None,
+            script_ref: None,
+        }))
+    }
+
+    fn tx_body(outputs: Vec<TransactionOutput<'static>>) -> TransactionBody<'static> {
+        TransactionBody {
+            inputs: vec![].into(),
+            outputs,
+            fee: 200_000,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            required_signers: None,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+        }
+    }
+
+    fn input(transaction_id: TxHash, index: u64) -> TransactionInput {
+        TransactionInput {
+            transaction_id,
+            index,
+        }
+    }
+
+    /// `height` or `height:index`, as the `from` and `to` parameters take it.
+    pub type Bound = (u64, Option<usize>);
+
+    pub struct SpendingChain {
+        pub app: TestApp,
+        /// The base address whose outputs the chain spends.
+        pub address: Vec<u8>,
+        /// Its payment credential, shared with an enterprise address.
+        pub payment: Vec<u8>,
+        /// The synthetic chain's asset.
+        pub subject: Vec<u8>,
+        pub heights: [u64; 6],
+        /// The third block, which spends outputs of the first two and its own.
+        pub spending: RawBlock,
+        /// The tx of the second block, which only the enterprise address tags.
+        pub unowned: TxHash,
+        pub hashes: HashMap<&'static str, String>,
+    }
+
+    impl SpendingChain {
+        pub async fn new() -> Self {
+            let app = TestApp::new();
+            let domain = app.facade();
+            let subject = hex::decode(&app.vectors().asset_unit).unwrap();
+            let tip = app.tip_height().await;
+            let tip_slot = domain.get_tip_slot().unwrap();
+            let heights = [tip + 1, tip + 2, tip + 3, tip + 4, tip + 5, tip + 6];
+            let slot = |n: u64| -> BlockSlot { tip_slot + 1_000 * n };
+
+            let owned = stake_address_accounts::base(&stake_address_accounts::other(), 0xe0);
+            let [enterprise, _] = stake_address_accounts::unlisted(0xe0);
+            let foreign = stake_address_accounts::base(&stake_address_accounts::other(), 0xe9);
+            let with_subject = Some(subject.as_slice());
+
+            let paid = tx_body(vec![
+                output(&owned, with_subject),
+                output(&enterprise, None),
+                output(&foreign, with_subject),
+                output(&owned, None),
+            ]);
+            let paid_hash = paid.compute_hash();
+            let mut refunded = tx_body(vec![output(&foreign, None)]);
+            refunded.collateral_return = Some(output(&enterprise, with_subject));
+            let refunded_hash = refunded.compute_hash();
+            let (_, first) = make_conway_block_with_txs_at(
+                slot(1),
+                heights[0],
+                None,
+                vec![(paid, true), (refunded, false)],
+                None,
+            );
+
+            let unowned = tx_body(vec![
+                output(&foreign, None),
+                output(&enterprise, None),
+                output(&foreign, None),
+            ]);
+            let unowned_hash = unowned.compute_hash();
+            let (_, second) = make_conway_block_with_txs_at(
+                slot(2),
+                heights[1],
+                None,
+                vec![(unowned, true)],
+                None,
+            );
+
+            let same_block = tx_body(vec![output(&owned, None)]);
+            let same_block_hash = same_block.compute_hash();
+            let mut spend = tx_body(vec![output(&foreign, None)]);
+            spend.inputs = vec![
+                input(same_block_hash, 0),
+                input(paid_hash, 1),
+                input(refunded_hash, 1),
+                input(unowned_hash, 0),
+                input([0xff; 32].into(), 0),
+            ]
+            .into();
+            spend.collateral = NonEmptySet::from_vec(vec![input(paid_hash, 2)]);
+            let spend_hash = spend.compute_hash();
+            let mut fail = tx_body(vec![output(&foreign, None)]);
+            fail.inputs = vec![input(paid_hash, 0)].into();
+            fail.collateral =
+                NonEmptySet::from_vec(vec![input(paid_hash, 2), input(unowned_hash, 2)]);
+            fail.collateral_return = Some(output(&owned, None));
+            let fail_hash = fail.compute_hash();
+            let (_, spending) = make_conway_block_with_txs_at(
+                slot(3),
+                heights[2],
+                None,
+                vec![(same_block, true), (spend, true), (fail, false)],
+                None,
+            );
+
+            let mut later = tx_body(vec![output(&foreign, None)]);
+            later.inputs = vec![input(spend_hash, 0), input(fail_hash, 1)].into();
+            let later_hash = later.compute_hash();
+            let mut drain = tx_body(vec![output(&foreign, None)]);
+            drain.inputs = vec![input(paid_hash, 0), input(paid_hash, 3)].into();
+            let drain_hash = drain.compute_hash();
+            let mut enterprise_only = tx_body(vec![output(&foreign, None)]);
+            enterprise_only.inputs = vec![input(unowned_hash, 1)].into();
+            let enterprise_only_hash = enterprise_only.compute_hash();
+            let (_, fourth) = make_conway_block_with_txs_at(
+                slot(4),
+                heights[3],
+                None,
+                vec![(later, true), (drain, true), (enterprise_only, true)],
+                None,
+            );
+
+            // the fifth block holds the keys only in an invalid tx's
+            // collateral return, so its tags rest on that output alone
+            let mut bounced = tx_body(vec![output(&foreign, None)]);
+            bounced.collateral = NonEmptySet::from_vec(vec![input([0xfd; 32].into(), 0)]);
+            bounced.collateral_return = Some(output(&owned, with_subject));
+            let bounced_hash = bounced.compute_hash();
+            let (_, fifth) = make_conway_block_with_txs_at(
+                slot(5),
+                heights[4],
+                None,
+                vec![(bounced, false)],
+                None,
+            );
+
+            // the sixth spends an output holding the asset in its own block,
+            // and bounced's collateral return through forfeit's collateral
+            let held = tx_body(vec![output(&foreign, with_subject)]);
+            let held_hash = held.compute_hash();
+            let mut swept = tx_body(vec![output(&foreign, None)]);
+            swept.inputs = vec![input(held_hash, 0)].into();
+            let swept_hash = swept.compute_hash();
+            let mut forfeit = tx_body(vec![output(&foreign, None)]);
+            forfeit.collateral = NonEmptySet::from_vec(vec![input(bounced_hash, 1)]);
+            forfeit.collateral_return = Some(output(&foreign, None));
+            let forfeit_hash = forfeit.compute_hash();
+            let (_, sixth) = make_conway_block_with_txs_at(
+                slot(6),
+                heights[5],
+                None,
+                vec![(held, true), (swept, true), (forfeit, false)],
+                None,
+            );
+
+            archive_indexed(
+                &*domain,
+                &[&first, &second, &spending, &fourth, &fifth, &sixth],
+            );
+
+            let payment = match Address::from_bytes(&owned).unwrap() {
+                Address::Shelley(shelley) => shelley.payment().to_vec(),
+                _ => unreachable!(),
+            };
+            let hashes = [
+                ("paid", paid_hash),
+                ("refunded", refunded_hash),
+                ("unowned", unowned_hash),
+                ("same_block", same_block_hash),
+                ("spend", spend_hash),
+                ("fail", fail_hash),
+                ("later", later_hash),
+                ("drain", drain_hash),
+                ("enterprise_only", enterprise_only_hash),
+                ("bounced", bounced_hash),
+                ("held", held_hash),
+                ("swept", swept_hash),
+                ("forfeit", forfeit_hash),
+            ]
+            .into_iter()
+            .map(|(name, hash)| (name, hash.to_string()))
+            .collect();
+
+            Self {
+                app,
+                address: owned,
+                payment,
+                subject,
+                heights,
+                spending,
+                unowned: unowned_hash,
+                hashes,
+            }
+        }
+
+        /// The address as the route takes it.
+        pub fn address_bech32(&self) -> String {
+            Address::from_bytes(&self.address).unwrap().to_string()
+        }
+
+        /// The payment credential as the route takes it.
+        pub fn payment_bech32(&self) -> String {
+            let hrp = bech32::Hrp::parse("addr_vkh").unwrap();
+            bech32::encode::<bech32::Bech32>(hrp, &self.payment).unwrap()
+        }
+
+        /// The asset subject as the route takes it.
+        pub fn subject_hex(&self) -> String {
+            hex::encode(&self.subject)
+        }
+
+        /// The names of the chain's txs among `hashes`, in their order.
+        pub fn names<'a>(&self, hashes: impl IntoIterator<Item = &'a String>) -> Vec<&'static str> {
+            hashes
+                .into_iter()
+                .filter_map(|hash| {
+                    self.hashes
+                        .iter()
+                        .find(|(_, known)| *known == hash)
+                        .map(|(name, _)| *name)
+                })
+                .collect()
+        }
+
+        /// Ranges over the chain's blocks, cutting the first, third, fourth
+        /// and last ones between their txs; every one ends at a height the
+        /// chain holds, since a range open at the top ends at the state's tip,
+        /// below these blocks.
+        pub fn bounds(&self) -> [(Option<Bound>, Bound); 9] {
+            let [first, _, third, fourth, _, last] = self.heights;
+            [
+                (None, (last, None)),
+                (None, (third, Some(1))),
+                (None, (third, Some(0))),
+                (Some((third, Some(1))), (last, None)),
+                (Some((third, Some(2))), (last, None)),
+                (Some((first, None)), (third, Some(1))),
+                (Some((third, Some(1))), (third, Some(1))),
+                (Some((first, Some(1))), (fourth, Some(1))),
+                (Some((first, Some(1))), (last, Some(1))),
+            ]
+        }
+
+        /// The pagination of `order` over `from` and `to`, with the query
+        /// string that asks for it a hundred rows at a time.
+        pub fn pagination(order: Order, from: Option<Bound>, to: Bound) -> (Pagination, String) {
+            let bound = |(number, index): Bound| PaginationNumberAndIndex { number, index };
+            let param = |name: &str, (number, index): Bound| match index {
+                None => format!("&{name}={number}"),
+                Some(index) => format!("&{name}={number}:{index}"),
+            };
+            let order_param = match order {
+                Order::Asc => "asc",
+                Order::Desc => "desc",
+            };
+            let query = format!(
+                "order={order_param}{}{}",
+                from.map(|from| param("from", from)).unwrap_or_default(),
+                param("to", to),
+            );
+            let pagination = Pagination {
+                order,
+                from: from.map(bound),
+                to: Some(bound(to)),
+                ..Default::default()
+            };
+
+            (pagination, query)
+        }
+
+        /// Every row `path` answers for `query`, page after page.
+        pub async fn rows<T: DeserializeOwned>(&self, path: &str, query: &str) -> Vec<T> {
+            let mut rows = vec![];
+            for page in 1.. {
+                let url = format!("{path}?count=100&page={page}&{query}");
+                let (status, bytes) = self.app.get_bytes(&url).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{url}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let page: Vec<T> = serde_json::from_slice(&bytes).unwrap();
+                let last = page.len() < 100;
+                rows.extend(page);
+                if last {
+                    return rows;
+                }
+            }
+            unreachable!()
+        }
+    }
+}

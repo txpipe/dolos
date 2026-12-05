@@ -4,9 +4,10 @@ use axum::{
     Json,
 };
 use blockfrost_openapi::models::address_transactions_content_inner::AddressTransactionsContentInner;
-use dolos_cardano::indexes::SlotOrder;
+use dolos_cardano::indexes::{archive_dimensions, SlotOrder};
 use dolos_core::Domain;
 use futures_util::StreamExt;
+use itertools::Either;
 
 use crate::{
     error::Error,
@@ -15,7 +16,18 @@ use crate::{
     Facade,
 };
 
-use super::{blocks_for_address_stream, find_txs, is_address_in_chain};
+use super::{blocks_for_address_stream, find_txs, is_address_in_chain, VKeyOrAddress};
+
+/// Dependency reads for a scan matching `address`'s outputs: only the txs in
+/// blocks the archive tags with it, under the dimension its walk reads.
+fn address_deps(address: &VKeyOrAddress) -> InputDeps {
+    let (dimension, key) = match address {
+        Either::Left(payment) => (archive_dimensions::PAYMENT, payment),
+        Either::Right(full) => (archive_dimensions::ADDRESS, full),
+    };
+
+    InputDeps::default().with_tag_filter(dimension, key.clone())
+}
 
 pub async fn transactions<D>(
     Path(address): Path<String>,
@@ -42,7 +54,7 @@ where
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut matches = Vec::new();
-    let mut deps = InputDeps::default();
+    let mut deps = address_deps(&address);
 
     let mut stream = Box::pin(stream);
     while let Some(res) = stream.next().await {
@@ -90,6 +102,163 @@ mod tests {
         test_support::{TestApp, TestFault},
     };
     use blockfrost_openapi::models::address_transactions_content_inner::AddressTransactionsContentInner;
+
+    use crate::{pagination::Order, test_support::spending_chain::SpendingChain};
+
+    /// The rows of `address` over `pagination`, scanned as the route scans
+    /// them but reading every dependency tx.
+    async fn unfiltered_rows(
+        chain: &SpendingChain,
+        address: &str,
+        pagination: &Pagination,
+    ) -> Vec<AddressTransactionsContentInner> {
+        let domain = chain.app.facade();
+        let summary = domain.get_chain_summary().unwrap();
+        let (start, end) = pagination.start_and_end_slots(&domain).await.unwrap();
+        let (stream, key) = blocks_for_address_stream(
+            &domain,
+            address,
+            start,
+            end,
+            SlotOrder::from(pagination.order),
+        )
+        .unwrap();
+
+        let mut deps = InputDeps::default();
+        let mut rows = vec![];
+        let mut stream = Box::pin(stream);
+        while let Some(res) = stream.next().await {
+            if let (_, Some(block)) = res.unwrap() {
+                rows.extend(
+                    find_txs(&domain, &mut deps, &key, &summary, pagination, block)
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(deps.skips(), 0);
+
+        rows
+    }
+
+    /// Reading only the dependency txs in blocks tagged with the address, or
+    /// with the payment credential, answers what reading them all answers, in
+    /// both orders and over ranges cutting a block between its txs.
+    #[tokio::test]
+    async fn addresses_transactions_tagged_and_unfiltered_reads_agree() {
+        let chain = SpendingChain::new().await;
+        let cases = [
+            (
+                chain.address_bech32(),
+                vec![
+                    "paid",
+                    "same_block",
+                    "spend",
+                    "fail",
+                    "later",
+                    "drain",
+                    "bounced",
+                    "forfeit",
+                ],
+            ),
+            (
+                chain.payment_bech32(),
+                vec![
+                    "paid",
+                    "refunded",
+                    "unowned",
+                    "same_block",
+                    "spend",
+                    "fail",
+                    "later",
+                    "drain",
+                    "enterprise_only",
+                    "bounced",
+                    "forfeit",
+                ],
+            ),
+        ];
+
+        for (address, expected) in cases {
+            let path = format!("/addresses/{address}/transactions");
+            for order in [Order::Asc, Order::Desc] {
+                for (from, to) in chain.bounds() {
+                    let (pagination, query) = SpendingChain::pagination(order, from, to);
+                    let routed: Vec<AddressTransactionsContentInner> =
+                        chain.rows(&path, &query).await;
+                    assert!(!routed.is_empty(), "{address}?{query}");
+                    assert_eq!(
+                        routed,
+                        unfiltered_rows(&chain, &address, &pagination).await,
+                        "{address}?{query}"
+                    );
+                }
+            }
+
+            let [.., last] = chain.heights;
+            let (_, query) = SpendingChain::pagination(Order::Asc, None, (last, None));
+            let rows: Vec<AddressTransactionsContentInner> = chain.rows(&path, &query).await;
+            assert_eq!(
+                chain.names(rows.iter().map(|row| &row.tx_hash)),
+                expected,
+                "{address}"
+            );
+        }
+    }
+
+    /// A dependency tx in a block not tagged with the route's key produced no
+    /// output of it: it is recorded as a miss and never read. The enterprise
+    /// address tags its block with the payment credential, not the address.
+    #[tokio::test]
+    async fn addresses_transactions_never_read_a_dependency_in_an_untagged_block() {
+        let chain = SpendingChain::new().await;
+        let domain = chain.app.facade();
+        let summary = domain.get_chain_summary().unwrap();
+        let pagination = Pagination {
+            order: Order::Desc,
+            ..Default::default()
+        };
+
+        // the same block, the first one and the unknown hash are located; the
+        // unknown hash, and the second block's tx where untagged, are skipped
+        for (key, fetches, skips) in [
+            (Either::Right(chain.address.clone()), 3, 2),
+            (Either::Left(chain.payment.clone()), 4, 1),
+        ] {
+            let mut tagged = address_deps(&key);
+            let rows = find_txs(
+                &domain,
+                &mut tagged,
+                &key,
+                &summary,
+                &pagination,
+                chain.spending.to_vec(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((tagged.fetches(), tagged.skips()), (fetches, skips));
+            let unowned = &tagged.held(&[chain.unowned])[&chain.unowned];
+            assert_eq!(unowned.is_none(), key.is_right());
+
+            let mut unfiltered = InputDeps::default();
+            let expected = find_txs(
+                &domain,
+                &mut unfiltered,
+                &key,
+                &summary,
+                &pagination,
+                chain.spending.to_vec(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(unfiltered.fetches(), 5);
+            assert_eq!(rows, expected);
+            assert_eq!(
+                chain.names(rows.iter().map(|row| &row.tx_hash)),
+                ["fail", "spend", "same_block"]
+            );
+        }
+    }
 
     #[tokio::test]
     async fn addresses_transactions_happy_path() {
