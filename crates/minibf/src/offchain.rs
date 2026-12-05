@@ -1854,7 +1854,7 @@ mod tests {
     }
 
     /// Past the pending bound, a list row goes out unfetched and starts
-    /// nothing, while the single-anchor endpoint fetches within its request;
+    /// nothing, while the single-anchor endpoint still fetches;
     /// a miss on the anchor under way still joins its fetch. The bound is
     /// shortened here to one fetch.
     #[tokio::test]
