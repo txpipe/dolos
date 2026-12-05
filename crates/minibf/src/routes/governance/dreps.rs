@@ -586,6 +586,64 @@ mod tests {
         assert!(listed.error.is_some());
     }
 
+    /// The list answers an expired failure of an `ipfs://` anchor at once,
+    /// and its refresh resolves the anchor through the configured gateways: a
+    /// loopback one, which is refused without connecting.
+    #[tokio::test]
+    async fn governance_dreps_list_refreshes_an_expired_failure_through_the_gateways() {
+        use crate::{mapping::anchor_offchain_body, offchain::cache_expired_drep_failure};
+        use blockfrost_openapi::models::{
+            dreps_inner_metadata_error::Code, DrepsInnerMetadataError,
+        };
+        use dolos_core::config::MinibfConfig;
+
+        let anchor = Anchor {
+            url: "ipfs://bafyexpired".to_string(),
+            content_hash: Hash::from([7u8; 32]),
+        };
+        let gateways = vec!["http://127.0.0.1:9".to_string()];
+
+        let (domain, vectors) =
+            crate::test_support::TestDomainBuilder::new_with_synthetic(Default::default()).finish();
+        let parsed = parse_drep_id(&vectors.drep_id).expect("failed to parse drep id");
+        seed_drep_with_anchor(&domain, parsed.encoded, anchor.clone());
+        let minibf: MinibfConfig = serde_json::from_value(serde_json::json!({
+            "listen_address": "[::]:0",
+            "ipfs_gateways": gateways,
+        }))
+        .expect("failed to build the minibf config");
+        let app = TestApp::from_domain(domain, Some(vectors), None, minibf);
+        let drep = app.vectors().drep_id.clone();
+
+        let cache = app.facade().inner.cache().clone();
+        let old = DrepsInnerMetadataError::new(Code::ConnectionError, "old".to_string());
+        cache_expired_drep_failure(&cache, &anchor, old.clone()).await;
+
+        let listed = || async {
+            get_dreps_list(&app, "/governance/dreps?count=100")
+                .await
+                .into_iter()
+                .find(|x| x.drep_id == drep)
+                .expect("the drep is not listed")
+                .metadata
+                .expect("the listed drep has no metadata")
+                .error
+                .map(|error| *error)
+        };
+        assert_eq!(listed().await, Some(old));
+
+        let refreshed = anchor_offchain_body(&anchor.url, anchor.content_hash.as_ref(), &gateways)
+            .await
+            .expect_err("a loopback gateway served the anchor");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while listed().await.as_ref() != Some(&refreshed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh never kept the gateway's failure");
+    }
+
     async fn get_dreps_list(app: &TestApp, path: &str) -> Vec<DrepsInner> {
         let (status, body) = app.get_bytes(path).await;
         assert_eq!(status, StatusCode::OK);

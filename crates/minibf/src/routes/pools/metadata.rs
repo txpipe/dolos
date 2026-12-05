@@ -110,6 +110,54 @@ mod tests {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
+    /// The route and a `/pools/extended` page answer a pool's expired
+    /// failure at once, and never wait on its host: a loopback one, which the
+    /// refresh refuses without connecting.
+    #[tokio::test]
+    async fn pool_metadata_answers_an_expired_failure_without_waiting() {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("The test cannot bind the TCP listener.");
+        listener
+            .set_nonblocking(true)
+            .expect("The test cannot set the TCP listener to nonblocking mode.");
+        let address = listener
+            .local_addr()
+            .expect("The test cannot read the local address.");
+        let pool_at = |path: &str| {
+            let mut pool = retiring_pool([1u8; 28], None);
+            pool.snapshot.unwrap_live_mut().params.pool_metadata = Some(PoolMetadata {
+                url: format!("http://{address}/{path}"),
+                hash: pallas::crypto::hash::Hasher::<256>::hash(path.as_bytes())
+                    .to_vec()
+                    .into(),
+            });
+            pool
+        };
+        let (routed, listed) = (pool_at("routed.json"), pool_at("listed.json"));
+        let onchain = |pool: &PoolState| pool.snapshot.live().unwrap().params.pool_metadata.clone();
+
+        let app = TestApp::new();
+        let facade = app.facade();
+        let cache = facade.inner.cache();
+        let old = DrepsInnerMetadataError::new(Code::ConnectionError, "old".to_string());
+        for pool in [&routed, &listed] {
+            let metadata = onchain(pool).unwrap();
+            crate::offchain::cache_expired_pool_failure(cache, &metadata, old.clone()).await;
+        }
+
+        let (metadata, error) = fetch_pool_metadata_with_error(cache, &routed).await;
+        assert!(metadata.is_none());
+        assert_eq!(error, Some(old.clone()));
+
+        let listed = onchain(&listed);
+        let (metadata, error) = page_pool_metadata(cache, &[listed.as_ref()])
+            .await
+            .remove(0);
+        assert!(metadata.is_none());
+        assert_eq!(error, Some(old));
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
     #[tokio::test]
     async fn pools_metadata_happy_path_returns_empty_object_when_unset() {
         let app = TestApp::new();

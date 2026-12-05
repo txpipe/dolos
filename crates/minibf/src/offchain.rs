@@ -53,7 +53,9 @@ pub const MAX_CONCURRENT_POOL_FETCHES: usize = 64;
 pub const MAX_PENDING_POOL_LOADS: usize = 2 * MAX_CONCURRENT_POOL_FETCHES;
 
 /// A failed fetch is answered from the cache for this long, so a dead host
-/// costs one timeout per window instead of one per page render.
+/// costs one timeout per window instead of one per page render. Past it, list
+/// rows and `/pools/{pool_id}/metadata` still answer the failure while a fetch
+/// on its own task replaces it; other reads fetch again and wait.
 const FAILURE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// How long a single-pool request waits on a running fetch of its body before
@@ -78,8 +80,8 @@ pub const DREP_OFFCHAIN: CacheNamespace = CacheNamespace::immutable("drep-offcha
     .formerly("offchain");
 
 /// Failed DRep fetches, keyed by the content hash and url of their anchor. A
-/// record carries the time of its failure and is ignored after
-/// [`FAILURE_TTL`]; it is kept in both tiers, so a full memory tier does not
+/// record carries the time of its failure, and after [`FAILURE_TTL`] a fetch
+/// replaces it; it is kept in both tiers, so a full memory tier does not
 /// make a dead host fetched again on every request.
 pub const DREP_OFFCHAIN_FAILURES: CacheNamespace =
     CacheNamespace::immutable("drep-offchain-failures", 2).formerly("offchain-failures");
@@ -233,8 +235,8 @@ impl FailureRecord {
         Self { failed_at, error }
     }
 
-    /// Whether it still answers for its location, younger than
-    /// [`FAILURE_TTL`]. One from the future, after a clock change, does not.
+    /// Whether it is younger than [`FAILURE_TTL`], so no fetch replaces it
+    /// yet. One from the future, after a clock change, is not.
     fn fresh(&self, now: SystemTime) -> bool {
         let failed_at = UNIX_EPOCH + Duration::from_secs(self.failed_at);
 
@@ -409,25 +411,34 @@ async fn cached_body<C: CacheStore>(
         .map(|cached| cached.body)
 }
 
-/// Fetches the body of `location` again, on its own task, after a read
-/// answered its expired failure. It joins or starts the body's shared fill,
-/// within the namespace's fill limits, and a new failure replaces the record.
-/// Past the pending fill limit nothing starts, and the next read retries.
-fn refresh_expired<C, F, Fut>(
+/// Starts a fetch of `location`'s body on its own task, after a read answered
+/// its expired failure, unless a fill of the body is under way already.
+/// Nothing waits for it. It runs within the namespace's fill limits, and the
+/// body or a new failure replaces the record. Past the pending fill limit
+/// nothing starts, and the next read retries.
+fn refresh_expired<C, Fut>(
     cache: &C,
     location: MetadataLocation,
     namespaces: MetadataCache,
-    fetch: F,
+    fetch: impl FnOnce() -> Fut,
 ) where
     C: CacheStore,
-    F: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
 {
-    let cache = cache.clone();
+    let start = || fill_body(cache.clone(), location.clone(), namespaces, fetch());
 
-    tokio::spawn(async move {
-        let _ = shared_fill(&cache, &location, namespaces, &fetch).await;
-    });
+    match cache.refill_async(namespaces.bodies, &location.hash, start) {
+        Ok(()) | Err(CacheError::Overloaded) => {}
+        // a bodies namespace that failed to register: the next read misses
+        // and fetches uncached, as `settle` does
+        Err(CacheError::UnknownNamespace(_)) => {
+            let cache = cache.clone();
+            tokio::task::spawn_blocking(move || forget_failure(&cache, &location, namespaces));
+        }
+        Err(error) => {
+            tracing::warn!(url = %location.url, %error, "cannot refresh off-chain metadata")
+        }
+    }
 }
 
 /// The metadata of `anchor` if the cache holds it already, for a
@@ -439,13 +450,13 @@ pub async fn drep_metadata_at_hand<C: CacheStore>(
     ipfs_gateways: &[String],
     anchor: &Anchor,
 ) -> Option<DrepsInnerMetadata> {
-    let gateways = ipfs_gateways.to_vec();
-    let fetch = move |anchor| fetch_anchor_body(anchor, gateways.clone());
+    let fetch = |anchor| fetch_anchor_body(anchor, ipfs_gateways.to_vec());
 
     drep_metadata_at_hand_with(cache, anchor, fetch).await
 }
 
-/// [`drep_metadata_at_hand`] over `fetch`, the request for an anchor's body.
+/// [`drep_metadata_at_hand`] over `fetch`, the request for an anchor's body,
+/// called only to refresh an expired failure.
 pub(crate) async fn drep_metadata_at_hand_with<C, F, Fut>(
     cache: &C,
     anchor: &Anchor,
@@ -453,7 +464,7 @@ pub(crate) async fn drep_metadata_at_hand_with<C, F, Fut>(
 ) -> Option<DrepsInnerMetadata>
 where
     C: CacheStore,
-    F: Fn(Anchor) -> Fut + Send + Sync + 'static,
+    F: FnOnce(Anchor) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
 {
     let location = MetadataLocation::from(anchor);
@@ -470,8 +481,7 @@ where
     .flatten()?;
 
     if expired {
-        let anchor = anchor.clone();
-        refresh_expired(cache, location, DREP_CACHE, move || fetch(anchor.clone()));
+        refresh_expired(cache, location, DREP_CACHE, || fetch(anchor.clone()));
     }
 
     Some(metadata)
@@ -594,7 +604,8 @@ pub async fn pool_metadata_at_hand<C: CacheStore>(
     pool_metadata_at_hand_with(cache, metadata, fetch_pool_body).await
 }
 
-/// [`pool_metadata_at_hand`] over `fetch`, the request for a pool's body.
+/// [`pool_metadata_at_hand`] over `fetch`, the request for a pool's body,
+/// called only to refresh an expired failure.
 pub(crate) async fn pool_metadata_at_hand_with<C, F, Fut>(
     cache: &C,
     metadata: &PoolMetadata,
@@ -602,15 +613,14 @@ pub(crate) async fn pool_metadata_at_hand_with<C, F, Fut>(
 ) -> Option<PoolMetadataLoad>
 where
     C: CacheStore,
-    F: Fn(PoolMetadata) -> Fut + Send + Sync + 'static,
+    F: FnOnce(PoolMetadata) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
 {
     let location = MetadataLocation::from(metadata);
     let cached = read_cached(cache, &location, POOL_CACHE, true).await?;
 
     if cached.expired {
-        let metadata = metadata.clone();
-        refresh_expired(cache, location, POOL_CACHE, move || fetch(metadata.clone()));
+        refresh_expired(cache, location, POOL_CACHE, || fetch(metadata.clone()));
     }
 
     Some(pool_metadata_of(cached.body))
@@ -635,10 +645,10 @@ pub(crate) async fn load_pool_metadata_or_expired_failure<C, F, Fut>(
 ) -> PoolMetadataLoad
 where
     C: CacheStore,
-    F: Fn(PoolMetadata) -> Fut + Clone + Send + Sync + 'static,
+    F: Fn(PoolMetadata) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
 {
-    if let Some(load) = pool_metadata_at_hand_with(cache, metadata, fetch.clone()).await {
+    if let Some(load) = pool_metadata_at_hand_with(cache, metadata, &fetch).await {
         return load;
     }
 
@@ -942,7 +952,14 @@ where
     });
 
     match fetched {
-        Ok(body) => Ok(CacheEntry::new(body, 0)),
+        Ok(body) => {
+            // reads answer an expired failure until its record is gone, so a
+            // body drops it, whether or not the bodies namespace keeps one
+            let forget = move || forget_failure(&cache, &location, namespaces);
+            let _ = tokio::task::spawn_blocking(forget).await;
+
+            Ok(CacheEntry::new(body, 0))
+        }
         Err(failure) => {
             keep_failure(&cache, &location, namespaces, &failure).await;
             Err(FetchFailed {
@@ -991,6 +1008,21 @@ async fn keep_failure_at<C: CacheStore>(
         Ok(()) | Err(CacheError::UnknownNamespace(_)) => {}
         Err(error) => {
             tracing::warn!(url = %location.url, %error, "cannot keep off-chain metadata failure")
+        }
+    }
+}
+
+/// Removes the failure record of `location`. Blocks on the disk tier.
+fn forget_failure<C: CacheStore>(
+    cache: &C,
+    location: &MetadataLocation,
+    namespaces: MetadataCache,
+) {
+    match cache.remove(namespaces.failures, &location.failure_key()) {
+        // a namespace that failed to register, which `register` warned of
+        Ok(()) | Err(CacheError::UnknownNamespace(_)) => {}
+        Err(error) => {
+            tracing::warn!(url = %location.url, %error, "cannot remove off-chain metadata failure")
         }
     }
 }
@@ -1948,6 +1980,150 @@ mod tests {
         .expect("the refresh never replaced the expired failure")
     }
 
+    /// Lets tasks spawned so far run, so a refresh that should not have
+    /// started shows up in its fetch's count.
+    async fn settle_spawned() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// A failure younger than [`FAILURE_TTL`] answers on a list row, the
+    /// single-pool route and a DRep row, and starts no fetch.
+    #[tokio::test]
+    async fn a_fresh_failure_starts_no_refresh() {
+        let cache = memory_cache();
+        let old = Some(connection_error("https://old.invalid"));
+        let (open, calls) = (Arc::new(Semaphore::new(64)), Arc::new(AtomicUsize::new(0)));
+
+        let (metadata, body) = named_pool("FRESH");
+        keep_failure(&cache, &MetadataLocation::from(&metadata), POOL_CACHE, &old).await;
+        let fetch = held(&open, &calls, Ok(body));
+        let listed = pool_metadata_at_hand_with(&cache, &metadata, fetch.clone()).await;
+        assert_eq!(listed.map(shown), Some((None, old.clone())));
+        let routed = load_pool_metadata_or_expired_failure(&cache, &metadata, fetch).await;
+        assert_eq!(shown(routed), (None, old.clone()));
+
+        let body = br#"{"body":"fresh"}"#;
+        let anchor = anchor(body);
+        keep_failure(&cache, &MetadataLocation::from(&anchor), DREP_CACHE, &old).await;
+        let fetch = held(&open, &calls, Ok(body.to_vec()));
+        let row = drep_metadata_at_hand_with(&cache, &anchor, fetch).await;
+        assert_eq!(row.unwrap().error.map(|error| *error), old);
+
+        settle_spawned().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// `fetch`, counting in `built` the fetches it builds.
+    fn counted<T>(
+        built: &Arc<AtomicUsize>,
+        fetch: impl Fn(T) -> BodyFetch,
+    ) -> impl Fn(T) -> BodyFetch {
+        let built = built.clone();
+
+        move |item| {
+            built.fetch_add(1, Ordering::SeqCst);
+            fetch(item)
+        }
+    }
+
+    /// Reads of an expired failure while its refresh runs start no other:
+    /// one fetch is built and run, however many rows read the record.
+    #[tokio::test]
+    async fn reads_of_an_expired_failure_share_one_refresh() {
+        let cache = memory_cache();
+        let old = Some(connection_error("https://old.invalid"));
+        let (gate, calls) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+        let built = Arc::new(AtomicUsize::new(0));
+
+        let (metadata, body) = named_pool("SHARED");
+        let location = MetadataLocation::from(&metadata);
+        keep_failure_at(&cache, &location, POOL_CACHE, &old, expired()).await;
+        let anchor = anchor(br#"{"body":"shared"}"#);
+        let anchored = MetadataLocation::from(&anchor);
+        keep_failure_at(&cache, &anchored, DREP_CACHE, &old, expired()).await;
+
+        for _ in 0..50 {
+            let fetch = counted(&built, held(&gate, &calls, Ok(body.clone())));
+            let row = pool_metadata_at_hand_with(&cache, &metadata, fetch).await;
+            assert_eq!(row.map(shown), Some((None, old.clone())));
+
+            let fetch = counted(&built, held(&gate, &calls, Err(None)));
+            let routed = load_pool_metadata_or_expired_failure(&cache, &metadata, fetch).await;
+            assert_eq!(shown(routed), (None, old.clone()));
+
+            let fetch = counted(&built, held(&gate, &calls, Err(None)));
+            let row = drep_metadata_at_hand_with(&cache, &anchor, fetch).await;
+            assert_eq!(row.unwrap().error.map(|error| *error), old);
+        }
+
+        settle_spawned().await;
+        assert_eq!(built.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        gate.add_permits(Semaphore::MAX_PERMITS / 2);
+    }
+
+    /// A refresh that fetches the body removes the failure record, so no read
+    /// answers the old error again: not with a bodies namespace that keeps
+    /// nothing, not after the bodies are wiped, and not with a bodies
+    /// namespace that failed to register, where the next read fetches
+    /// uncached.
+    #[tokio::test]
+    async fn a_refreshed_body_drops_the_failure_record() {
+        let old = Some(connection_error("https://old.invalid"));
+        let unkept = CacheConfig {
+            admission: [(POOL_OFFCHAIN.name.to_string(), 1)].into(),
+            ..CacheConfig::default()
+        };
+        let unkept = TieredCache::memory(&unkept, QueryLimiter::default());
+        register(&unkept);
+        let wiped = TieredCache::memory(&CacheConfig::default(), QueryLimiter::default());
+        register(&wiped);
+        let unregistered = TieredCache::memory(&CacheConfig::default(), QueryLimiter::default());
+        unregistered.register(POOL_OFFCHAIN_FAILURES).unwrap();
+
+        for (case, cache) in [
+            ("UNKEPT", unkept),
+            ("WIPED", wiped),
+            ("UNREG", unregistered),
+        ] {
+            let (metadata, body) = named_pool(case);
+            let location = MetadataLocation::from(&metadata);
+            keep_failure_at(&cache, &location, POOL_CACHE, &old, expired()).await;
+
+            let (open, calls) = (Arc::new(Semaphore::new(64)), Arc::new(AtomicUsize::new(0)));
+            let fetch = held(&open, &calls, Ok(body));
+            let row = pool_metadata_at_hand_with(&cache, &metadata, fetch.clone()).await;
+            assert_eq!(row.map(shown), Some((None, old.clone())), "{case}");
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache
+                    .get(POOL_OFFCHAIN_FAILURES.name, &location.failure_key())
+                    .is_some()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the refresh never dropped the failure record");
+
+            if case == "WIPED" {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while cache.get(POOL_OFFCHAIN.name, &location.hash).is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the refresh never kept the body");
+                cache.wipe(POOL_OFFCHAIN.name).unwrap();
+            }
+
+            let row = pool_metadata_at_hand_with(&cache, &metadata, fetch.clone()).await;
+            assert!(row.is_none(), "{case}: a read answered after the refresh");
+            let routed = load_pool_metadata_or_expired_failure(&cache, &metadata, fetch).await;
+            assert_eq!(shown(routed), (Some(case.to_string()), None), "{case}");
+        }
+    }
+
     /// A list row answers a pool failure past its TTL at once, flagged for a
     /// refresh, and the refresh replaces the record with a fresh failure; a
     /// read that does not keep expired failures treats the record as a miss.
@@ -1981,6 +2157,7 @@ mod tests {
         gate.add_permits(Semaphore::MAX_PERMITS / 2);
         assert_eq!(refreshed_failure(&cache, &location, POOL_CACHE).await, new);
         assert_eq!(at_hand().await.map(shown), Some((None, new)));
+        settle_spawned().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2031,6 +2208,7 @@ mod tests {
         gate.add_permits(Semaphore::MAX_PERMITS / 2);
         assert_eq!(refreshed_failure(&cache, &location, POOL_CACHE).await, new);
         assert_eq!(shown(call().await), (None, new));
+        settle_spawned().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2077,6 +2255,7 @@ mod tests {
             .expect("the refresh never kept the recovered body");
 
             assert_eq!(shown(call().await), (Some(name.to_string()), None));
+            settle_spawned().await;
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
     }
@@ -2170,6 +2349,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.error.as_deref(), Some(&new));
+        settle_spawned().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2556,6 +2736,16 @@ mod tests {
             hash: Hasher::<256>::hash(POOL_BODY).to_vec().into(),
         };
         let (missing, error) = within(fetch_pool_metadata(&cache, &pool)).await;
+        assert!(missing.is_none());
+        assert_eq!(error.unwrap().code, MetadataError::ConnectionError);
+
+        // `/pools/{pool_id}/metadata`, on a pool with no record
+        let routed = PoolMetadata {
+            url: "http://127.0.0.1:9/routed.json".to_string(),
+            hash: Hasher::<256>::hash(b"routed").to_vec().into(),
+        };
+        let (missing, error) =
+            within(fetch_pool_metadata_or_expired_failure(&cache, &routed)).await;
         assert!(missing.is_none());
         assert_eq!(error.unwrap().code, MetadataError::ConnectionError);
 
