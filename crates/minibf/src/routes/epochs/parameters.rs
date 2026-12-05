@@ -1,4 +1,7 @@
-use axum::extract::{Path, State};
+use axum::{
+    extract::{Path, State},
+    Json,
+};
 use dolos_cardano::model::EpochState;
 use dolos_core::Domain;
 
@@ -6,7 +9,7 @@ use crate::{
     error::Error,
     mapping::{
         epochs::{EpochParametersBody, ParametersModelBuilder},
-        IntegralJson, IntoModel as _,
+        IntoModel as _,
     },
     Facade,
 };
@@ -16,7 +19,7 @@ use super::{current_epoch, load_epoch_state, parse_epoch};
 pub async fn by_number_parameters<D: Domain>(
     State(domain): State<Facade<D>>,
     Path(number): Path<String>,
-) -> Result<IntegralJson<EpochParametersBody>, Error>
+) -> Result<Json<EpochParametersBody>, Error>
 where
     Option<EpochState>: From<D::Entity>,
 {
@@ -34,7 +37,7 @@ where
         nonce: state.nonces.map(|x| x.active.to_string()),
     };
 
-    Ok(model.into_model()?.into_json())
+    Ok(Json(model.into_model()?))
 }
 
 #[cfg(test)]

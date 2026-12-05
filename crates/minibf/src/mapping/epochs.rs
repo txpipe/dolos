@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::mapping::{
     cost_models::{map_cost_models_named, map_cost_models_raw, LedgerOrder},
     protocol_params::protocol_params_model,
-    rational_to_f64, IntegralJson, IntoModel, Rounded,
+    rational_to_f64, IntegralF64, IntoModel, Rounded,
 };
 use blockfrost_openapi::models::epoch_content::EpochContent;
 use dolos_cardano::{model::EpochState, PParamsSet};
@@ -14,8 +14,9 @@ use serde_json::Value;
 
 /// The body of both epoch parameters routes, with its fields in the order
 /// hosted Blockfrost writes them on every network. That is
-/// `EpochParamContent`'s order with `cost_models_raw` moved last, and the
-/// named cost models go out in ledger order (see [`LedgerOrder`]).
+/// `EpochParamContent`'s order with `cost_models_raw` moved last. The named
+/// cost models go out in ledger order (see [`LedgerOrder`]), and the float
+/// fields as [`IntegralF64`], an integer when the value is whole.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 pub struct EpochParametersBody {
@@ -29,10 +30,10 @@ pub struct EpochParametersBody {
     pool_deposit: String,
     e_max: i32,
     n_opt: i32,
-    a0: f64,
-    rho: f64,
-    tau: f64,
-    decentralisation_param: f64,
+    a0: IntegralF64,
+    rho: IntegralF64,
+    tau: IntegralF64,
+    decentralisation_param: IntegralF64,
     extra_entropy: Option<String>,
     protocol_major_ver: i32,
     protocol_minor_ver: i32,
@@ -41,8 +42,8 @@ pub struct EpochParametersBody {
     nonce: String,
     #[serde(serialize_with = "ledger_order")]
     cost_models: Option<BTreeMap<String, Value>>,
-    price_mem: Option<f64>,
-    price_step: Option<f64>,
+    price_mem: Option<IntegralF64>,
+    price_step: Option<IntegralF64>,
     max_tx_ex_mem: Option<String>,
     max_tx_ex_steps: Option<String>,
     max_block_ex_mem: Option<String>,
@@ -52,66 +53,31 @@ pub struct EpochParametersBody {
     max_collateral_inputs: Option<i32>,
     coins_per_utxo_size: Option<String>,
     coins_per_utxo_word: Option<String>,
-    pvt_motion_no_confidence: Option<f64>,
-    pvt_committee_normal: Option<f64>,
-    pvt_committee_no_confidence: Option<f64>,
-    pvt_hard_fork_initiation: Option<f64>,
-    dvt_motion_no_confidence: Option<f64>,
-    dvt_committee_normal: Option<f64>,
-    dvt_committee_no_confidence: Option<f64>,
-    dvt_update_to_constitution: Option<f64>,
-    dvt_hard_fork_initiation: Option<f64>,
-    dvt_p_p_network_group: Option<f64>,
-    dvt_p_p_economic_group: Option<f64>,
-    dvt_p_p_technical_group: Option<f64>,
-    dvt_p_p_gov_group: Option<f64>,
-    dvt_treasury_withdrawal: Option<f64>,
+    pvt_motion_no_confidence: Option<IntegralF64>,
+    pvt_committee_normal: Option<IntegralF64>,
+    pvt_committee_no_confidence: Option<IntegralF64>,
+    pvt_hard_fork_initiation: Option<IntegralF64>,
+    dvt_motion_no_confidence: Option<IntegralF64>,
+    dvt_committee_normal: Option<IntegralF64>,
+    dvt_committee_no_confidence: Option<IntegralF64>,
+    dvt_update_to_constitution: Option<IntegralF64>,
+    dvt_hard_fork_initiation: Option<IntegralF64>,
+    dvt_p_p_network_group: Option<IntegralF64>,
+    dvt_p_p_economic_group: Option<IntegralF64>,
+    dvt_p_p_technical_group: Option<IntegralF64>,
+    dvt_p_p_gov_group: Option<IntegralF64>,
+    dvt_treasury_withdrawal: Option<IntegralF64>,
     committee_min_size: Option<String>,
     committee_max_term_length: Option<String>,
     gov_action_lifetime: Option<String>,
     gov_action_deposit: Option<String>,
     drep_deposit: Option<String>,
     drep_activity: Option<String>,
-    pvtpp_security_group: Option<f64>,
-    pvt_p_p_security_group: Option<f64>,
-    min_fee_ref_script_cost_per_byte: Option<f64>,
+    pvtpp_security_group: Option<IntegralF64>,
+    pvt_p_p_security_group: Option<IntegralF64>,
+    min_fee_ref_script_cost_per_byte: Option<IntegralF64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost_models_raw: Option<Option<BTreeMap<String, Value>>>,
-}
-
-/// Every float field of [`EpochParametersBody`]: Blockfrost writes each one
-/// as an integer when its value is integral.
-const INTEGRAL_FIELDS: &[&str] = &[
-    "a0",
-    "rho",
-    "tau",
-    "decentralisation_param",
-    "price_mem",
-    "price_step",
-    "pvt_motion_no_confidence",
-    "pvt_committee_normal",
-    "pvt_committee_no_confidence",
-    "pvt_hard_fork_initiation",
-    "dvt_motion_no_confidence",
-    "dvt_committee_normal",
-    "dvt_committee_no_confidence",
-    "dvt_update_to_constitution",
-    "dvt_hard_fork_initiation",
-    "dvt_p_p_network_group",
-    "dvt_p_p_economic_group",
-    "dvt_p_p_technical_group",
-    "dvt_p_p_gov_group",
-    "dvt_treasury_withdrawal",
-    "pvtpp_security_group",
-    "pvt_p_p_security_group",
-    "min_fee_ref_script_cost_per_byte",
-];
-
-impl EpochParametersBody {
-    /// The body as served, its integral floats written as integers.
-    pub fn into_json(self) -> IntegralJson<Self> {
-        IntegralJson::new(self, INTEGRAL_FIELDS)
-    }
 }
 
 fn ledger_order<S: Serializer>(
@@ -144,7 +110,7 @@ impl<'a> IntoModel<EpochParametersBody> for ParametersModelBuilder<'a> {
             Rounded,
             EpochParametersBody {
                 epoch: epoch as i32,
-                a0: rational_to_f64::<3>(&genesis.shelley.protocol_params.a0),
+                a0: rational_to_f64::<3>(&genesis.shelley.protocol_params.a0).into(),
                 e_max: genesis.shelley.protocol_params.e_max as i32,
                 max_tx_size: params.max_transaction_size_or_default() as i32,
                 max_block_size: params.max_block_body_size_or_default() as i32,
@@ -161,11 +127,13 @@ impl<'a> IntoModel<EpochParametersBody> for ParametersModelBuilder<'a> {
                 rho: params
                     .rho()
                     .map(|x| rational_to_f64::<3>(&x))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 tau: params
                     .tau()
                     .map(|x| rational_to_f64::<3>(&x))
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 min_pool_cost: params.min_pool_cost_or_default().to_string(),
                 protocol_major_ver: params.protocol_major().unwrap_or_default() as i32,
                 protocol_minor_ver: params.protocol_version_or_default().1 as i32,
@@ -174,7 +142,8 @@ impl<'a> IntoModel<EpochParametersBody> for ParametersModelBuilder<'a> {
                 nonce: nonce.unwrap_or_default(),
                 decentralisation_param: rational_to_f64::<3>(
                     &params.decentralization_constant_or_default(),
-                ),
+                )
+                .into(),
             }
         );
 
@@ -256,7 +225,7 @@ mod tests {
     ];
 
     async fn served(body: EpochParametersBody) -> String {
-        let response = body.into_json().into_response();
+        let response = axum::Json(body).into_response();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8(bytes.to_vec()).unwrap()
     }
@@ -272,10 +241,10 @@ mod tests {
         }
     }
 
-    /// Every float field is written as an integer when integral, and
-    /// [`INTEGRAL_FIELDS`] names nothing the body does not have.
+    /// No number of the body is written with a fraction when it is whole:
+    /// every float field is an [`IntegralF64`].
     #[tokio::test]
-    async fn integral_fields_are_every_float_field() {
+    async fn whole_numbers_are_written_as_integers() {
         let (_, hosted) = HOSTED[0];
         let mut value: Value = serde_json::from_str(hosted).unwrap();
         for field in value.as_object_mut().unwrap().values_mut() {
@@ -285,13 +254,8 @@ mod tests {
         }
         let body: EpochParametersBody = serde_json::from_value(value).unwrap();
         let served: Value = serde_json::from_str(&served(body).await).unwrap();
-        let fields = served.as_object().unwrap();
-
-        for (key, field) in fields {
+        for (key, field) in served.as_object().unwrap() {
             assert!(!field.is_f64(), "{key} is written as {field}");
-        }
-        for key in INTEGRAL_FIELDS {
-            assert!(fields.contains_key(*key), "{key}");
         }
     }
 }
