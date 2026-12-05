@@ -492,6 +492,28 @@ mod tests {
             // never read
             assert_eq!(deps(&consumed).fetches(), 3);
         }
+
+        // the walk passes both blocks itself and answers the same order;
+        // repeated, because a tie between two positions would fall to the
+        // order of a hash map
+        let walk = Pagination::default();
+        for _ in 0..16 {
+            let mut walked = ConsumedOutputs::new(&account, &walk);
+            let mut rows = vec![];
+            for block in [&older, &current] {
+                rows.extend(
+                    find_account_txs_in_block(&domain, &mut walked, &account, &chain, &walk, block)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let actual: Vec<_> = rows
+                .into_iter()
+                .filter(|row| row.tx_hash == spending_hash)
+                .map(|row| row.address)
+                .collect();
+            assert_eq!(actual, expected, "walk, valid={valid}");
+        }
     }
 
     #[tokio::test]
@@ -793,6 +815,53 @@ mod tests {
         .unwrap();
         assert_eq!(rows, expected);
         assert_eq!(super::tests::deps(&unfiltered).fetches(), 5);
+
+        // the consumer the route builds for this request filters the same way
+        let mut routed = ConsumedOutputs::new(&chain.account, &pagination);
+        let routed_rows = find_account_txs_in_block(
+            &domain,
+            &mut routed,
+            &chain.account,
+            &summary,
+            &pagination,
+            &chain.spending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed_rows, expected);
+        let routed = super::tests::deps(&routed);
+        assert_eq!((routed.fetches(), routed.skips()), (3, 2));
+    }
+
+    /// The route walks only `asc` with no `from`; every other shape reads the
+    /// dependency txs in blocks tagged with the account.
+    #[test]
+    fn accounts_by_stake_transactions_walk_only_asc_without_from() {
+        let from = || {
+            Some(crate::pagination::PaginationNumberAndIndex {
+                number: 1,
+                index: None,
+            })
+        };
+        for (order, from, walks) in [
+            (Order::Asc, None, true),
+            (Order::Asc, from(), false),
+            (Order::Desc, None, false),
+            (Order::Desc, from(), false),
+        ] {
+            let pagination = Pagination {
+                order,
+                from,
+                ..Default::default()
+            };
+            let consumed = ConsumedOutputs::new(b"account", &pagination);
+            assert_eq!(
+                matches!(consumed, ConsumedOutputs::Walked(_)),
+                walks,
+                "order={order:?}, from={:?}",
+                pagination.from.is_some()
+            );
+        }
     }
 
     /// Once more than seven in ten of the checked dependency txs turn out to be
