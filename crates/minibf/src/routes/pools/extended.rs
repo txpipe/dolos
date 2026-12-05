@@ -333,6 +333,74 @@ mod tests {
         assert_eq!(started.load(Ordering::SeqCst), rows);
     }
 
+    /// The off-chain metadata of one pool per url, with a ticker naming it.
+    fn named_pools(names: &[&str]) -> Vec<(PoolMetadata, Vec<u8>)> {
+        names
+            .iter()
+            .map(|name| {
+                let body = format!(
+                    r#"{{"name":"{name}","description":"","ticker":"{name}","homepage":""}}"#
+                )
+                .into_bytes();
+                let metadata = PoolMetadata {
+                    url: format!("https://example.invalid/{name}.json"),
+                    hash: Hasher::<256>::hash(&body).to_vec().into(),
+                };
+                (metadata, body)
+            })
+            .collect()
+    }
+
+    /// Each row of a page gets its own pool's metadata, whatever rows before
+    /// it have none on chain or miss the cache too.
+    #[tokio::test]
+    async fn each_extended_row_gets_its_own_pools_metadata() {
+        use crate::offchain::{load_pool_metadata, OnOverload};
+
+        let pools = named_pools(&["AAA", "BBB"]);
+        let app = TestApp::new();
+        let cache = app.facade().inner.cache().clone();
+        let serve = |url: &str| {
+            let (_, body) = pools.iter().find(|(m, _)| m.url == url).unwrap();
+            let body = body.clone();
+            move |_| {
+                let body = body.clone();
+                async move { Ok(body) }
+            }
+        };
+        let ticker = |row: &PoolMetadataLoad| row.0.as_ref().map(|m| m.ticker.clone());
+
+        let onchain = [None, Some(&pools[1].0)];
+        let page = page_pool_metadata_with(
+            &cache,
+            &onchain,
+            |metadata| {
+                let fetch = serve(&metadata.url);
+                load_pool_metadata(&cache, metadata, OnOverload::Unfetched, fetch)
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(page.len(), 2);
+        assert!(page[0].0.is_none() && page[0].1.is_none());
+        assert_eq!(ticker(&page[1]).as_deref(), Some("BBB"));
+
+        dolos_core::CacheStore::wipe(&cache, crate::offchain::POOL_OFFCHAIN.name).unwrap();
+        let onchain = [Some(&pools[0].0), Some(&pools[1].0)];
+        let page = page_pool_metadata_with(
+            &cache,
+            &onchain,
+            |metadata| {
+                let fetch = serve(&metadata.url);
+                load_pool_metadata(&cache, metadata, OnOverload::Unfetched, fetch)
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(ticker(&page[0]).as_deref(), Some("AAA"));
+        assert_eq!(ticker(&page[1]).as_deref(), Some("BBB"));
+    }
+
     #[tokio::test]
     async fn an_extended_row_carries_the_error_of_a_failed_fetch() {
         let failed = PoolMetadata {
