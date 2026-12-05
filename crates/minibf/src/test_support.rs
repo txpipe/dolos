@@ -1462,7 +1462,8 @@ pub fn byron_app(blocks: Vec<dolos_core::BlockBody>) -> TestApp {
 /// its payment credential and of the synthetic asset are spent in a later
 /// block and in the same block, by valid txs and through the collateral and
 /// collateral return of phase-2-invalid ones. One block is tagged with the
-/// payment credential alone, through an enterprise address sharing it.
+/// payment credential alone, through an enterprise address sharing it, and
+/// one holds all three keys only in a collateral return.
 pub mod spending_chain {
     use std::{
         collections::{BTreeMap, HashMap},
@@ -1589,7 +1590,7 @@ pub mod spending_chain {
         pub payment: Vec<u8>,
         /// The synthetic chain's asset.
         pub subject: Vec<u8>,
-        pub heights: [u64; 4],
+        pub heights: [u64; 6],
         /// The third block, which spends outputs of the first two and its own.
         pub spending: RawBlock,
         /// The tx of the second block, which only the enterprise address tags.
@@ -1604,7 +1605,7 @@ pub mod spending_chain {
             let subject = hex::decode(&app.vectors().asset_unit).unwrap();
             let tip = app.tip_height().await;
             let tip_slot = domain.get_tip_slot().unwrap();
-            let heights = [tip + 1, tip + 2, tip + 3, tip + 4];
+            let heights = [tip + 1, tip + 2, tip + 3, tip + 4, tip + 5, tip + 6];
             let slot = |n: u64| -> BlockSlot { tip_slot + 1_000 * n };
 
             let owned = stake_address_accounts::base(&stake_address_accounts::other(), 0xe0);
@@ -1688,7 +1689,43 @@ pub mod spending_chain {
                 None,
             );
 
-            archive_indexed(&*domain, &[&first, &second, &spending, &fourth]);
+            // the fifth block holds the keys only in an invalid tx's
+            // collateral return, so its tags rest on that output alone
+            let mut bounced = tx_body(vec![output(&foreign, None)]);
+            bounced.collateral = NonEmptySet::from_vec(vec![input([0xfd; 32].into(), 0)]);
+            bounced.collateral_return = Some(output(&owned, with_subject));
+            let bounced_hash = bounced.compute_hash();
+            let (_, fifth) = make_conway_block_with_txs_at(
+                slot(5),
+                heights[4],
+                None,
+                vec![(bounced, false)],
+                None,
+            );
+
+            // the sixth spends an output holding the asset in its own block,
+            // and that collateral return through an invalid tx's collateral
+            let held = tx_body(vec![output(&foreign, with_subject)]);
+            let held_hash = held.compute_hash();
+            let mut swept = tx_body(vec![output(&foreign, None)]);
+            swept.inputs = vec![input(held_hash, 0)].into();
+            let swept_hash = swept.compute_hash();
+            let mut forfeit = tx_body(vec![output(&foreign, None)]);
+            forfeit.collateral = NonEmptySet::from_vec(vec![input(bounced_hash, 1)]);
+            forfeit.collateral_return = Some(output(&foreign, None));
+            let forfeit_hash = forfeit.compute_hash();
+            let (_, sixth) = make_conway_block_with_txs_at(
+                slot(6),
+                heights[5],
+                None,
+                vec![(held, true), (swept, true), (forfeit, false)],
+                None,
+            );
+
+            archive_indexed(
+                &*domain,
+                &[&first, &second, &spending, &fourth, &fifth, &sixth],
+            );
 
             let payment = match Address::from_bytes(&owned).unwrap() {
                 Address::Shelley(shelley) => shelley.payment().to_vec(),
@@ -1704,6 +1741,10 @@ pub mod spending_chain {
                 ("later", later_hash),
                 ("drain", drain_hash),
                 ("enterprise_only", enterprise_only_hash),
+                ("bounced", bounced_hash),
+                ("held", held_hash),
+                ("swept", swept_hash),
+                ("forfeit", forfeit_hash),
             ]
             .into_iter()
             .map(|(name, hash)| (name, hash.to_string()))
@@ -1754,7 +1795,7 @@ pub mod spending_chain {
         /// txs; every one ends at a height the chain holds, since a range
         /// open at the top ends at the state's tip, below these blocks.
         pub fn bounds(&self) -> [(Option<Bound>, Bound); 8] {
-            let [first, _, third, last] = self.heights;
+            let [first, _, third, .., last] = self.heights;
             [
                 (None, (last, None)),
                 (None, (third, Some(1))),

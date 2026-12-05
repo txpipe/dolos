@@ -150,7 +150,16 @@ mod tests {
         let cases = [
             (
                 chain.address_bech32(),
-                vec!["paid", "same_block", "spend", "fail", "later", "drain"],
+                vec![
+                    "paid",
+                    "same_block",
+                    "spend",
+                    "fail",
+                    "later",
+                    "drain",
+                    "bounced",
+                    "forfeit",
+                ],
             ),
             (
                 chain.payment_bech32(),
@@ -164,6 +173,8 @@ mod tests {
                     "later",
                     "drain",
                     "enterprise_only",
+                    "bounced",
+                    "forfeit",
                 ],
             ),
         ];

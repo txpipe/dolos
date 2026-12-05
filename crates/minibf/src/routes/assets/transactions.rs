@@ -155,10 +155,10 @@ mod tests {
         let [first, .., last] = chain.heights;
         let (_, query) = SpendingChain::pagination(Order::Asc, Some((first, None)), (last, None));
         let rows: Vec<AssetTransactionsInner> = chain.rows(&path, &query).await;
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 9);
         assert_eq!(
             chain.names(rows.iter().map(|row| &row.tx_hash)),
-            ["paid", "refunded", "spend", "fail", "drain"]
+            ["paid", "refunded", "spend", "fail", "drain", "bounced", "held", "swept", "forfeit"]
         );
     }
 
