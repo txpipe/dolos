@@ -220,6 +220,12 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
 
     fn remove(&self, namespace: &str, key: &[u8]) -> Result<(), CacheError>;
 
+    /// Keeps `entry` under `key` in place of what either tier holds there, as
+    /// a fill would keep it: a fresh entry is overwritten too, which no fill
+    /// does. Blocks on the disk write, so async code calls it from a blocking
+    /// task.
+    fn replace(&self, namespace: &str, key: &[u8], entry: CacheEntry) -> Result<(), CacheError>;
+
     fn wipe(&self, namespace: &str) -> Result<(), CacheError>;
 
     fn stats(&self) -> Result<CacheStats, CacheError>;
@@ -984,6 +990,20 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
         if self.uses_disk(&ns.spec) {
             self.inner.disk.remove(ns.spec.name, key)?;
         }
+
+        Ok(())
+    }
+
+    fn replace(&self, namespace: &str, key: &[u8], entry: CacheEntry) -> Result<(), CacheError> {
+        let ns = self.namespace(namespace)?;
+        let key = Bytes::copy_from_slice(key);
+
+        // an entry the disk tier does not admit still drops the one it holds
+        if self.uses_disk(&ns.spec) && !self.admits(&ns.spec, &entry) {
+            self.inner.disk.remove(ns.spec.name, &key)?;
+        }
+
+        self.store(&ns, key, entry);
 
         Ok(())
     }
@@ -1851,6 +1871,34 @@ mod tests {
             .unwrap();
         wait_for_fill(&cache, "slow", b"key").await;
         assert_eq!(cache.get("slow", b"key").unwrap(), "extended");
+    }
+
+    /// A replace overwrites a fresh entry in memory and on disk, and one the
+    /// disk tier does not admit drops the entry the disk held.
+    #[tokio::test]
+    async fn a_replace_overwrites_what_both_tiers_hold() {
+        let cache = registered(recording(&CacheConfig::default()), SLOW.with_admission(5));
+
+        let value = cache.get_or_fill("slow", b"key", || entry("v1", 5));
+        assert_eq!(value.await.unwrap(), "v1");
+
+        cache
+            .replace("slow", b"key", CacheEntry::new("v2", 5))
+            .unwrap();
+        assert_eq!(cache.get("slow", b"key").unwrap(), "v2");
+        let on_disk = cache.disk().get("slow", b"key").unwrap().unwrap();
+        assert_eq!(on_disk.value, "v2");
+
+        cache
+            .replace("slow", b"key", CacheEntry::new("cheap", 1))
+            .unwrap();
+        assert_eq!(cache.get("slow", b"key"), None);
+        assert!(cache.disk().get("slow", b"key").unwrap().is_none());
+
+        assert!(matches!(
+            cache.replace("unknown", b"key", CacheEntry::new("v3", 5)),
+            Err(CacheError::UnknownNamespace(_))
+        ));
     }
 
     #[tokio::test]

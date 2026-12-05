@@ -28,7 +28,7 @@ async fn fetch_pool_metadata_with_error<C: dolos_core::CacheStore>(
     else {
         return (None, None);
     };
-    crate::offchain::fetch_pool_metadata(cache, metadata).await
+    crate::offchain::fetch_pool_metadata_or_expired_failure(cache, metadata).await
 }
 
 pub async fn by_id_metadata<D: Domain>(

@@ -21,7 +21,7 @@ use serde::Deserialize;
 use crate::{
     error::Error,
     mapping::governance::dreps::{drep_amount, drep_is_expired, drep_is_retired, drep_list_item},
-    offchain::{cached_drep_metadata, fetch_listed_drep_metadata, settle_within, unfetched},
+    offchain::{drep_metadata_at_hand, fetch_listed_drep_metadata, settle_within, unfetched},
     pagination::{Order, Pagination, PaginationParameters},
     scan::{EntityScan, ENTITY_CHUNK},
     Facade,
@@ -46,9 +46,10 @@ const MAX_CONCURRENT_METADATA_FETCHES: usize = 8;
 const PAGE_METADATA_DEADLINE: Duration = Duration::from_secs(3);
 
 /// The metadata of each anchor of a page, in page order. What `cached` holds
-/// is answered up front, outside the fetch slots: only the misses go to
-/// `load`, through [`settle_within`], so slow hosts early in the page never
-/// keep a later row that is already at hand from going out.
+/// is answered up front, outside the fetch slots, an expired failure included
+/// while a fetch behind the page replaces it: only the misses go to `load`,
+/// through [`settle_within`], so slow hosts early in the page never keep a
+/// later row that is already at hand from going out.
 async fn page_metadata<'a, C, L>(
     anchors: &'a [Anchor],
     cached: impl Fn(&'a Anchor) -> C,
@@ -390,7 +391,7 @@ where
 
     let metadata = page_metadata(
         &anchors,
-        |anchor| cached_drep_metadata(cache, anchor),
+        |anchor| drep_metadata_at_hand(cache, &gateways, anchor),
         |anchor| fetch_listed_drep_metadata(cache, &gateways, anchor),
         PAGE_METADATA_DEADLINE,
     )
@@ -476,6 +477,80 @@ mod tests {
 
         assert_eq!(fetched, expected);
         assert_eq!(metadata.last(), Some(&held(&anchors[anchors.len() - 1])));
+    }
+
+    /// A page answers a DRep whose failure expired at once, while a fetch
+    /// held behind the page refreshes it.
+    #[tokio::test]
+    async fn page_metadata_answers_an_expired_failure_without_waiting_on_its_refresh() {
+        use crate::offchain::{cache_expired_drep_failure, drep_metadata_at_hand_with};
+        use blockfrost_openapi::models::{
+            dreps_inner_metadata_error::Code, DrepsInnerMetadataError,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::sync::Semaphore;
+
+        let anchor = Anchor {
+            url: "https://example.invalid/expired".to_string(),
+            content_hash: Hasher::<256>::hash(b"expired"),
+        };
+        let app = TestApp::new();
+        let cache = app.facade().inner.cache().clone();
+        let old = DrepsInnerMetadataError::new(Code::ConnectionError, "old".to_string());
+        let new = DrepsInnerMetadataError::new(Code::ConnectionError, "new".to_string());
+        cache_expired_drep_failure(&cache, &anchor, old.clone()).await;
+
+        let gate = Arc::new(Semaphore::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh = {
+            let (gate, refreshes, new) = (gate.clone(), refreshes.clone(), new.clone());
+            move |_| {
+                let (gate, refreshes, new) = (gate.clone(), refreshes.clone(), new.clone());
+                async move {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.acquire().await;
+                    Err(Some(new))
+                }
+            }
+        };
+        let page = |anchors| {
+            page_metadata(
+                anchors,
+                |anchor| drep_metadata_at_hand_with(&cache, anchor, refresh.clone()),
+                |_| futures::future::pending(),
+                PAGE_METADATA_DEADLINE,
+            )
+        };
+
+        let anchors = [anchor];
+        let metadata = tokio::time::timeout(Duration::from_secs(1), page(&anchors))
+            .await
+            .expect("the page waited on the refresh of an expired failure");
+        assert_eq!(metadata[0].error.as_deref(), Some(&old));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while refreshes.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the page started no refresh of the expired failure");
+
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let metadata = page(&anchors).await;
+                if metadata[0].error.as_deref() == Some(&new) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh never replaced the expired failure");
     }
 
     /// The list and `/governance/dreps/{drep_id}/metadata` fetch through the
