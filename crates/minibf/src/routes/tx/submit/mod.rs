@@ -150,10 +150,7 @@ mod tests {
         let (status, headers, body) = submit(&app, Some("application/cbor"), tx).await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers[header::CONTENT_TYPE],
-            "application/json; charset=utf-8"
-        );
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
 
         let hash = body.as_str().expect("a JSON string");
         assert_eq!(hash.len(), 64);

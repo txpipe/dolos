@@ -1,17 +1,125 @@
+use std::collections::BTreeMap;
+
 use crate::mapping::{
     cost_models::{map_cost_models_named, map_cost_models_raw, LedgerOrder},
-    integral_json,
     protocol_params::protocol_params_model,
-    rational_to_f64, IntoModel, Rounded,
+    rational_to_f64, IntegralJson, IntoModel, Rounded,
 };
-use axum::{http::StatusCode, Json};
-use blockfrost_openapi::models::{
-    epoch_content::EpochContent, epoch_param_content::EpochParamContent,
-};
+use blockfrost_openapi::models::epoch_content::EpochContent;
 use dolos_cardano::{model::EpochState, PParamsSet};
 use dolos_core::{cbor, Genesis};
 use pallas::ledger::primitives::Epoch;
-use serde::{ser::SerializeMap as _, Serialize, Serializer};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
+
+/// The body of both epoch parameters routes, with its fields in the order
+/// hosted Blockfrost writes them on every network. That is
+/// `EpochParamContent`'s order with `cost_models_raw` moved last, and the
+/// named cost models go out in ledger order (see [`LedgerOrder`]).
+#[derive(Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+pub struct EpochParametersBody {
+    epoch: i32,
+    min_fee_a: i32,
+    min_fee_b: i32,
+    max_block_size: i32,
+    max_tx_size: i32,
+    max_block_header_size: i32,
+    key_deposit: String,
+    pool_deposit: String,
+    e_max: i32,
+    n_opt: i32,
+    a0: f64,
+    rho: f64,
+    tau: f64,
+    decentralisation_param: f64,
+    extra_entropy: Option<String>,
+    protocol_major_ver: i32,
+    protocol_minor_ver: i32,
+    min_utxo: String,
+    min_pool_cost: String,
+    nonce: String,
+    #[serde(serialize_with = "ledger_order")]
+    cost_models: Option<BTreeMap<String, Value>>,
+    price_mem: Option<f64>,
+    price_step: Option<f64>,
+    max_tx_ex_mem: Option<String>,
+    max_tx_ex_steps: Option<String>,
+    max_block_ex_mem: Option<String>,
+    max_block_ex_steps: Option<String>,
+    max_val_size: Option<String>,
+    collateral_percent: Option<i32>,
+    max_collateral_inputs: Option<i32>,
+    coins_per_utxo_size: Option<String>,
+    coins_per_utxo_word: Option<String>,
+    pvt_motion_no_confidence: Option<f64>,
+    pvt_committee_normal: Option<f64>,
+    pvt_committee_no_confidence: Option<f64>,
+    pvt_hard_fork_initiation: Option<f64>,
+    dvt_motion_no_confidence: Option<f64>,
+    dvt_committee_normal: Option<f64>,
+    dvt_committee_no_confidence: Option<f64>,
+    dvt_update_to_constitution: Option<f64>,
+    dvt_hard_fork_initiation: Option<f64>,
+    dvt_p_p_network_group: Option<f64>,
+    dvt_p_p_economic_group: Option<f64>,
+    dvt_p_p_technical_group: Option<f64>,
+    dvt_p_p_gov_group: Option<f64>,
+    dvt_treasury_withdrawal: Option<f64>,
+    committee_min_size: Option<String>,
+    committee_max_term_length: Option<String>,
+    gov_action_lifetime: Option<String>,
+    gov_action_deposit: Option<String>,
+    drep_deposit: Option<String>,
+    drep_activity: Option<String>,
+    pvtpp_security_group: Option<f64>,
+    pvt_p_p_security_group: Option<f64>,
+    min_fee_ref_script_cost_per_byte: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost_models_raw: Option<Option<BTreeMap<String, Value>>>,
+}
+
+/// Every float field of [`EpochParametersBody`]: Blockfrost writes each one
+/// as an integer when its value is integral.
+const INTEGRAL_FIELDS: &[&str] = &[
+    "a0",
+    "rho",
+    "tau",
+    "decentralisation_param",
+    "price_mem",
+    "price_step",
+    "pvt_motion_no_confidence",
+    "pvt_committee_normal",
+    "pvt_committee_no_confidence",
+    "pvt_hard_fork_initiation",
+    "dvt_motion_no_confidence",
+    "dvt_committee_normal",
+    "dvt_committee_no_confidence",
+    "dvt_update_to_constitution",
+    "dvt_hard_fork_initiation",
+    "dvt_p_p_network_group",
+    "dvt_p_p_economic_group",
+    "dvt_p_p_technical_group",
+    "dvt_p_p_gov_group",
+    "dvt_treasury_withdrawal",
+    "pvtpp_security_group",
+    "pvt_p_p_security_group",
+    "min_fee_ref_script_cost_per_byte",
+];
+
+impl EpochParametersBody {
+    /// The body as served, its integral floats written as integers.
+    pub fn into_json(self) -> IntegralJson<Self> {
+        IntegralJson::new(self, INTEGRAL_FIELDS)
+    }
+}
+
+fn ledger_order<S: Serializer>(
+    models: &Option<BTreeMap<String, Value>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    models.as_ref().map(LedgerOrder).serialize(serializer)
+}
 
 pub struct ParametersModelBuilder<'a> {
     pub epoch: Epoch,
@@ -20,10 +128,10 @@ pub struct ParametersModelBuilder<'a> {
     pub nonce: Option<String>,
 }
 
-impl<'a> IntoModel<EpochParamContent> for ParametersModelBuilder<'a> {
+impl<'a> IntoModel<EpochParametersBody> for ParametersModelBuilder<'a> {
     type SortKey = ();
 
-    fn into_model(self) -> Result<EpochParamContent, axum::http::StatusCode> {
+    fn into_model(self) -> Result<EpochParametersBody, axum::http::StatusCode> {
         let Self {
             genesis,
             epoch,
@@ -34,7 +142,7 @@ impl<'a> IntoModel<EpochParamContent> for ParametersModelBuilder<'a> {
         let out = protocol_params_model!(
             params,
             Rounded,
-            EpochParamContent {
+            EpochParametersBody {
                 epoch: epoch as i32,
                 a0: rational_to_f64::<3>(&genesis.shelley.protocol_params.a0),
                 e_max: genesis.shelley.protocol_params.e_max as i32,
@@ -71,104 +179,6 @@ impl<'a> IntoModel<EpochParamContent> for ParametersModelBuilder<'a> {
         );
 
         Ok(out)
-    }
-}
-
-/// The top-level keys of an epoch parameters body, in the order hosted
-/// Blockfrost writes them on every network: `EpochParamContent`'s field
-/// order, but with `cost_models_raw` last.
-const HOSTED_KEY_ORDER: [&str; 56] = [
-    "epoch",
-    "min_fee_a",
-    "min_fee_b",
-    "max_block_size",
-    "max_tx_size",
-    "max_block_header_size",
-    "key_deposit",
-    "pool_deposit",
-    "e_max",
-    "n_opt",
-    "a0",
-    "rho",
-    "tau",
-    "decentralisation_param",
-    "extra_entropy",
-    "protocol_major_ver",
-    "protocol_minor_ver",
-    "min_utxo",
-    "min_pool_cost",
-    "nonce",
-    "cost_models",
-    "price_mem",
-    "price_step",
-    "max_tx_ex_mem",
-    "max_tx_ex_steps",
-    "max_block_ex_mem",
-    "max_block_ex_steps",
-    "max_val_size",
-    "collateral_percent",
-    "max_collateral_inputs",
-    "coins_per_utxo_size",
-    "coins_per_utxo_word",
-    "pvt_motion_no_confidence",
-    "pvt_committee_normal",
-    "pvt_committee_no_confidence",
-    "pvt_hard_fork_initiation",
-    "dvt_motion_no_confidence",
-    "dvt_committee_normal",
-    "dvt_committee_no_confidence",
-    "dvt_update_to_constitution",
-    "dvt_hard_fork_initiation",
-    "dvt_p_p_network_group",
-    "dvt_p_p_economic_group",
-    "dvt_p_p_technical_group",
-    "dvt_p_p_gov_group",
-    "dvt_treasury_withdrawal",
-    "committee_min_size",
-    "committee_max_term_length",
-    "gov_action_lifetime",
-    "gov_action_deposit",
-    "drep_deposit",
-    "drep_activity",
-    "pvtpp_security_group",
-    "pvt_p_p_security_group",
-    "min_fee_ref_script_cost_per_byte",
-    "cost_models_raw",
-];
-
-/// The body of both epoch parameters routes: [`integral_json`]'s, with the
-/// top-level keys in [`HOSTED_KEY_ORDER`] and the named cost models in ledger
-/// order (see [`LedgerOrder`]). A key outside the table goes last.
-pub struct ParametersJson(serde_json::Value);
-
-impl ParametersJson {
-    pub fn new(model: EpochParamContent) -> Result<Json<Self>, StatusCode> {
-        let Json(value) = integral_json(model)?;
-        Ok(Json(Self(value)))
-    }
-}
-
-impl Serialize for ParametersJson {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Some(fields) = self.0.as_object() else {
-            return self.0.serialize(serializer);
-        };
-
-        let known = HOSTED_KEY_ORDER
-            .iter()
-            .filter_map(|key| fields.get_key_value(*key));
-        let unknown = fields
-            .iter()
-            .filter(|(key, _)| !HOSTED_KEY_ORDER.contains(&key.as_str()));
-
-        let mut map = serializer.serialize_map(Some(fields.len()))?;
-        for (key, value) in known.chain(unknown) {
-            match key.as_str() {
-                "cost_models" => map.serialize_entry(key, &LedgerOrder(value))?,
-                _ => map.serialize_entry(key, value)?,
-            }
-        }
-        map.end()
     }
 }
 
@@ -223,32 +233,65 @@ impl IntoModel<EpochContent> for EpochContentModelBuilder {
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse as _;
+    use http_body_util::BodyExt as _;
+
     use super::*;
 
-    /// A field Blockfrost adds to the model would go out last, after the
-    /// table's keys, until the table names its place.
-    #[test]
-    fn hosted_key_order_names_every_field_of_the_model() {
-        let hosted = include_str!("../../testdata/blockfrost-epoch-parameters/mainnet-671.json");
-        let model: EpochParamContent = serde_json::from_str(hosted).unwrap();
-        let Json(value) = integral_json(model).unwrap();
+    /// Hosted Blockfrost's whole `/epochs/{number}/parameters` body on each
+    /// network, as it sent it.
+    const HOSTED: [(&str, &str); 3] = [
+        (
+            "mainnet",
+            include_str!("../../testdata/blockfrost-epoch-parameters/mainnet-671.json"),
+        ),
+        (
+            "preprod",
+            include_str!("../../testdata/blockfrost-epoch-parameters/preprod-329.json"),
+        ),
+        (
+            "preview",
+            include_str!("../../testdata/blockfrost-epoch-parameters/preview-1502.json"),
+        ),
+    ];
 
-        let mut fields: Vec<&str> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(|k| k.as_str())
-            .collect();
-        let mut table = HOSTED_KEY_ORDER.to_vec();
-        fields.sort_unstable();
-        table.sort_unstable();
-        assert_eq!(fields, table);
+    async fn served(body: EpochParametersBody) -> String {
+        let response = body.into_json().into_response();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
     }
 
-    #[test]
-    fn parameters_json_writes_a_key_outside_the_table_last() {
-        let value = serde_json::json!({"zz_new": 1, "a0": 0.3, "epoch": 5, "aa_new": 2});
-        let body = serde_json::to_string(&ParametersJson(value)).unwrap();
-        assert_eq!(body, r#"{"epoch":5,"a0":0.3,"aa_new":2,"zz_new":1}"#);
+    /// Each hosted body, read into the body type and served again, comes
+    /// back byte for byte: key order, integral floats, nulls and the named
+    /// cost models' order.
+    #[tokio::test]
+    async fn hosted_bodies_are_served_byte_for_byte() {
+        for (network, hosted) in HOSTED {
+            let body: EpochParametersBody = serde_json::from_str(hosted).unwrap();
+            assert_eq!(served(body).await, hosted, "{network}");
+        }
+    }
+
+    /// Every float field is written as an integer when integral, and
+    /// [`INTEGRAL_FIELDS`] names nothing the body does not have.
+    #[tokio::test]
+    async fn integral_fields_are_every_float_field() {
+        let (_, hosted) = HOSTED[0];
+        let mut value: Value = serde_json::from_str(hosted).unwrap();
+        for field in value.as_object_mut().unwrap().values_mut() {
+            if field.is_number() {
+                *field = 1.into();
+            }
+        }
+        let body: EpochParametersBody = serde_json::from_value(value).unwrap();
+        let served: Value = serde_json::from_str(&served(body).await).unwrap();
+        let fields = served.as_object().unwrap();
+
+        for (key, field) in fields {
+            assert!(!field.is_f64(), "{key} is written as {field}");
+        }
+        for key in INTEGRAL_FIELDS {
+            assert!(fields.contains_key(*key), "{key}");
+        }
     }
 }

@@ -82,7 +82,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers.get(header::CONTENT_TYPE).map(|x| x.as_bytes()),
-            Some(b"application/json; charset=utf-8".as_slice())
+            Some(b"application/json".as_slice())
         );
 
         let item: ScriptJson = serde_json::from_slice(&bytes).expect("failed to parse script json");

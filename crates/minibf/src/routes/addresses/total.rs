@@ -149,10 +149,7 @@ mod tests {
         assert_serde_bytes(&item, &bytes);
 
         assert_eq!(item.address, address);
-        assert_eq!(
-            headers[header::CONTENT_TYPE],
-            "application/json; charset=utf-8"
-        );
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
         assert_total_sums(&app, &item);
     }
 
