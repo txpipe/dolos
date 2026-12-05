@@ -351,7 +351,7 @@ mod tests {
     use blockfrost_openapi::models::{pool::Pool, pool_list_extended_inner::PoolListExtendedInner};
     use dolos_cardano::{
         model::{DRepDelegation, EpochValue, PoolDelegation, Stake},
-        PoolKey,
+        AccountKey, PoolKey,
     };
     use dolos_core::{FixedNamespace as _, StateWriter as _};
     use dolos_testing::faults::TestFault;
@@ -750,6 +750,46 @@ mod tests {
             assert_eq!(row.live_stake, expected.stake.to_string());
             assert_eq!(row.live_saturation, saturation(&app, expected.stake));
         }
+    }
+
+    /// `live_pledge` is still read from the owners' accounts, beside the
+    /// cached live stake: an owner delegating to its own pool counts in both.
+    #[tokio::test]
+    async fn a_pool_body_reports_its_owners_live_pledge() {
+        let app = TestApp::new();
+        let facade = app.facade();
+        let operator = crate::routes::pools::testing::vector_pool(&app);
+
+        let pool = facade
+            .read_cardano_entity::<PoolState>(&PoolKey(operator))
+            .unwrap()
+            .expect("pool state");
+        let owner = *pool
+            .snapshot
+            .live()
+            .expect("live snapshot")
+            .params
+            .pool_owners
+            .first()
+            .expect("a pool owner");
+
+        let mut owned = account(0, 7_000_000, PoolDelegation::Pool(operator), Some(1), None);
+        owned.credential = StakeCredential::AddrKeyhash(owner);
+
+        let writer = facade.state().start_writer().expect("state writer");
+        writer
+            .write_entity_typed(&AccountKey::from(&owned.credential), &owned)
+            .unwrap();
+        writer.commit().unwrap();
+
+        let (live, _, _) = scanned(&app);
+        let id = crate::mapping::bech32_pool(operator).unwrap();
+        let served: Pool = get(&app, &format!("/pools/{id}")).await;
+
+        assert_eq!(served.live_pledge, owned.live_stake().to_string());
+        assert!(owned.live_stake() > 0);
+        assert_eq!(served.live_stake, live[&operator].stake.to_string());
+        assert!(live[&operator].stake >= owned.live_stake());
     }
 
     #[tokio::test]
