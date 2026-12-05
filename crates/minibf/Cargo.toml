@@ -39,3 +39,4 @@ opentelemetry.workspace = true
 [dev-dependencies]
 dolos-testing = { path = "../testing" }
 http-body-util = "0.1.2"
+tokio = { workspace = true, features = ["test-util"] }

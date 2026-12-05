@@ -12,15 +12,16 @@
 use std::{
     collections::HashMap,
     future::Future,
+    pin::pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak,
     },
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
-use futures_util::future::{BoxFuture, FutureExt as _, Shared};
+use futures_util::future::{select, BoxFuture, Either, FutureExt as _, Shared};
 use opentelemetry::{
     global,
     metrics::{Counter, Histogram, ObservableGauge},
@@ -29,7 +30,7 @@ use opentelemetry::{
 use thiserror::Error;
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, Semaphore},
+    sync::{oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore},
 };
 
 use crate::{builtin::MemoryCacheTier, config::CacheConfig, telemetry, QueryLimiter};
@@ -54,7 +55,9 @@ pub enum Validity {
 /// Bounds on a namespace's async fills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FillLimits {
-    /// Fills running at once.
+    /// Fills running at once. Requests that owe their client the fill
+    /// ([`CacheStore::get_or_fill_now`]) have as many permits again of their
+    /// own, so they never queue behind other fills.
     pub concurrent: usize,
     /// Fills under way, those waiting to run included. A miss past this
     /// starts nothing and gets [`CacheError::Overloaded`].
@@ -71,6 +74,9 @@ pub struct CacheNamespace {
     /// The least cost an entry must have to be kept.
     pub admission: Cost,
     pub fill_limits: Option<FillLimits>,
+    /// The name the namespace had before a rename. A configured admission
+    /// threshold under it still applies, with a warning to rename it.
+    pub formerly: Option<&'static str>,
 }
 
 impl CacheNamespace {
@@ -81,6 +87,7 @@ impl CacheNamespace {
             validity: Validity::Immutable,
             admission: 0,
             fill_limits: None,
+            formerly: None,
         }
     }
 
@@ -91,6 +98,7 @@ impl CacheNamespace {
             validity: Validity::TipScoped { ttl },
             admission: 0,
             fill_limits: None,
+            formerly: None,
         }
     }
 
@@ -104,6 +112,11 @@ impl CacheNamespace {
             concurrent,
             pending,
         });
+        self
+    }
+
+    pub const fn formerly(mut self, name: &'static str) -> Self {
+        self.formerly = Some(name);
         self
     }
 
@@ -253,11 +266,31 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
         Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
         E: Into<FillError> + 'static;
 
+    /// [`get_or_fill_async`](Self::get_or_fill_async) for a request that owes
+    /// its client the fill: it never queues behind other fills. A miss joins
+    /// the fill of `key` under way, moving it onto an immediate permit if it
+    /// still waits for one, and waits at most `join_within` once that fill
+    /// runs. Otherwise, or past that, `fill` becomes the key's fill, on its own
+    /// task under an immediate permit, counted as pending but never refused by
+    /// the pending limit. A stale entry counts as a miss.
+    async fn get_or_fill_now<Fut, E>(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        fill: Fut,
+        join_within: Duration,
+    ) -> Result<Bytes, CacheError>
+    where
+        Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
+        E: Into<FillError> + 'static;
+
     /// The entry under `key`, or the value `fill` builds for it in the
     /// caller's task: the answer to a miss that
     /// [`get_or_fill_async`](Self::get_or_fill_async) refused with
     /// [`CacheError::Overloaded`]. `fill` runs outside the pending limit but
     /// within the concurrent one, joins no flight and stops with its caller.
+    /// An entry another fill kept while it waited for its permit is answered
+    /// instead.
     async fn fill_inline<Fut, E>(
         &self,
         namespace: &str,
@@ -308,11 +341,43 @@ fn flight_key(ns: &CacheNamespace, key: &[u8]) -> FlightKey {
 }
 
 /// The one fill under way for a key, awaited by every caller that needs it.
-type Flight = Shared<BoxFuture<'static, Result<Bytes, CacheError>>>;
+#[derive(Clone)]
+struct Flight {
+    id: u64,
+    result: Shared<BoxFuture<'static, Result<Bytes, CacheError>>>,
+    /// True once the fill holds its permit, or needs none: only the fill
+    /// itself is left.
+    started: watch::Receiver<bool>,
+    /// Tells a fill still waiting for a fill permit to take an immediate one.
+    hurry: Arc<Notify>,
+}
+
+/// What a fill reports back to its flight while it runs.
+struct FlightControl {
+    started: watch::Sender<bool>,
+    hurry: Arc<Notify>,
+}
+
+/// A namespace's fill permits: those its fills share, and those of requests
+/// that owe their client the fill.
+struct Permits {
+    fill: Arc<Semaphore>,
+    immediate: Arc<Semaphore>,
+}
+
+/// What an async fill waits for before it runs.
+enum Wait {
+    /// A fill permit, or an immediate one once a request hurries it.
+    Queue(Arc<Notify>),
+    /// Whichever of a fill permit and an immediate one is free first.
+    Now,
+    /// A fill permit.
+    Permit,
+}
 
 struct Registered {
     spec: CacheNamespace,
-    permits: Option<Arc<Semaphore>>,
+    permits: Option<Permits>,
     pending: AtomicUsize,
     /// False once a registration under another format version replaces this
     /// one.
@@ -360,6 +425,7 @@ struct Inner<D> {
     limiter: QueryLimiter,
     namespaces: Mutex<HashMap<&'static str, Arc<Registered>>>,
     flights: Mutex<HashMap<FlightKey, Flight>>,
+    next_flight: AtomicU64,
     memory: Mutex<MemoryCacheTier>,
     disk: D,
     metrics: Metrics,
@@ -387,6 +453,7 @@ impl<D: CacheDiskTier> TieredCache<D> {
             limiter,
             namespaces: Mutex::default(),
             flights: Mutex::default(),
+            next_flight: AtomicU64::new(0),
             memory: Mutex::new(MemoryCacheTier::new(memory_budget)),
             disk,
             metrics: Metrics::new(weak.clone()),
@@ -424,6 +491,17 @@ impl<D: CacheDiskTier> TieredCache<D> {
         match ns.validity {
             Validity::TipScoped { ttl } if stored_at.elapsed() >= ttl => Lookup::Stale(value),
             _ => Lookup::Fresh(value),
+        }
+    }
+
+    /// The fresh entry the memory tier holds for `key`, read without counting
+    /// a hit or a miss.
+    fn fresh_in_memory(&self, ns: &CacheNamespace, key: &[u8]) -> Option<Bytes> {
+        let (value, stored_at) = lock(&self.inner.memory).get(ns.name, key)?;
+
+        match ns.validity {
+            Validity::TipScoped { ttl } if stored_at.elapsed() >= ttl => None,
+            _ => Some(value),
         }
     }
 
@@ -499,18 +577,30 @@ impl<D: CacheDiskTier> TieredCache<D> {
     /// Records `key`'s flight under the caller's flights lock and releases
     /// the lock before the fill is spawned: a runtime that is shutting down
     /// drops a spawned task unstarted, on the spawning thread, and its
-    /// retirement takes the lock.
+    /// retirement takes the lock. A flight already recorded for `key` is
+    /// replaced, and its retirement leaves this one in place.
     fn record_flight(
         &self,
         mut flights: MutexGuard<'_, HashMap<FlightKey, Flight>>,
         key: FlightKey,
         pending: Option<Arc<Registered>>,
-    ) -> (Flight, Retire<D>) {
+        started: bool,
+    ) -> (Flight, Retire<D>, FlightControl) {
         let (done, result) = oneshot::channel();
 
-        let flight = async move { result.await.unwrap_or(Err(CacheError::Aborted)) }
+        let result = async move { result.await.unwrap_or(Err(CacheError::Aborted)) }
             .boxed()
             .shared();
+
+        let (started, started_rx) = watch::channel(started);
+        let hurry = Arc::new(Notify::new());
+
+        let flight = Flight {
+            id: self.inner.next_flight.fetch_add(1, Ordering::Relaxed),
+            result,
+            started: started_rx,
+            hurry: hurry.clone(),
+        };
 
         flights.insert(key.clone(), flight.clone());
         drop(flights);
@@ -518,11 +608,12 @@ impl<D: CacheDiskTier> TieredCache<D> {
         let retire = Retire {
             cache: self.clone(),
             key,
+            id: flight.id,
             pending,
             done: Some(done),
         };
 
-        (flight, retire)
+        (flight, retire, FlightControl { started, hurry })
     }
 
     /// Starts a blocking fill of `key` as the key's flight.
@@ -542,7 +633,7 @@ impl<D: CacheDiskTier> TieredCache<D> {
 
         let cache = self.clone();
         let entry_key = key.2.clone();
-        let (flight, retire) = self.record_flight(flights, key, None);
+        let (flight, retire, _) = self.record_flight(flights, key, None, true);
 
         // A heavy scan's fill stays within its share and keeps its slot taken
         // until the fill ends, even once the request that started it is gone.
@@ -598,21 +689,62 @@ impl<D: CacheDiskTier> TieredCache<D> {
         Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
         E: Into<FillError> + 'static,
     {
-        let runtime = Handle::try_current().map_err(|_| CacheError::NoRuntime)?;
-
         if let Some(limits) = ns.spec.fill_limits {
             if ns.pending.load(Ordering::SeqCst) >= limits.pending {
                 return Err(CacheError::Overloaded);
             }
         }
 
+        self.spawn_async_fill(flights, ns, key, fill, false)
+    }
+
+    /// Starts `fill` as the key's flight under an immediate permit, counted as
+    /// pending but never refused by the pending limit. It replaces a flight
+    /// the caller gave up on.
+    fn start_fill_now<Fut, E>(
+        &self,
+        flights: MutexGuard<'_, HashMap<FlightKey, Flight>>,
+        ns: Arc<Registered>,
+        key: FlightKey,
+        fill: Fut,
+    ) -> Result<Flight, CacheError>
+    where
+        Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
+        E: Into<FillError> + 'static,
+    {
+        self.spawn_async_fill(flights, ns, key, fill, true)
+    }
+
+    /// Spawns an async fill of `key` as the key's flight, counted as pending
+    /// until it ends. A fill `now` takes whichever permit is free first;
+    /// otherwise it waits for a fill permit unless a request hurries it.
+    fn spawn_async_fill<Fut, E>(
+        &self,
+        flights: MutexGuard<'_, HashMap<FlightKey, Flight>>,
+        ns: Arc<Registered>,
+        key: FlightKey,
+        fill: Fut,
+        now: bool,
+    ) -> Result<Flight, CacheError>
+    where
+        Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
+        E: Into<FillError> + 'static,
+    {
+        let runtime = Handle::try_current().map_err(|_| CacheError::NoRuntime)?;
+
         ns.pending.fetch_add(1, Ordering::SeqCst);
 
         let cache = self.clone();
         let entry_key = key.2.clone();
-        let (flight, retire) = self.record_flight(flights, key, Some(ns.clone()));
+        let (flight, retire, control) = self.record_flight(flights, key, Some(ns.clone()), false);
 
-        let run = cache.run_async_fill(ns, entry_key, fill);
+        let wait = if now {
+            Wait::Now
+        } else {
+            Wait::Queue(control.hurry)
+        };
+
+        let run = cache.run_async_fill(ns, entry_key, fill, wait, Some(control.started));
 
         runtime.spawn(async move {
             let filled = run.await;
@@ -622,13 +754,16 @@ impl<D: CacheDiskTier> TieredCache<D> {
         Ok(flight)
     }
 
-    /// An async fill of `key` under the namespace's concurrent limit: the
-    /// disk tier first, then `fill`, whose entry is kept.
+    /// An async fill of `key` under the namespace's permits: the disk tier
+    /// first, then, once `wait` gives it a permit, `fill`, whose entry is
+    /// kept. An entry another fill kept meanwhile is answered instead.
     async fn run_async_fill<Fut, E>(
         self,
         ns: Arc<Registered>,
         key: Bytes,
         fill: Fut,
+        wait: Wait,
+        started: Option<watch::Sender<bool>>,
     ) -> Result<Bytes, CacheError>
     where
         Fut: Future<Output = Result<CacheEntry, E>>,
@@ -646,15 +781,15 @@ impl<D: CacheDiskTier> TieredCache<D> {
             }
         }
 
-        let _permit =
-            match &ns.permits {
-                Some(permits) => {
-                    Some(permits.clone().acquire_owned().await.map_err(|_| {
-                        CacheError::Limiter("cache fill permits closed".to_string())
-                    })?)
-                }
-                None => None,
-            };
+        let _permit = permit(&ns, wait).await?;
+
+        if let Some(started) = started {
+            started.send_replace(true);
+        }
+
+        if let Some(value) = self.fresh_in_memory(&ns.spec, &key) {
+            return Ok(value);
+        }
 
         let started = Instant::now();
         let filled = fill.await.map_err(CacheError::fill);
@@ -677,12 +812,53 @@ impl<D: CacheDiskTier> TieredCache<D> {
     }
 }
 
+/// The permit `wait` asks for, if the namespace has fill limits.
+async fn permit(ns: &Registered, wait: Wait) -> Result<Option<OwnedSemaphorePermit>, CacheError> {
+    let Some(permits) = &ns.permits else {
+        return Ok(None);
+    };
+
+    let closed = |_| CacheError::Limiter("cache fill permits closed".to_string());
+
+    if let Ok(permit) = permits.fill.clone().try_acquire_owned() {
+        return Ok(Some(permit));
+    }
+
+    match wait {
+        Wait::Permit => {
+            return permits
+                .fill
+                .clone()
+                .acquire_owned()
+                .await
+                .map(Some)
+                .map_err(closed);
+        }
+        Wait::Queue(hurry) => {
+            let queued = pin!(permits.fill.clone().acquire_owned());
+
+            if let Either::Left((permit, _)) = select(queued, pin!(hurry.notified())).await {
+                return permit.map(Some).map_err(closed);
+            }
+        }
+        Wait::Now => {}
+    }
+
+    let fill = pin!(permits.fill.clone().acquire_owned());
+    let immediate = pin!(permits.immediate.clone().acquire_owned());
+
+    match select(fill, immediate).await {
+        Either::Left((permit, _)) | Either::Right((permit, _)) => permit.map(Some).map_err(closed),
+    }
+}
+
 /// Clears a fill's flight when its task ends, panics, aborts and a task
 /// dropped unstarted included, so the next miss starts afresh. The flight's
 /// waiters wake after it is cleared.
 struct Retire<D: CacheDiskTier> {
     cache: TieredCache<D>,
     key: FlightKey,
+    id: u64,
     pending: Option<Arc<Registered>>,
     done: Option<oneshot::Sender<Result<Bytes, CacheError>>>,
 }
@@ -701,7 +877,14 @@ impl<D: CacheDiskTier> Retire<D> {
 impl<D: CacheDiskTier> Drop for Retire<D> {
     fn drop(&mut self) {
         let mut flights = lock(&self.cache.inner.flights);
-        flights.remove(&self.key);
+
+        // a flight that replaced this one stays
+        if flights
+            .get(&self.key)
+            .is_some_and(|flight| flight.id == self.id)
+        {
+            flights.remove(&self.key);
+        }
 
         if let Some(ns) = &self.pending {
             ns.pending.fetch_sub(1, Ordering::SeqCst);
@@ -709,9 +892,42 @@ impl<D: CacheDiskTier> Drop for Retire<D> {
     }
 }
 
+/// What `flight` settles to if it settles within `join_within` of starting its
+/// fill; the wait for its permit does not count.
+async fn join_within(flight: &Flight, join_within: Duration) -> Option<Result<Bytes, CacheError>> {
+    let mut started = flight.started.clone();
+    let start = pin!(async move {
+        let _ = started.wait_for(|started| *started).await;
+    });
+
+    match select(flight.result.clone(), start).await {
+        Either::Left((filled, _)) => Some(filled),
+        Either::Right((_, result)) => tokio::time::timeout(join_within, result).await.ok(),
+    }
+}
+
 impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
     fn register(&self, mut namespace: CacheNamespace) -> Result<(), CacheError> {
-        if let Some(admission) = self.inner.admission.get(namespace.name) {
+        let configured = self.inner.admission.get(namespace.name);
+        let former = namespace
+            .formerly
+            .and_then(|name| Some((name, self.inner.admission.get(name)?)));
+
+        if let Some((former, _)) = former {
+            let name = namespace.name;
+
+            if configured.is_some() {
+                tracing::warn!(
+                    "storage.cache.admission.{former} is ignored: remove it, {name} is set"
+                );
+            } else {
+                tracing::warn!(
+                    "storage.cache.admission.{former} applies to {name}: rename it to {name}"
+                );
+            }
+        }
+
+        if let Some(admission) = configured.or(former.map(|(_, admission)| admission)) {
             namespace.admission = *admission;
         }
 
@@ -732,9 +948,10 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
                 .open_namespace(namespace.name, namespace.version)?;
         }
 
-        let permits = namespace
-            .fill_limits
-            .map(|limits| Arc::new(Semaphore::new(limits.concurrent.max(1))));
+        let permits = namespace.fill_limits.map(|limits| Permits {
+            fill: Arc::new(Semaphore::new(limits.concurrent.max(1))),
+            immediate: Arc::new(Semaphore::new(limits.concurrent.max(1))),
+        });
 
         namespaces.insert(
             namespace.name,
@@ -852,7 +1069,7 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
             }
         };
 
-        flight.await
+        flight.result.await
     }
 
     fn refill<F, E>(&self, namespace: &str, key: &[u8], fill: F) -> Result<(), CacheError>
@@ -908,7 +1125,7 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
             }
         };
 
-        flight.await
+        flight.result.await
     }
 
     async fn fill_inline<Fut, E>(
@@ -928,8 +1145,66 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
         }
 
         self.clone()
-            .run_async_fill(ns, Bytes::copy_from_slice(key), fill)
+            .run_async_fill(ns, Bytes::copy_from_slice(key), fill, Wait::Permit, None)
             .await
+    }
+
+    async fn get_or_fill_now<Fut, E>(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        fill: Fut,
+        join_within: Duration,
+    ) -> Result<Bytes, CacheError>
+    where
+        Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
+        E: Into<FillError> + 'static,
+    {
+        let ns = self.namespace(namespace)?;
+        let key = flight_key(&ns.spec, key);
+        let mut fill = Some(fill);
+        let mut gave_up = None;
+
+        loop {
+            let (joined, own) = {
+                let flights = lock(&self.inner.flights);
+
+                if let Lookup::Fresh(value) = self.lookup_memory(&ns.spec, &key.2) {
+                    return Ok(value);
+                }
+
+                let under_way = flights
+                    .get(&key)
+                    .filter(|flight| Some(flight.id) != gave_up)
+                    .cloned();
+
+                match under_way {
+                    Some(flight) => (flight, false),
+                    // none, or the one this request gave up on
+                    None => {
+                        let fill = fill.take().expect("the fill is started once");
+                        let own = self.start_fill_now(flights, ns.clone(), key.clone(), fill)?;
+                        (own, true)
+                    }
+                }
+            };
+
+            if own {
+                return joined.result.await;
+            }
+
+            joined.hurry.notify_one();
+
+            // a fill started since this request gave up is as good as its own
+            if gave_up.is_some() {
+                return joined.result.await;
+            }
+
+            match self::join_within(&joined, join_within).await {
+                Some(filled) => return filled,
+                None => gave_up = Some(joined.id),
+            }
+        }
     }
 }
 
@@ -1092,9 +1367,15 @@ mod tests {
     }
 
     async fn wait_for_calls(calls: &AtomicUsize, n: usize) {
-        while calls.load(Ordering::SeqCst) < n {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        let reached = async {
+            while calls.load(Ordering::SeqCst) < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), reached)
+            .await
+            .expect("timed out waiting for the fill calls");
     }
 
     /// Waits for the fill under way for `key`, if any, to end.
@@ -1102,7 +1383,7 @@ mod tests {
         let flight = lock(&cache.inner.flights)
             .iter()
             .find(|((ns, _, k), _)| *ns == namespace && k.as_ref() == key)
-            .map(|(_, flight)| flight.clone());
+            .map(|(_, flight)| flight.result.clone());
 
         if let Some(flight) = flight {
             let _ = tokio::time::timeout(Duration::from_secs(5), flight)
@@ -1217,6 +1498,35 @@ mod tests {
         let value = cache.get_or_fill("slow", b"key", || entry("value", 50));
         assert_eq!(value.await.unwrap(), "value");
         assert_eq!(cache.get("slow", b"key"), None);
+    }
+
+    #[tokio::test]
+    async fn a_former_admission_key_applies_until_the_new_one_is_set() {
+        let renamed = SLOW.with_admission(10).formerly("old");
+
+        let config = CacheConfig {
+            admission: [("old".to_string(), 100)].into(),
+            ..CacheConfig::default()
+        };
+        let cache = registered(
+            TieredCache::memory(&config, QueryLimiter::default()),
+            renamed.clone(),
+        );
+        let value = cache.get_or_fill("slow", b"key", || entry("value", 50));
+        assert_eq!(value.await.unwrap(), "value");
+        assert_eq!(cache.get("slow", b"key"), None);
+
+        let config = CacheConfig {
+            admission: [("old".to_string(), 100), ("slow".to_string(), 20)].into(),
+            ..CacheConfig::default()
+        };
+        let cache = registered(
+            TieredCache::memory(&config, QueryLimiter::default()),
+            renamed,
+        );
+        let value = cache.get_or_fill("slow", b"key", || entry("value", 50));
+        assert_eq!(value.await.unwrap(), "value");
+        assert_eq!(cache.get("slow", b"key").unwrap(), "value");
     }
 
     #[tokio::test]
@@ -1815,5 +2125,369 @@ mod tests {
         assert_eq!(held.await.unwrap().unwrap(), "held");
         assert_eq!(inline.await.unwrap().unwrap(), "inline");
         assert_eq!(cache.get("net", &[1]).unwrap(), "inline");
+    }
+
+    /// A fill now runs while every fill permit is held, is shared by the
+    /// misses on its key, and counts as pending.
+    #[tokio::test]
+    async fn a_fill_now_takes_no_permit_and_is_shared() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 2);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let running = Arc::new(AtomicUsize::new(0));
+
+        let held = tokio::spawn({
+            let (cache, gate, running) = (cache.clone(), gate.clone(), running.clone());
+            async move {
+                cache
+                    .get_or_fill_async("net", &[0], async move {
+                        running.fetch_add(1, Ordering::SeqCst);
+                        let _ = gate.acquire().await;
+                        entry("held", 1)
+                    })
+                    .await
+            }
+        });
+        wait_for_calls(&running, 1).await;
+
+        let now_gate = Arc::new(Semaphore::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests: Vec<_> = (0..2)
+            .map(|_| {
+                let (cache, gate, calls) = (cache.clone(), now_gate.clone(), calls.clone());
+                tokio::spawn(async move {
+                    let fill = async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let _ = gate.acquire().await;
+                        entry("now", 1)
+                    };
+                    cache
+                        .get_or_fill_now("net", &[1], fill, Duration::from_secs(5))
+                        .await
+                })
+            })
+            .collect();
+        wait_for_calls(&calls, 1).await;
+
+        let past = cache.get_or_fill_async("net", &[2], async { entry("never", 1) });
+        assert!(matches!(past.await, Err(CacheError::Overloaded)));
+
+        now_gate.add_permits(64);
+        for request in requests {
+            assert_eq!(request.await.unwrap().unwrap(), "now");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get("net", &[1]).unwrap(), "now");
+
+        gate.add_permits(64);
+        assert_eq!(held.await.unwrap().unwrap(), "held");
+        assert_settled(&cache, "net");
+    }
+
+    /// A fill now waits on the fill under way for its key no longer than it
+    /// was given once that fill runs, then runs its own fill beside it.
+    #[tokio::test]
+    async fn a_fill_now_waits_on_a_fill_under_way_until_its_deadline() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let running = Arc::new(AtomicUsize::new(0));
+
+        let held = tokio::spawn({
+            let (cache, gate, running) = (cache.clone(), gate.clone(), running.clone());
+            async move {
+                cache
+                    .get_or_fill_async("net", &[0], async move {
+                        running.fetch_add(1, Ordering::SeqCst);
+                        let _ = gate.acquire().await;
+                        entry("held", 1)
+                    })
+                    .await
+            }
+        });
+        wait_for_calls(&running, 1).await;
+
+        let own = cache.get_or_fill_now(
+            "net",
+            &[0],
+            async { entry("own", 1) },
+            Duration::from_millis(20),
+        );
+        let own = tokio::time::timeout(Duration::from_secs(5), own)
+            .await
+            .expect("the fill now waited past its deadline");
+        assert_eq!(own.unwrap(), "own");
+        assert_eq!(cache.get("net", &[0]).unwrap(), "own");
+
+        gate.add_permits(64);
+        assert_eq!(held.await.unwrap().unwrap(), "held");
+        assert_settled(&cache, "net");
+    }
+
+    /// Every fill of `namespace` has ended: no flight is left behind and none
+    /// counts as pending.
+    fn assert_settled<D: CacheDiskTier>(cache: &TieredCache<D>, namespace: &str) {
+        assert!(lock(&cache.inner.flights).is_empty(), "a flight was left");
+        assert_eq!(
+            pending(cache, namespace),
+            0,
+            "a fill still counts as pending"
+        );
+    }
+
+    fn pending<D: CacheDiskTier>(cache: &TieredCache<D>, namespace: &str) -> usize {
+        cache
+            .namespace(namespace)
+            .unwrap()
+            .pending
+            .load(Ordering::SeqCst)
+    }
+
+    /// A fill that counts its calls and answers `value` once `gate` lets it.
+    fn gated(
+        gate: &Arc<Semaphore>,
+        calls: &Arc<AtomicUsize>,
+        value: &'static str,
+    ) -> impl Future<Output = Result<CacheEntry, FillError>> + Send + 'static {
+        let (gate, calls) = (gate.clone(), calls.clone());
+
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.acquire().await;
+            entry(value, 1)
+        }
+    }
+
+    /// Spawns a list fill of `key` that holds the fill permit until `gate`
+    /// opens.
+    async fn hold_the_fill_permit(
+        cache: &TieredCache<crate::builtin::NoDiskTier>,
+        gate: &Arc<Semaphore>,
+    ) -> tokio::task::JoinHandle<Result<Bytes, CacheError>> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fill = gated(gate, &calls, "held");
+        let cache = cache.clone();
+        let held = tokio::spawn(async move { cache.get_or_fill_async("net", &[0], fill).await });
+        wait_for_calls(&calls, 1).await;
+        held
+    }
+
+    /// A fill now that finds its key's fill still waiting for a fill permit
+    /// moves it onto an immediate one and shares it, rather than spend its
+    /// deadline on the wait and fetch the key twice.
+    #[tokio::test]
+    async fn a_fill_now_hurries_a_queued_fill_of_its_key() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 4);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let held = hold_the_fill_permit(&cache, &gate).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let queued = tokio::spawn({
+            let (cache, open) = (cache.clone(), Arc::new(Semaphore::new(64)));
+            let fill = gated(&open, &calls, "listed");
+            async move { cache.get_or_fill_async("net", &[1], fill).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "the list fill is queued");
+
+        let deadline = Duration::from_millis(300);
+        let started = Instant::now();
+        let open = Arc::new(Semaphore::new(64));
+        let now = cache.get_or_fill_now("net", &[1], gated(&open, &calls, "own"), deadline);
+        let now = tokio::time::timeout(Duration::from_secs(5), now)
+            .await
+            .expect("the fill now waited on the queued fill");
+
+        assert_eq!(now.unwrap(), "listed");
+        assert!(started.elapsed() < deadline, "{:?}", started.elapsed());
+        assert_eq!(queued.await.unwrap().unwrap(), "listed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        gate.add_permits(64);
+        assert_eq!(held.await.unwrap().unwrap(), "held");
+        assert_settled(&cache, "net");
+    }
+
+    /// Requests that give up on a fill past their deadline share one fill of
+    /// their own: the first one's, which replaces the fill given up on and
+    /// stays the key's fill when that one ends.
+    #[tokio::test]
+    async fn fills_now_past_their_deadline_share_one_fill() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 4);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let running = Arc::new(AtomicUsize::new(0));
+        let slow = {
+            let (gate, running) = (gate.clone(), running.clone());
+            async move {
+                running.fetch_add(1, Ordering::SeqCst);
+                let _ = gate.acquire().await;
+                Err::<CacheEntry, FillError>("the slow fill failed".into())
+            }
+        };
+        let held = tokio::spawn({
+            let cache = cache.clone();
+            async move { cache.get_or_fill_async("net", &[1], slow).await }
+        });
+        wait_for_calls(&running, 1).await;
+
+        let own_gate = Arc::new(Semaphore::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, fill) = (cache.clone(), gated(&own_gate, &calls, "own"));
+                tokio::spawn(async move {
+                    let deadline = Duration::from_millis(20);
+                    cache.get_or_fill_now("net", &[1], fill, deadline).await
+                })
+            })
+            .collect();
+
+        wait_for_calls(&calls, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        gate.add_permits(64);
+        assert!(held.await.unwrap().is_err());
+
+        let late = tokio::spawn({
+            let (cache, fill) = (cache.clone(), gated(&own_gate, &calls, "late"));
+            async move {
+                let deadline = Duration::from_secs(5);
+                cache.get_or_fill_now("net", &[1], fill, deadline).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        own_gate.add_permits(64);
+
+        for request in requests {
+            assert_eq!(request.await.unwrap().unwrap(), "own");
+        }
+        assert_eq!(late.await.unwrap().unwrap(), "own");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_settled(&cache, "net");
+    }
+
+    /// A fill that waited for its permit answers the entry another fill of its
+    /// key kept meanwhile, rather than fetch it again.
+    #[tokio::test]
+    async fn a_fill_that_waited_answers_what_another_kept_meanwhile() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 4);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let held = hold_the_fill_permit(&cache, &gate).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(Semaphore::new(64));
+        let queued = tokio::spawn({
+            let (cache, fill) = (cache.clone(), gated(&open, &calls, "listed"));
+            async move { cache.get_or_fill_async("net", &[1], fill).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let inline = tokio::spawn({
+            let (cache, fill) = (cache.clone(), gated(&open, &calls, "inline"));
+            async move { cache.fill_inline("net", &[1], fill).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "both wait for the permit");
+
+        gate.add_permits(64);
+        assert_eq!(held.await.unwrap().unwrap(), "held");
+        assert_eq!(queued.await.unwrap().unwrap(), "listed");
+        assert_eq!(inline.await.unwrap().unwrap(), "listed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_settled(&cache, "net");
+    }
+
+    /// Fills now never wait on the fill permits, but run no more at once than
+    /// their own permits allow, and count as pending until they end.
+    #[tokio::test]
+    async fn fills_now_stay_within_their_own_permits() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(2, 4);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let held: Vec<_> = (0..2u8)
+            .map(|key| {
+                let (cache, fill) = (cache.clone(), gated(&gate, &Arc::default(), "held"));
+                tokio::spawn(async move { cache.get_or_fill_async("net", &[key], fill).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let now_gate = Arc::new(Semaphore::new(0));
+        let requests: Vec<_> = (10..16u8)
+            .map(|key| {
+                let (cache, gate) = (cache.clone(), now_gate.clone());
+                let (running, most) = (running.clone(), most.clone());
+                tokio::spawn(async move {
+                    let fill = async move {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(now, Ordering::SeqCst);
+                        let _ = gate.acquire().await;
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        entry("now", 1)
+                    };
+                    let deadline = Duration::from_secs(5);
+                    cache.get_or_fill_now("net", &[key], fill, deadline).await
+                })
+            })
+            .collect();
+
+        wait_for_calls(&running, 2).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(most.load(Ordering::SeqCst), 2);
+        assert_eq!(pending(&cache, "net"), 2 + 6);
+
+        now_gate.add_permits(64);
+        for request in requests {
+            assert_eq!(request.await.unwrap().unwrap(), "now");
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 2);
+        assert_eq!(pending(&cache, "net"), 2);
+
+        gate.add_permits(64);
+        for fill in held {
+            assert_eq!(fill.await.unwrap().unwrap(), "held");
+        }
+        assert_settled(&cache, "net");
+    }
+
+    /// A fill now runs on its own task: dropping the request that started it
+    /// stops neither the fill nor the requests that joined it.
+    #[tokio::test]
+    async fn a_dropped_request_does_not_stop_its_fill_now() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let gate = Arc::new(Semaphore::new(0));
+        let held = hold_the_fill_permit(&cache, &gate).await;
+
+        let now_gate = Arc::new(Semaphore::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let request = |value| {
+            let (cache, fill) = (cache.clone(), gated(&now_gate, &calls, value));
+            tokio::spawn(async move {
+                let deadline = Duration::from_secs(5);
+                cache.get_or_fill_now("net", &[1], fill, deadline).await
+            })
+        };
+
+        let first = request("first");
+        wait_for_calls(&calls, 1).await;
+        let joined = request("joined");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        first.abort();
+        let _ = first.await;
+
+        now_gate.add_permits(64);
+        assert_eq!(joined.await.unwrap().unwrap(), "first");
+        assert_eq!(cache.get("net", &[1]).unwrap(), "first");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        gate.add_permits(64);
+        assert_eq!(held.await.unwrap().unwrap(), "held");
+        assert_settled(&cache, "net");
     }
 }
