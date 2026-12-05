@@ -526,7 +526,7 @@ pub(crate) fn pool_fetch_error(
 pub(crate) async fn pool_offchain_body(url: &str) -> Result<Vec<u8>, OffchainFetchError> {
     let client = offchain_http_client().map_err(|_| OffchainFetchError::Client)?;
 
-    fetch_offchain_body(client, url, Duration::from_secs(5), MAX_POOL_METADATA_BYTES).await
+    fetch_offchain_body(client, url, POOL_FETCH_TIMEOUT, MAX_POOL_METADATA_BYTES).await
 }
 
 #[derive(Debug)]
@@ -563,6 +563,9 @@ pub struct AnchorMetadata {
 pub(crate) const MAX_POOL_METADATA_BYTES: usize = 512;
 const MAX_ANCHOR_METADATA_BYTES: usize = 3_000_000;
 const MAX_OFFCHAIN_REDIRECTS: usize = 3;
+
+/// The total timeout for one pool metadata request.
+pub(crate) const POOL_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// This is the total timeout for one governance-anchor request. It is more than
 /// a plain HTTP metadata request needs. An `ipfs://` anchor resolves through a

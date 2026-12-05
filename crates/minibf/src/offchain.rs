@@ -890,6 +890,7 @@ pub(crate) async fn cache_pool_failure<C: CacheStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapping::POOL_FETCH_TIMEOUT;
     use blockfrost_openapi::models::dreps_inner_metadata_error::Code as MetadataError;
     use dolos_core::{config::CacheConfig, Domain as _, QueryLimiter, TieredCache};
     use dolos_testing::toy_domain::ToyDomain;
@@ -2254,11 +2255,8 @@ mod tests {
     /// a few seconds after them at most.
     #[test]
     fn single_item_deadlines_outlast_the_fetch_timeouts() {
-        // the timeout of `pool_offchain_body`
-        let pool_fetch = Duration::from_secs(5);
-
-        assert!(POOL_REQUEST_DEADLINE > pool_fetch);
-        assert!(POOL_REQUEST_DEADLINE <= 2 * pool_fetch);
+        assert!(POOL_REQUEST_DEADLINE > POOL_FETCH_TIMEOUT);
+        assert!(POOL_REQUEST_DEADLINE <= 2 * POOL_FETCH_TIMEOUT);
 
         let gateways = [
             "https://ipfs.io".to_string(),
