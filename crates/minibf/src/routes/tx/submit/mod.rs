@@ -176,11 +176,16 @@ mod tests {
             (None, "Unsupported Media Type"),
         ] {
             let tx = app.vectors().tx_cbor.clone();
-            let (status, _, body) = submit(&app, content_type, tx).await;
+            let (status, headers, body) = submit(&app, content_type, tx).await;
 
             assert_eq!(
                 status,
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type:?}"
+            );
+            assert_eq!(
+                headers[header::CONTENT_TYPE],
+                "application/json; charset=utf-8",
                 "{content_type:?}"
             );
             assert_eq!(
@@ -219,9 +224,13 @@ mod tests {
     async fn tx_submit_bad_request_invalid_cbor() {
         let app = TestApp::new();
         let body = vec![0xde, 0xad, 0xbe, 0xef];
-        let (status, _, body) = submit(&app, Some("application/cbor"), body).await;
+        let (status, headers, body) = submit(&app, Some("application/cbor"), body).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
         assert_eq!(body["status_code"], 400);
         assert_eq!(body["error"], "Bad Request");
 

@@ -1119,6 +1119,8 @@ mod content_type_tests {
 
     const JSON: &str = "application/json; charset=utf-8";
 
+    const XPUB: &str = "7ec9738746cb4708df52a455b43aa3fdee8955abaf37f68ffc79bb84fbf9e1b39d77e2deb9749faf890ff8326d350ed3fd0e4aa271b35cad063692af87102152";
+
     fn content_type(headers: &HeaderMap) -> Option<&str> {
         headers
             .get(header::CONTENT_TYPE)
@@ -1156,6 +1158,7 @@ mod content_type_tests {
             format!("/scripts/{}", v.script_hash),
             format!("/scripts/{}/json", v.script_hash),
             format!("/txs/{}", v.tx_hash),
+            format!("/utils/addresses/xpub/{XPUB}/0/0"),
         ] {
             assert_eq!(
                 assert_utf8_json(&app, &path).await,
@@ -1182,6 +1185,9 @@ mod content_type_tests {
             "/governance/proposals/zz",
             "/pools/zz",
             "/scripts/zz",
+            "/metadata/txs/labels?count=0",
+            "/metadata/txs/labels/9999999999",
+            "/utils/addresses/xpub/zz/0/0",
         ] {
             let status = assert_utf8_json(&app, path).await;
             assert!(status.is_client_error(), "{path}: {status}");
