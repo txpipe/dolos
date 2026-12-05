@@ -29,10 +29,12 @@ use pallas::ledger::traverse::MultiEraBlock;
 /// Taken shared while this binary starts a process, and exclusively while it
 /// opens stores in process.
 ///
-/// redb 3.1 never unlocks a read-only database: its shared lock goes with its
-/// file. A store open views the WAL read-only before opening it writable, and a
-/// child a sibling test starts in between holds a copy of the view's file until
-/// it executes, so the writable open finds the WAL in use.
+/// redb 3.1 never unlocks a read-only database, nor does a fjall read-only
+/// view unlock its database's lock file: each shared lock goes with its file. A
+/// store open views the WAL, and an existing state or archive, read-only before
+/// opening it writable, and a child a sibling test starts in between holds a
+/// copy of the view's file until it executes, so the writable open finds the
+/// store in use.
 static SPAWNING: RwLock<()> = RwLock::new(());
 
 /// Start `command` while no store opens in this process.
