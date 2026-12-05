@@ -131,6 +131,11 @@ impl<D: Domain> BlockMetaResolver<D> {
 /// stops at the next chunk.
 pub const LOCATE_CHUNK: usize = 256;
 
+/// Keys looked up per blocking task by the index reads whose chunks run
+/// concurrently: [`AsyncQueryFacade::locate_txs`] and
+/// [`AsyncQueryFacade::tagged_slots`].
+pub const LOCATE_FAN_CHUNK: usize = 64;
+
 /// Bounds the blocking query work of one process.
 ///
 /// The domain carries one limiter and every [`AsyncQueryFacade`] built from it
@@ -441,6 +446,12 @@ where
             .await?
     }
 
+    /// Blocking closures one query may run at once; see
+    /// [`QueryLimiter::fan_out`].
+    pub fn fan_out(&self) -> usize {
+        self.inner.query_limiter().fan_out()
+    }
+
     pub async fn block_by_slot(&self, slot: BlockSlot) -> Result<Option<BlockBody>, DomainError> {
         self.run_blocking(move |domain| Ok(domain.archive().get_block_by_slot(&slot)?))
             .await
@@ -671,8 +682,18 @@ where
         tx_hashes: impl IntoIterator<Item = TxHash>,
     ) -> Result<Vec<(TxHash, Option<(EraCbor, UtxoPosition)>)>, DomainError> {
         let requested = tx_hashes.into_iter().unique().collect();
+        let located = self.locate_txs(requested).await?;
+        self.tx_cbor_batch_located(located).await
+    }
+
+    /// [`Self::tx_cbor_batch_with_positions`] for hashes already located by
+    /// [`Self::locate_txs`], answering in the order of `located`.
+    pub async fn tx_cbor_batch_located(
+        &self,
+        located: Vec<(TxHash, Option<BlockSlot>)>,
+    ) -> Result<Vec<(TxHash, Option<(EraCbor, UtxoPosition)>)>, DomainError> {
         let (fetched, _) = self
-            .extract_by_tx_hashes(requested, |block, tx_index, _, tx| {
+            .extract_located(located, |block, tx_index, _, tx| {
                 (
                     EraCbor(block.era().into(), tx.encode()),
                     UtxoPosition::of_tx(block.slot(), tx_index),
@@ -680,6 +701,40 @@ where
             })
             .await?;
         Ok(fetched)
+    }
+
+    /// The archive slot of each hash in `requested`, in the order asked;
+    /// `None` where the archive holds no such tx. Index lookups only.
+    ///
+    /// [`LOCATE_FAN_CHUNK`] hashes per blocking task, at most
+    /// [`QueryLimiter::fan_out`] tasks at a time.
+    pub async fn locate_txs(
+        &self,
+        requested: Vec<TxHash>,
+    ) -> Result<Vec<(TxHash, Option<BlockSlot>)>, DomainError> {
+        let chunks: Vec<Vec<TxHash>> = requested
+            .chunks(LOCATE_FAN_CHUNK)
+            .map(<[TxHash]>::to_vec)
+            .collect();
+        let query = self.clone();
+        let tasks = stream::iter(chunks.into_iter().map(move |chunk| {
+            let query = query.clone();
+            async move {
+                query
+                    .run_blocking(move |domain| locate(&domain, chunk))
+                    .await
+            }
+        }))
+        .buffered(self.fan_out())
+        .collect::<Vec<_>>()
+        .await;
+
+        // Await every started blocking task before propagating an error.
+        let mut located = Vec::with_capacity(requested.len());
+        for task in tasks {
+            located.extend(task?);
+        }
+        Ok(located)
     }
 
     /// Run `extract` over each requested transaction found in the archive,
@@ -705,19 +760,26 @@ where
         for chunk in requested.chunks(LOCATE_CHUNK) {
             let chunk = chunk.to_vec();
             let slots = self
-                .run_blocking(move |domain| {
-                    chunk
-                        .into_iter()
-                        .map(|tx_hash| {
-                            let slot = domain.archive().slot_by_tx_hash(tx_hash.as_slice())?;
-                            Ok((tx_hash, slot))
-                        })
-                        .collect::<Result<Vec<_>, DomainError>>()
-                })
+                .run_blocking(move |domain| locate(&domain, chunk))
                 .await?;
             located.extend(slots);
         }
 
+        self.extract_located(located, extract).await
+    }
+
+    /// The reads of [`Self::extract_by_tx_hashes`] for hashes already
+    /// located, answering in the order of `located`.
+    async fn extract_located<T, F>(
+        &self,
+        located: Vec<(TxHash, Option<BlockSlot>)>,
+        extract: F,
+    ) -> Result<(Vec<(TxHash, Option<T>)>, usize), DomainError>
+    where
+        T: Clone + Send + 'static,
+        F: Fn(&MultiEraBlock, TxOrder, TxHash, &MultiEraTx) -> T + Clone + Send + 'static,
+    {
+        let requested: Vec<TxHash> = located.iter().map(|(tx_hash, _)| *tx_hash).collect();
         let mut fetched = HashMap::new();
         let mut groups: HashMap<BlockSlot, Vec<TxHash>> = HashMap::new();
         for (tx_hash, slot) in located {
@@ -848,6 +910,53 @@ where
         .await
     }
 
+    /// Those of `slots` whose blocks the archive tags with `key` under
+    /// `dimension`, in the order given: one index probe per slot,
+    /// [`LOCATE_FAN_CHUNK`] slots per blocking task, at most
+    /// [`QueryLimiter::fan_out`] tasks at a time.
+    pub async fn tagged_slots(
+        &self,
+        dimension: TagDimension,
+        key: Vec<u8>,
+        slots: Vec<BlockSlot>,
+    ) -> Result<Vec<BlockSlot>, DomainError> {
+        let key = Arc::new(key);
+        let chunks: Vec<Vec<BlockSlot>> = slots
+            .chunks(LOCATE_FAN_CHUNK)
+            .map(<[BlockSlot]>::to_vec)
+            .collect();
+        let query = self.clone();
+        let tasks = stream::iter(chunks.into_iter().map(move |chunk| {
+            let query = query.clone();
+            let key = key.clone();
+            async move {
+                query
+                    .run_blocking(move |domain| {
+                        let mut tagged = Vec::new();
+                        for slot in chunk {
+                            let mut hits =
+                                domain.archive().slots_by_tag(dimension, &key, slot, slot)?;
+                            if hits.next().transpose()?.is_some() {
+                                tagged.push(slot);
+                            }
+                        }
+                        Ok(tagged)
+                    })
+                    .await
+            }
+        }))
+        .buffered(self.fan_out())
+        .collect::<Vec<_>>()
+        .await;
+
+        // Await every started blocking task before propagating an error.
+        let mut tagged = Vec::new();
+        for task in tasks {
+            tagged.extend(task?);
+        }
+        Ok(tagged)
+    }
+
     pub async fn find_intersect(
         &self,
         intersect: Vec<ChainPoint>,
@@ -855,6 +964,20 @@ where
         self.run_blocking(move |domain| Ok(domain.archive().find_intersect(&intersect)?))
             .await
     }
+}
+
+/// The archive slot of each hash in `chunk`, in order.
+fn locate<D: Domain>(
+    domain: &D,
+    chunk: Vec<TxHash>,
+) -> Result<Vec<(TxHash, Option<BlockSlot>)>, DomainError> {
+    chunk
+        .into_iter()
+        .map(|tx_hash| {
+            let slot = domain.archive().slot_by_tx_hash(tx_hash.as_slice())?;
+            Ok((tx_hash, slot))
+        })
+        .collect()
 }
 
 #[cfg(test)]
