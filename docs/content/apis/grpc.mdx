@@ -36,6 +36,17 @@ The endpoint serves plaintext gRPC and accepts any connection. Dolos does not te
 
 // TODO: specify which UtxoRPC modules are currently supported.
 
+## Deeply Nested Data
+
+Plutus data, transaction metadata and native scripts are trees, which UTxO RPC models as recursive messages. The chain limits their size but not their depth, and protobuf decoders refuse a message nested more than 100 levels below the top of a response: the fixed limit of prost, the decoder behind Rust's tonic, and the default of the C++ and Java runtimes. A tree that would land deeper is left out of the response, and only that tree:
+
+- a redeemer or datum keeps `original_cbor` and has no `payload`;
+- an entry of `witnesses.plutus_datums` is present with no data;
+- a metadata entry keeps its `label` and has no `value`;
+- a script message has no `script`.
+
+The data is still in the response as raw CBOR, in `original_cbor` or in the block, transaction, UTxO or datum `native_bytes`, for a client to decode with a CBOR library that has no such limit. Responses decode in every client; on Preview, a spend redeemer nested 500 levels deep used to stop every chain-sync client at its block.
+
 ## Configuration
 
 The `serve.grpc` section controls the options for the gRPC endpoint that can be used by clients.

@@ -788,6 +788,9 @@ async fn into_u5c_utxo<S: Domain + LedgerContext>(
         }
     }
 
+    // ReadUtxos / SearchUtxos response > AnyUtxoData > TxOutput
+    crate::serve::grpc::depth::v1beta::bound_output(&mut parsed, 2);
+
     Ok(u5c::query::AnyUtxoData {
         txo_ref: Some(u5c::query::TxoRef {
             hash: txo.0.to_vec().into(),
@@ -1001,9 +1004,12 @@ where
                         .map(|s| s * 1000)
                         .unwrap_or(0),
                 }),
-                chain: Some(u5c::query::any_chain_tx::Chain::Cardano(
-                    self.mapper.map_tx(&tx),
-                )),
+                chain: Some(u5c::query::any_chain_tx::Chain::Cardano({
+                    let mut mapped = self.mapper.map_tx(&tx);
+                    // ReadTxResponse > AnyChainTx > Tx
+                    crate::serve::grpc::depth::v1beta::bound_tx(&mut mapped, 2);
+                    mapped
+                })),
             }),
             ledger_tip: cursor,
         };
