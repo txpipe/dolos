@@ -2248,6 +2248,32 @@ mod tests {
         }
     }
 
+    /// A single-item request waits on a running fetch of its body past all of
+    /// that fetch's own timeouts, so a request that joins a fetch of a dead
+    /// host shares its failure rather than fetch the host again, and gives up
+    /// a few seconds after them at most.
+    #[test]
+    fn single_item_deadlines_outlast_the_fetch_timeouts() {
+        // the timeout of `pool_offchain_body`
+        let pool_fetch = Duration::from_secs(5);
+
+        assert!(POOL_REQUEST_DEADLINE > pool_fetch);
+        assert!(POOL_REQUEST_DEADLINE <= 2 * pool_fetch);
+
+        let gateways = [
+            "https://ipfs.io".to_string(),
+            "https://gateway.pinata.cloud".to_string(),
+        ];
+
+        for url in ["https://example.com/a.json", "ipfs://bafyfoo"] {
+            let budget = anchor_fetch_budget(url, &gateways);
+            let deadline = anchor_request_deadline(url, &gateways);
+
+            assert!(deadline >= budget + Duration::from_secs(1), "{url}");
+            assert!(deadline <= budget + Duration::from_secs(5), "{url}");
+        }
+    }
+
     /// A second request for one pool's metadata makes no outbound fetch.
     #[tokio::test]
     async fn a_second_request_for_a_pools_metadata_fetches_nothing() {
