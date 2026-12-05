@@ -326,9 +326,11 @@ impl<T> AccountActivityModelBuilder<T> {
             chain,
         };
 
-        for tx in txs {
+        // a phase-2-invalid tx's certificates never took effect, and db-sync
+        // records none of them
+        for tx in txs.iter().filter(|tx| tx.is_valid()) {
             for cert in tx.certs() {
-                if let Some(model) = mapper(&ctx, &self.stake_address, &tx, &cert)? {
+                if let Some(model) = mapper(&ctx, &self.stake_address, tx, &cert)? {
                     block_items.push(model);
                 }
             }

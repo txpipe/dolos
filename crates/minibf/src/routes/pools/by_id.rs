@@ -153,7 +153,9 @@ fn scan_pool_cert_hashes_in_block(
     let mut registrations = Vec::new();
     let mut retirements = Vec::new();
 
-    for tx in block.txs() {
+    // the certificates of a phase-2-invalid tx never took effect, and
+    // db-sync records none of them
+    for tx in block.txs().iter().filter(|tx| tx.is_valid()) {
         let mut has_registration = false;
         let mut has_retirement = false;
 
@@ -325,6 +327,35 @@ mod tests {
         assert!(!pool.registration.is_empty());
         assert!(pool.retirement.is_empty());
         assert!(pool.calidus_key.is_none());
+    }
+
+    /// A registration in a phase-2-invalid transaction never took effect, so
+    /// the pool's `registration` list leaves it out.
+    #[tokio::test]
+    async fn pool_by_id_registrations_skip_invalid_transactions() {
+        let (app, invalid) = crate::test_support::invalid_tx_app();
+        let pool_id = app.vectors().pool_id.as_str();
+
+        // every synthetic tx registers the vector pool
+        let expected: Vec<String> = app
+            .vectors()
+            .blocks
+            .iter()
+            .flat_map(|block| block.tx_hashes.iter().cloned())
+            .filter(|x| *x != invalid)
+            .collect();
+
+        let (status, bytes) = app.get_bytes(&format!("/pools/{pool_id}")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        let pool: Pool = serde_json::from_slice(&bytes).expect("failed to parse pool response");
+        assert_eq!(pool.registration, expected);
+        assert!(pool.retirement.is_empty());
     }
 
     /// Every synthetic block carries the same registration in its first

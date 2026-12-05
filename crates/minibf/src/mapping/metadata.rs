@@ -106,7 +106,9 @@ impl MetadataHistoryModelBuilder {
             txs.reverse();
         }
 
-        for tx in txs {
+        // db-sync records no metadata for a phase-2-invalid tx, and the
+        // label counts leave it out too
+        for tx in txs.iter().filter(|tx| tx.is_valid()) {
             let meta = tx.metadata();
 
             if let Some(label_content) = meta.find(self.label) {

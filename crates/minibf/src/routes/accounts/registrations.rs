@@ -146,6 +146,31 @@ mod tests {
         );
     }
 
+    /// A phase-2-invalid tx registers nothing, so it is not listed.
+    #[tokio::test]
+    async fn accounts_by_stake_registrations_skip_invalid_transactions() {
+        let (app, invalid) = crate::test_support::invalid_tx_app();
+        let stake_address = app.vectors().stake_address.as_str();
+
+        // every synthetic tx registers the account once
+        let expected: Vec<String> = app
+            .vectors()
+            .blocks
+            .iter()
+            .flat_map(|block| block.tx_hashes.iter().cloned())
+            .filter(|x| *x != invalid)
+            .collect();
+
+        let path = format!("/accounts/{stake_address}/registrations?count=100");
+        let (status, bytes) = app.get_bytes(&path).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let items: Vec<AccountRegistrationContentInner> =
+            serde_json::from_slice(&bytes).expect("failed to parse account registrations");
+        let listed: Vec<String> = items.into_iter().map(|x| x.tx_hash).collect();
+        assert_eq!(listed, expected);
+    }
+
     #[tokio::test]
     async fn accounts_by_stake_registrations_slot_constrained() {
         let app = TestApp::new();
