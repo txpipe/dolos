@@ -7,11 +7,7 @@ use blockfrost_openapi::models::drep_metadata::DrepMetadata;
 use dolos_cardano::model::DRepObservationState;
 use dolos_core::Domain;
 
-use crate::{
-    mapping::governance::dreps::parse_drep_id,
-    offchain::{fetch_drep_metadata, OnOverload},
-    Facade,
-};
+use crate::{mapping::governance::dreps::parse_drep_id, offchain::fetch_drep_metadata, Facade};
 
 use super::drep_key;
 
@@ -58,8 +54,7 @@ pub async fn drep_metadata<D: Domain>(
 
     // the cache the list fills, so one anchor reads alike on both endpoints
     // and a verified body is fetched once
-    let metadata =
-        fetch_drep_metadata(domain.inner.cache(), &gateways, anchor, OnOverload::Inline).await;
+    let metadata = fetch_drep_metadata(domain.inner.cache(), &gateways, anchor).await;
 
     Ok(Json(DrepMetadata {
         drep_id: parsed.drep_id,

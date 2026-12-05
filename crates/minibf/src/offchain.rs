@@ -6,12 +6,17 @@ use pallas::{
     crypto::hash::Hasher,
     ledger::primitives::{conway::Anchor, PoolMetadata},
 };
-use std::{convert::Infallible, future::Future, path::Path, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    convert::Infallible,
+    future::Future,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use crate::mapping::{
     anchor_fetch_budget, anchor_metadata_from_body, anchor_offchain_body,
-    offchain_connection_error, offchain_hash_mismatch_error, pool_connection_error,
-    pool_fetch_error, pool_offchain_body, PoolOffchainMetadata,
+    offchain_hash_mismatch_error, pool_fetch_error, pool_offchain_body, PoolOffchainMetadata,
 };
 
 // The fetch itself, with its public-address gate, redirect limit, `ipfs://`
@@ -41,48 +46,52 @@ pub const MAX_PENDING_LOADS: usize = 4 * MAX_CONCURRENT_FETCHES;
 /// most 512 bytes, so 64 fetches at once cost little memory.
 pub const MAX_CONCURRENT_POOL_FETCHES: usize = 64;
 
-/// The pending fill limit of the pool bodies namespace. At twice the
-/// concurrent limit, an admitted fetch gets a fill permit within one fetch
-/// timeout. Thus a single-pool request can finish within
-/// [`POOL_REQUEST_DEADLINE`].
+/// The pending fill limit of the pool bodies namespace, twice the concurrent
+/// one. A single-pool request never waits for a fill permit
+/// ([`OnOverload::Inline`]).
 pub const MAX_PENDING_POOL_LOADS: usize = 2 * MAX_CONCURRENT_POOL_FETCHES;
 
 /// A failed fetch is answered from the cache for this long, so a dead host
 /// costs one timeout per window instead of one per page render.
 const FAILURE_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// How long a single-pool request waits for its metadata, the wait for a fill
-/// permit included.
+/// How long a single-pool request waits on a fetch of its body already under
+/// way before it fetches its own url.
 const POOL_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Verified DRep bodies, keyed by the content hash of their anchor. The hash
 /// pins the content, so a body is immutable input and is kept in both tiers;
 /// every read checks it against the hash again.
 pub const DREP_OFFCHAIN: CacheNamespace = CacheNamespace::immutable("drep-offchain", 1)
-    .with_fill_limits(MAX_CONCURRENT_FETCHES, MAX_PENDING_LOADS);
+    .with_fill_limits(MAX_CONCURRENT_FETCHES, MAX_PENDING_LOADS)
+    .formerly("offchain");
 
-/// Failed DRep fetches, keyed by the content hash and url of their anchor, in
-/// memory only.
+/// Failed DRep fetches, keyed by the content hash and url of their anchor. A
+/// record carries the time of its failure and is ignored after
+/// [`FAILURE_TTL`]; it is kept in both tiers, so a full memory tier does not
+/// make a dead host fetched again on every request.
 pub const DREP_OFFCHAIN_FAILURES: CacheNamespace =
-    CacheNamespace::tip_scoped("drep-offchain-failures", 1, FAILURE_TTL);
+    CacheNamespace::immutable("drep-offchain-failures", 2).formerly("offchain-failures");
 
 /// Verified proposal bodies, kept and checked as [`DREP_OFFCHAIN`] keeps DRep
 /// bodies.
 pub const PROPOSAL_OFFCHAIN: CacheNamespace = CacheNamespace::immutable("proposal-offchain", 1)
     .with_fill_limits(MAX_CONCURRENT_FETCHES, MAX_PENDING_LOADS);
 
-/// Failed proposal fetches, keyed by content hash and url, in memory only.
+/// Failed proposal fetches, keyed by content hash and url, kept as
+/// [`DREP_OFFCHAIN_FAILURES`] keeps DRep failures.
 pub const PROPOSAL_OFFCHAIN_FAILURES: CacheNamespace =
-    CacheNamespace::tip_scoped("proposal-offchain-failures", 1, FAILURE_TTL);
+    CacheNamespace::immutable("proposal-offchain-failures", 2);
 
 /// Verified pool bodies, keyed by advertised content hash, kept and checked as
 /// [`DREP_OFFCHAIN`] keeps and checks DRep bodies.
 pub const POOL_OFFCHAIN: CacheNamespace = CacheNamespace::immutable("pool-offchain", 1)
     .with_fill_limits(MAX_CONCURRENT_POOL_FETCHES, MAX_PENDING_POOL_LOADS);
 
-/// Failed pool fetches, keyed by content hash and url, in memory only.
+/// Failed pool fetches, keyed by content hash and url, kept as
+/// [`DREP_OFFCHAIN_FAILURES`] keeps DRep failures.
 pub const POOL_OFFCHAIN_FAILURES: CacheNamespace =
-    CacheNamespace::tip_scoped("pool-offchain-failures", 1, FAILURE_TTL);
+    CacheNamespace::immutable("pool-offchain-failures", 2);
 
 /// The bodies and failures namespaces of one metadata kind.
 #[derive(Clone, Copy)]
@@ -187,10 +196,38 @@ pub enum OnOverload {
     /// Its anchor alone, unfetched, the way a list row past its page deadline
     /// goes out: a page shows what it has rather than wait on a backlog.
     Unfetched,
-    /// The fetch all the same, run within the caller's own request rather
-    /// than detached, so it lasts no longer than the request does: an
-    /// endpoint that serves one anchor owes its client the fetch or its error.
-    Inline,
+    /// The fetch all the same, never waiting for a fill permit: an endpoint
+    /// that serves one anchor owes its client the fetch or its error. It
+    /// waits on a fetch of the same body already under way for at most the
+    /// duration, then fetches its own url, within that fetch's own timeouts.
+    Inline(Duration),
+}
+
+/// A failed fetch as a failures namespace keeps it: when it failed, in
+/// seconds since the Unix epoch, and its error if Blockfrost reports one.
+#[derive(Serialize, Deserialize)]
+struct FailureRecord {
+    failed_at: u64,
+    error: Option<DrepsInnerMetadataError>,
+}
+
+impl FailureRecord {
+    fn new(failed_at: SystemTime, error: Option<DrepsInnerMetadataError>) -> Self {
+        let failed_at = failed_at
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+
+        Self { failed_at, error }
+    }
+
+    /// Whether it still answers for its location, younger than
+    /// [`FAILURE_TTL`]. One from the future, after a clock change, does not.
+    fn fresh(&self, now: SystemTime) -> bool {
+        let failed_at = UNIX_EPOCH + Duration::from_secs(self.failed_at);
+
+        now.duration_since(failed_at)
+            .is_ok_and(|age| age < FAILURE_TTL)
+    }
 }
 
 /// A failed fetch, as a cache fill reports it: the url it failed at, and its
@@ -300,8 +337,20 @@ fn cached<C: CacheStore>(
         }
     }
 
-    let failure = cache.get(namespaces.failures, &location.failure_key())?;
-    Some(MetadataBody::Failed(serde_json::from_slice(&failure).ok()?))
+    let key = location.failure_key();
+    let failure = cache.get(namespaces.failures, &key)?;
+
+    match serde_json::from_slice::<FailureRecord>(&failure) {
+        Ok(record) if record.fresh(SystemTime::now()) => Some(MetadataBody::Failed(record.error)),
+        // removed, so that the next failure is kept in its place
+        _ => {
+            if let Err(error) = cache.remove(namespaces.failures, &key) {
+                tracing::warn!(%error, "cannot remove an expired off-chain metadata failure");
+            }
+
+            None
+        }
+    }
 }
 
 async fn cached_body<C: CacheStore>(
@@ -336,15 +385,16 @@ pub async fn cached_drep_metadata<C: CacheStore>(
     .flatten()
 }
 
-/// The metadata of `anchor`, as both `/governance/dreps` and
-/// `/governance/dreps/{drep_id}/metadata` serve it: from the cache, else
-/// fetched and kept there.
+/// The metadata of `anchor` for `/governance/dreps/{drep_id}/metadata`: from
+/// the cache `/governance/dreps` fills, else fetched and kept there. Waits on
+/// a fetch already under way for at most [`anchor_fetch_budget`].
 pub async fn fetch_drep_metadata<C: CacheStore>(
     cache: &C,
     ipfs_gateways: &[String],
     anchor: &Anchor,
-    on_overload: OnOverload,
 ) -> DrepsInnerMetadata {
+    let on_overload = OnOverload::Inline(anchor_fetch_budget(&anchor.url, ipfs_gateways));
+
     fetch_anchor_metadata(cache, DREP_CACHE, ipfs_gateways, anchor, on_overload).await
 }
 
@@ -356,7 +406,7 @@ pub async fn fetch_listed_drep_metadata<C: CacheStore>(
     ipfs_gateways: &[String],
     anchor: &Anchor,
 ) -> DrepsInnerMetadata {
-    let body = load_missed_body(
+    let body = load_missed(
         cache,
         &MetadataLocation::from(anchor),
         DREP_CACHE,
@@ -378,31 +428,16 @@ async fn fetch_anchor_body(
 }
 
 /// The metadata of a proposal anchor, from the cache, else fetched and kept.
-/// Waits at most [`anchor_fetch_budget`], the wait for a fill permit included.
-/// Past it, reports a connection error, as a fetch timeout does.
+/// Waits on a fetch already under way for at most [`anchor_fetch_budget`],
+/// then fetches its own url, whose timeouts add up to the same budget.
 pub async fn fetch_proposal_metadata<C: CacheStore>(
     cache: &C,
     ipfs_gateways: &[String],
     anchor: &Anchor,
 ) -> DrepsInnerMetadata {
-    let load = fetch_anchor_metadata(
-        cache,
-        PROPOSAL_CACHE,
-        ipfs_gateways,
-        anchor,
-        OnOverload::Inline,
-    );
+    let on_overload = OnOverload::Inline(anchor_fetch_budget(&anchor.url, ipfs_gateways));
 
-    let deadline = anchor_fetch_budget(&anchor.url, ipfs_gateways);
-
-    // a fetch under way continues and keeps its own result
-    tokio::time::timeout(deadline, load)
-        .await
-        .unwrap_or_else(|_| {
-            let mut out = unfetched(anchor);
-            out.error = Some(Box::new(offchain_connection_error(&anchor.url)));
-            out
-        })
+    fetch_anchor_metadata(cache, PROPOSAL_CACHE, ipfs_gateways, anchor, on_overload).await
 }
 
 async fn fetch_anchor_metadata<C: CacheStore>(
@@ -468,18 +503,15 @@ pub async fn cached_pool_metadata<C: CacheStore>(
 }
 
 /// The metadata of a pool and its last fetch error, for a single-pool request.
-/// Waits at most [`POOL_REQUEST_DEADLINE`]. Past it, reports a connection
-/// error, as a fetch timeout does.
+/// Waits on a fetch already under way for at most [`POOL_REQUEST_DEADLINE`],
+/// then fetches its own url, within the fetch's own timeout.
 pub async fn fetch_pool_metadata<C: CacheStore>(
     cache: &C,
     metadata: &PoolMetadata,
 ) -> PoolMetadataLoad {
-    let load = load_pool_metadata(cache, metadata, OnOverload::Inline, fetch_pool_body);
+    let on_overload = OnOverload::Inline(POOL_REQUEST_DEADLINE);
 
-    // a fetch under way continues and keeps its own result
-    tokio::time::timeout(POOL_REQUEST_DEADLINE, load)
-        .await
-        .unwrap_or_else(|_| (None, Some(pool_connection_error(&metadata.url))))
+    load_pool_metadata(cache, metadata, on_overload, fetch_pool_body).await
 }
 
 /// The metadata of a pool and its last fetch error, for a list row that has
@@ -488,7 +520,7 @@ pub async fn fetch_listed_pool_metadata<C: CacheStore>(
     cache: &C,
     metadata: &PoolMetadata,
 ) -> PoolMetadataLoad {
-    let body = load_missed_body(
+    let body = load_missed(
         cache,
         &MetadataLocation::from(metadata),
         POOL_CACHE,
@@ -550,11 +582,11 @@ where
         return cached;
     }
 
-    load_missed_body(cache, location, namespaces, on_overload, fetch).await
+    load_missed(cache, location, namespaces, on_overload, fetch).await
 }
 
 /// [`load_body`] for a caller that has just missed the cache for `location`.
-async fn load_missed_body<C, F, Fut>(
+async fn load_missed<C, F, Fut>(
     cache: &C,
     location: &MetadataLocation,
     namespaces: MetadataCache,
@@ -566,33 +598,105 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
 {
-    let filled = match shared_fill(cache, location, namespaces, on_overload, &fetch).await {
-        None => return MetadataBody::Unfetched,
-        // a namespace that failed to register, which `register` warned of
-        Some(Err(CacheError::UnknownNamespace(_))) => {
-            return uncached(cache, location, namespaces, fetch()).await
+    match on_overload {
+        OnOverload::Unfetched => load_listed(cache, location, namespaces, fetch).await,
+        OnOverload::Inline(deadline) => {
+            load_now(cache, location, namespaces, deadline, fetch).await
         }
-        Some(filled) => filled,
+    }
+}
+
+/// [`load_missed`] for a list row: past the pending fill limit, or when its
+/// shared retry also failed at another url, it goes out unfetched.
+async fn load_listed<C, F, Fut>(
+    cache: &C,
+    location: &MetadataLocation,
+    namespaces: MetadataCache,
+    fetch: F,
+) -> MetadataBody
+where
+    C: CacheStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
+{
+    let Some(filled) = shared_fill(cache, location, namespaces, &fetch).await else {
+        return MetadataBody::Unfetched;
     };
 
     // a joined fill can fail at another url: retry the own url in one shared fill
     let filled = if failed_elsewhere(&filled, location) {
-        match shared_fill(cache, location, namespaces, on_overload, &fetch).await {
-            None => return MetadataBody::Unfetched,
-            Some(filled) if failed_elsewhere(&filled, location) => match on_overload {
-                OnOverload::Unfetched => return MetadataBody::Unfetched,
-                OnOverload::Inline => inline_fill(cache, location, namespaces, fetch()).await,
-            },
-            Some(filled) => filled,
+        match shared_fill(cache, location, namespaces, &fetch).await {
+            Some(filled) if !failed_elsewhere(&filled, location) => filled,
+            _ => return MetadataBody::Unfetched,
         }
     } else {
         filled
     };
 
+    settle(cache, location, namespaces, filled, &fetch).await
+}
+
+/// [`load_missed`] for a single-item request. It waits until `deadline` on
+/// fills of its body already under way, at another url maybe, and otherwise
+/// fetches its own url without waiting for a fill permit.
+async fn load_now<C, F, Fut>(
+    cache: &C,
+    location: &MetadataLocation,
+    namespaces: MetadataCache,
+    deadline: Duration,
+    fetch: F,
+) -> MetadataBody
+where
+    C: CacheStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
+{
+    let join_by = tokio::time::Instant::now() + deadline;
+
+    let fill = || {
+        let fill = fill_body(cache.clone(), location.clone(), namespaces, fetch());
+        let join_within = join_by.saturating_duration_since(tokio::time::Instant::now());
+
+        cache.get_or_fill_now(namespaces.bodies, &location.hash, fill, join_within)
+    };
+
+    // a joined fill can fail at another url: retry the own url in one shared
+    // fill, and past a second such failure fetch it alone
+    let mut filled = fill().await;
+
+    if failed_elsewhere(&filled, location) {
+        filled = fill().await;
+    }
+
+    if failed_elsewhere(&filled, location) {
+        return uncached(cache, location, namespaces, fetch()).await;
+    }
+
+    settle(cache, location, namespaces, filled, &fetch).await
+}
+
+/// The body a fill of `location` settled to. A fill that never ran its fetch,
+/// on an unregistered namespace or dropped, falls back to an uncached fetch.
+async fn settle<C, F, Fut>(
+    cache: &C,
+    location: &MetadataLocation,
+    namespaces: MetadataCache,
+    filled: Result<Bytes, CacheError>,
+    fetch: &F,
+) -> MetadataBody
+where
+    C: CacheStore,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send + 'static,
+{
     match filled {
         Ok(body) if location.holds_hash(&body) => MetadataBody::Verified(body),
         // the next read drops it
         Ok(_) => MetadataBody::Unfetched,
+        // a namespace that failed to register, which `register` warned of
+        Err(CacheError::UnknownNamespace(_)) => {
+            uncached(cache, location, namespaces, fetch()).await
+        }
         Err(error) => match error.downcast_fill::<FetchFailed>() {
             Some(failed) => MetadataBody::Failed(failed.error.clone()),
             // a fill that panicked or was dropped
@@ -625,13 +729,12 @@ where
     }
 }
 
-/// Joins or starts the fill of `location` on its own task. At the pending fill
-/// limit, `on_overload` decides, and `None` means unfetched.
+/// Joins or starts the fill of `location` on its own task. `None` means the
+/// pending fill limit refused it.
 async fn shared_fill<C, F, Fut>(
     cache: &C,
     location: &MetadataLocation,
     namespaces: MetadataCache,
-    on_overload: OnOverload,
     fetch: &F,
 ) -> Option<Result<Bytes, CacheError>>
 where
@@ -647,31 +750,9 @@ where
         .get_or_fill_async(namespaces.bodies, &location.hash, fill)
         .await
     {
-        Err(CacheError::Overloaded) => match on_overload {
-            OnOverload::Unfetched => None,
-            // within the same fetch bound as a detached load
-            OnOverload::Inline => Some(inline_fill(cache, location, namespaces, fetch()).await),
-        },
+        Err(CacheError::Overloaded) => None,
         filled => Some(filled),
     }
-}
-
-/// Fills `location` in the caller's task, within the concurrent fill limit.
-async fn inline_fill<C, Fut>(
-    cache: &C,
-    location: &MetadataLocation,
-    namespaces: MetadataCache,
-    fetch: Fut,
-) -> Result<Bytes, CacheError>
-where
-    C: CacheStore,
-    Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>> + Send,
-{
-    let fill = fill_body(cache.clone(), location.clone(), namespaces, fetch);
-
-    cache
-        .fill_inline(namespaces.bodies, &location.hash, fill)
-        .await
 }
 
 /// Whether `filled` failed at another url than `location`'s.
@@ -728,7 +809,20 @@ async fn keep_failure<C: CacheStore>(
     namespaces: MetadataCache,
     failure: &Option<DrepsInnerMetadataError>,
 ) {
-    let Ok(value) = serde_json::to_vec(failure) else {
+    keep_failure_at(cache, location, namespaces, failure, SystemTime::now()).await
+}
+
+/// [`keep_failure`] as of `failed_at`.
+async fn keep_failure_at<C: CacheStore>(
+    cache: &C,
+    location: &MetadataLocation,
+    namespaces: MetadataCache,
+    failure: &Option<DrepsInnerMetadataError>,
+    failed_at: SystemTime,
+) {
+    let record = FailureRecord::new(failed_at, failure.clone());
+
+    let Ok(value) = serde_json::to_vec(&record) else {
         return;
     };
 
@@ -796,6 +890,9 @@ mod tests {
         },
     };
     use tokio::sync::Semaphore;
+
+    /// A single-item request's choice, with a deadline no test reaches.
+    const INLINE: OnOverload = OnOverload::Inline(Duration::from_secs(30));
 
     fn memory_cache() -> impl CacheStore {
         let cache = TieredCache::memory(&CacheConfig::default(), QueryLimiter::default());
@@ -930,12 +1027,7 @@ mod tests {
         let metadata = pool_metadata(POOL_BODY);
         let calls = Arc::new(AtomicUsize::new(0));
         let load = |metadata, body| {
-            load_pool_metadata(
-                &cache,
-                metadata,
-                OnOverload::Inline,
-                serving_pool(body, &calls),
-            )
+            load_pool_metadata(&cache, metadata, INLINE, serving_pool(body, &calls))
         };
         load(&metadata, POOL_BODY).await;
 
@@ -966,13 +1058,13 @@ mod tests {
         let metadata = pool_metadata(POOL_BODY);
         let failure = crate::mapping::pool_connection_error(&metadata.url);
         let failing = failing_pool(&failure);
-        load_pool_metadata(&cache, &metadata, OnOverload::Inline, failing).await;
+        load_pool_metadata(&cache, &metadata, INLINE, failing).await;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let mut moved = metadata.clone();
         moved.url.push_str("?mirror");
         let serve = serving_pool(POOL_BODY, &calls);
-        let (fetched, error) = load_pool_metadata(&cache, &moved, OnOverload::Inline, serve).await;
+        let (fetched, error) = load_pool_metadata(&cache, &moved, INLINE, serve).await;
         assert_eq!(fetched.unwrap().ticker, "POOL");
         assert!(error.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -983,13 +1075,7 @@ mod tests {
         let cache = memory_cache();
         let metadata = pool_metadata(POOL_BODY);
         let failure = crate::mapping::pool_connection_error(&metadata.url);
-        load_pool_metadata(
-            &cache,
-            &metadata,
-            OnOverload::Inline,
-            failing_pool(&failure),
-        )
-        .await;
+        load_pool_metadata(&cache, &metadata, INLINE, failing_pool(&failure)).await;
 
         let kept = cached_body(&cache, &MetadataLocation::from(&metadata), POOL_CACHE).await;
         assert!(matches!(kept, Some(MetadataBody::Failed(Some(error))) if error == failure));
@@ -1000,21 +1086,13 @@ mod tests {
         let cache = memory_cache();
         let metadata = pool_metadata(POOL_BODY);
         let (missing, error) =
-            load_pool_metadata(&cache, &metadata, OnOverload::Inline, |_| async {
-                Err(None)
-            })
-            .await;
+            load_pool_metadata(&cache, &metadata, INLINE, |_| async { Err(None) }).await;
         assert!(missing.is_none());
         assert!(error.is_none());
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let (missing, error) = load_pool_metadata(
-            &cache,
-            &metadata,
-            OnOverload::Inline,
-            serving_pool(POOL_BODY, &calls),
-        )
-        .await;
+        let (missing, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls)).await;
         assert!(missing.is_none());
         assert!(error.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1023,7 +1101,7 @@ mod tests {
             let (missing, error) = load_pool_metadata(
                 &cache,
                 &pool_metadata(body),
-                OnOverload::Inline,
+                INLINE,
                 serving_pool(body, &calls),
             )
             .await;
@@ -1043,13 +1121,8 @@ mod tests {
         cache_verified_body(&cache, DREP_OFFCHAIN.name, &anchor, POOL_BODY).await;
 
         let failure = crate::mapping::pool_connection_error(&metadata.url);
-        let (missing, error) = load_pool_metadata(
-            &cache,
-            &metadata,
-            OnOverload::Inline,
-            failing_pool(&failure),
-        )
-        .await;
+        let (missing, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, failing_pool(&failure)).await;
         assert!(missing.is_none());
         assert_eq!(error, Some(failure));
 
@@ -1062,7 +1135,7 @@ mod tests {
             &cache,
             DREP_CACHE,
             &anchor,
-            OnOverload::Inline,
+            INLINE,
             serving(POOL_BODY, &calls),
         )
         .await;
@@ -1090,13 +1163,9 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
 
         for expected in [1, 2] {
-            let (fetched, error) = load_pool_metadata(
-                &cache,
-                &metadata,
-                OnOverload::Inline,
-                serving_pool(POOL_BODY, &calls),
-            )
-            .await;
+            let (fetched, error) =
+                load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls))
+                    .await;
             assert_eq!(fetched.unwrap().ticker, "POOL");
             assert!(error.is_none());
             assert_eq!(calls.load(Ordering::SeqCst), expected);
@@ -1115,23 +1184,14 @@ mod tests {
         let failure = crate::mapping::pool_connection_error(&metadata.url);
         let calls = Arc::new(AtomicUsize::new(0));
 
-        let (_, error) = load_pool_metadata(
-            &cache,
-            &metadata,
-            OnOverload::Inline,
-            failing_pool(&failure),
-        )
-        .await;
+        let (_, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, failing_pool(&failure)).await;
         assert_eq!(error, Some(failure));
 
         for expected in [1, 2] {
-            let (fetched, _) = load_pool_metadata(
-                &cache,
-                &metadata,
-                OnOverload::Inline,
-                serving_pool(POOL_BODY, &calls),
-            )
-            .await;
+            let (fetched, _) =
+                load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls))
+                    .await;
             assert_eq!(fetched.unwrap().ticker, "POOL");
             assert_eq!(calls.load(Ordering::SeqCst), expected);
         }
@@ -1153,7 +1213,7 @@ mod tests {
             }
         };
 
-        let request = load_pool_metadata(&cache, &metadata, OnOverload::Inline, held);
+        let request = load_pool_metadata(&cache, &metadata, INLINE, held);
         let cancelled = tokio::time::timeout(Duration::from_millis(100), request).await;
         assert!(cancelled.is_err());
 
@@ -1190,7 +1250,7 @@ mod tests {
             );
             let started = std::sync::Mutex::new(Some(started));
             async move {
-                load_pool_metadata(&cache, &dead, OnOverload::Inline, move |_| {
+                load_pool_metadata(&cache, &dead, INLINE, move |_| {
                     let (failure, release) = (failure.clone(), release.clone());
                     let started = started.lock().unwrap().take();
                     async move {
@@ -1214,7 +1274,7 @@ mod tests {
         let second = tokio::spawn({
             let (cache, moved) = (cache.clone(), moved.clone());
             async move {
-                load_pool_metadata(&cache, &moved, OnOverload::Inline, move |metadata| {
+                load_pool_metadata(&cache, &moved, INLINE, move |metadata| {
                     if let Some(joining) = joining.lock().unwrap().take() {
                         let _ = joining.send(());
                     }
@@ -1269,7 +1329,7 @@ mod tests {
 
         let first = tokio::spawn({
             let (cache, dead, fetch) = (cache.clone(), dead.clone(), failing(&dead.url));
-            async move { load_pool_metadata(&cache, &dead, OnOverload::Inline, fetch).await }
+            async move { load_pool_metadata(&cache, &dead, INLINE, fetch).await }
         });
         within(async {
             while calls.load(Ordering::SeqCst) < 1 {
@@ -1298,7 +1358,7 @@ mod tests {
                 failing(&third.url),
             );
             async move {
-                load_pool_metadata(&cache, &third, OnOverload::Inline, move |metadata| {
+                load_pool_metadata(&cache, &third, INLINE, move |metadata| {
                     joined.fetch_add(1, Ordering::SeqCst);
                     fetch(metadata)
                 })
@@ -1368,7 +1428,7 @@ mod tests {
             );
             let started = std::sync::Mutex::new(Some(started));
             async move {
-                load_pool_metadata(&cache, &dead, OnOverload::Inline, move |_| {
+                load_pool_metadata(&cache, &dead, INLINE, move |_| {
                     let (failure, release) = (failure.clone(), release.clone());
                     let started = started.lock().unwrap().take();
                     async move {
@@ -1393,7 +1453,7 @@ mod tests {
                 let (cache, moved, gated, joined) =
                     (cache.clone(), moved.clone(), gated.clone(), joined.clone());
                 tokio::spawn(async move {
-                    load_pool_metadata(&cache, &moved, OnOverload::Inline, |_| {
+                    load_pool_metadata(&cache, &moved, INLINE, |_| {
                         joined.fetch_add(1, Ordering::SeqCst);
                         let fetched = gated.fetch(POOL_BODY.to_vec())(anchor(POOL_BODY));
                         async move { fetched.await.map_err(Some) }
@@ -1575,10 +1635,8 @@ mod tests {
             PROPOSAL_OFFCHAIN_FAILURES,
             POOL_OFFCHAIN_FAILURES,
         ] {
-            let ten_minutes = Validity::TipScoped {
-                ttl: Duration::from_secs(600),
-            };
-            assert_eq!(failures.validity, ten_minutes, "{}", failures.name);
+            assert_eq!(failures.validity, Validity::Immutable, "{}", failures.name);
+            assert_eq!(failures.version, 2, "{}", failures.name);
         }
 
         for (bodies, concurrent, pending) in [
@@ -1593,23 +1651,18 @@ mod tests {
             };
             assert_eq!(bodies.fill_limits, Some(limits), "{}", bodies.name);
         }
+
+        assert_eq!(DREP_OFFCHAIN.formerly, Some("offchain"));
+        assert_eq!(DREP_OFFCHAIN_FAILURES.formerly, Some("offchain-failures"));
     }
 
-    /// A failure answers until its TTL passes, then the anchor is fetched
-    /// again; the TTL is shortened here to keep the test fast.
+    /// A failure answers until it is [`FAILURE_TTL`] old. Then the anchor is
+    /// fetched again, and a new failure takes the old one's place.
     #[tokio::test]
     async fn a_failure_is_served_until_its_ttl_then_refetched() {
-        let ttl = Duration::from_millis(200);
         let cache = memory_cache();
-        cache
-            .register(CacheNamespace::tip_scoped(
-                DREP_OFFCHAIN_FAILURES.name,
-                1,
-                ttl,
-            ))
-            .unwrap();
-
         let anchor = anchor(br#"{"body":"later"}"#);
+        let location = MetadataLocation::from(&anchor);
         let calls = Arc::new(AtomicUsize::new(0));
 
         let failing = {
@@ -1625,30 +1678,103 @@ mod tests {
             }
         };
 
-        let failed =
-            load_anchor_metadata(&cache, DREP_CACHE, &anchor, OnOverload::Unfetched, &failing)
-                .await;
+        let expired = SystemTime::now() - FAILURE_TTL - Duration::from_secs(1);
+        let old = Some(connection_error("https://old.invalid"));
+        keep_failure_at(&cache, &location, DREP_CACHE, &old, expired).await;
+
+        let failed = load_anchor_metadata(&cache, DREP_CACHE, &anchor, INLINE, &failing).await;
         assert_eq!(
-            failed.error.as_ref().unwrap().code,
-            MetadataError::ConnectionError
+            failed.error.as_deref(),
+            Some(&connection_error(&anchor.url))
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // the failure is kept before the fetch answers
         assert!(cached_drep_metadata(&cache, &anchor).await.is_some());
 
-        let served =
-            load_anchor_metadata(&cache, DREP_CACHE, &anchor, OnOverload::Unfetched, &failing)
-                .await;
+        let served = load_anchor_metadata(&cache, DREP_CACHE, &anchor, INLINE, &failing).await;
         assert_eq!(served, failed);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
-        tokio::time::sleep(ttl).await;
+    /// With the memory tier full of costlier entries, a failure is still
+    /// kept, on disk, so the next request does not fetch the dead host again.
+    #[tokio::test]
+    async fn a_failure_is_kept_while_the_memory_tier_is_full() {
+        use dolos_core::config::StorageConfig;
 
-        let fetch = serving(br#"{"body":"later"}"#, &calls);
-        let refetched =
-            load_anchor_metadata(&cache, DREP_CACHE, &anchor, OnOverload::Unfetched, fetch).await;
-        assert!(refetched.error.is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut config = StorageConfig::default();
+        config.cache.memory_mb = 1;
+        let domain = ToyDomain::new(None, Some(config));
+        let cache = domain.cache();
+        register(cache);
+
+        let costly = CacheNamespace::tip_scoped("costly", 1, Duration::from_secs(3600));
+        cache.register(costly).unwrap();
+        let filler = vec![0u8; (1 << 20) - 64];
+        cache
+            .get_or_fill_async("costly", b"k", async move {
+                Ok::<_, Infallible>(CacheEntry::new(filler, u64::MAX))
+            })
+            .await
+            .unwrap();
+        assert!(cache.get("costly", b"k").is_some());
+
+        let metadata = pool_metadata(POOL_BODY);
+        let failure = crate::mapping::pool_connection_error(&metadata.url);
+        load_pool_metadata(cache, &metadata, INLINE, failing_pool(&failure)).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let serve = serving_pool(POOL_BODY, &calls);
+        let (missing, error) = load_pool_metadata(cache, &metadata, INLINE, serve).await;
+        assert!(missing.is_none());
+        assert_eq!(error, Some(failure));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(cache.get("costly", b"k").is_some());
+    }
+
+    /// The admission keys of the DRep namespaces before their rename still
+    /// apply: at 1, an entry costing 0 is not kept, so each request fetches.
+    #[tokio::test]
+    async fn the_former_drep_admission_keys_still_apply() {
+        let config = CacheConfig {
+            admission: [
+                ("offchain".to_string(), 1),
+                ("offchain-failures".to_string(), 1),
+            ]
+            .into(),
+            ..CacheConfig::default()
+        };
+        let cache = TieredCache::memory(&config, QueryLimiter::default());
+        register(&cache);
+        let body: &'static [u8] = br#"{"body":"renamed"}"#;
+        let anchor = anchor(body);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let failing = {
+            let calls = calls.clone();
+
+            move |anchor: Anchor| -> Fetch {
+                let calls = calls.clone();
+
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(connection_error(&anchor.url))
+                })
+            }
+        };
+
+        for expected in [1, 2] {
+            load_anchor_metadata(&cache, DREP_CACHE, &anchor, INLINE, &failing).await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+        }
+
+        for expected in [3, 4] {
+            let fetch = serving(body, &calls);
+            let fetched = load_anchor_metadata(&cache, DREP_CACHE, &anchor, INLINE, fetch).await;
+            assert!(fetched.json_metadata.is_some());
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+        }
     }
 
     #[tokio::test]
@@ -1756,14 +1882,8 @@ mod tests {
         assert_eq!(unfetched_row, unfetched(&past));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        let inline = load_anchor_metadata(
-            &cache,
-            DREP_CACHE,
-            &past,
-            OnOverload::Inline,
-            serving(body, &calls),
-        )
-        .await;
+        let inline =
+            load_anchor_metadata(&cache, DREP_CACHE, &past, INLINE, serving(body, &calls)).await;
         assert_eq!(
             inline.json_metadata,
             Some(serde_json::json!({"body": "past"}))
@@ -1784,37 +1904,214 @@ mod tests {
         assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
     }
 
+    /// With every fill permit held by slow fetches, a single-proposal request
+    /// fetches at once, and answers within its budget with one call.
     #[tokio::test]
-    async fn inline_fetches_stay_within_the_fetch_bound() {
+    async fn an_inline_fetch_never_waits_for_a_fill_permit() {
         let cache = memory_cache();
-        cache
-            .register(CacheNamespace::immutable(DREP_OFFCHAIN.name, 1).with_fill_limits(2, 2))
-            .unwrap();
-
         let gated = Gated::default();
 
-        let load = |i: usize, on_overload: OnOverload| {
-            let body = format!("{{\"body\":{i}}}").into_bytes();
-            let (cache, anchor, fetch) = (cache.clone(), anchor(&body), gated.fetch(body));
-            tokio::spawn(async move {
-                load_anchor_metadata(&cache, DREP_CACHE, &anchor, on_overload, fetch).await
+        let held: Vec<_> = (0..MAX_CONCURRENT_FETCHES)
+            .map(|i| {
+                let body = format!("{{\"held\":{i}}}").into_bytes();
+                let (cache, anchor, fetch) = (cache.clone(), anchor(&body), gated.fetch(body));
+                tokio::spawn(async move {
+                    load_anchor_metadata(
+                        &cache,
+                        PROPOSAL_CACHE,
+                        &anchor,
+                        OnOverload::Unfetched,
+                        fetch,
+                    )
+                    .await
+                })
             })
-        };
+            .collect();
+        gated.wait_for_running(MAX_CONCURRENT_FETCHES).await;
 
-        let mut requests: Vec<_> = (0..2).map(|i| load(i, OnOverload::Unfetched)).collect();
-        gated.wait_for_running(2).await;
+        let body: &'static [u8] = br#"{"body":"now"}"#;
+        let anchor = anchor(body);
+        let budget = anchor_fetch_budget(&anchor.url, &[]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let on_overload = OnOverload::Inline(budget);
+        let load = load_anchor_metadata(
+            &cache,
+            PROPOSAL_CACHE,
+            &anchor,
+            on_overload,
+            serving(body, &calls),
+        );
 
-        requests.extend((2..4).map(|i| load(i, OnOverload::Inline)));
+        let fetched = tokio::time::timeout(budget, load)
+            .await
+            .expect("the request waited out its budget");
+        assert!(fetched.json_metadata.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        gated.open();
+        for request in held {
+            assert!(request.await.unwrap().json_metadata.is_some());
+        }
+    }
+
+    /// Past the pending limit, single-item requests for one anchor share one
+    /// fetch. The limits are shortened here to three fetches at once and one
+    /// pending.
+    #[tokio::test]
+    async fn inline_misses_past_the_pending_limit_share_one_fetch() {
+        let cache = memory_cache();
+        cache
+            .register(CacheNamespace::immutable(DREP_OFFCHAIN.name, 1).with_fill_limits(3, 1))
+            .unwrap();
+
+        let holding = Gated::default();
+        let held_body = br#"{"body":"held"}"#.to_vec();
+        let held = tokio::spawn({
+            let (cache, anchor, fetch) = (
+                cache.clone(),
+                anchor(&held_body),
+                holding.fetch(held_body.clone()),
+            );
+            async move {
+                load_anchor_metadata(&cache, DREP_CACHE, &anchor, OnOverload::Unfetched, fetch)
+                    .await
+            }
+        });
+        holding.wait_for_running(1).await;
+
+        let gated = Gated::default();
+        let body = br#"{"body":"shared"}"#.to_vec();
+        let requests: Vec<_> = (0..2)
+            .map(|_| {
+                let (cache, anchor, fetch) =
+                    (cache.clone(), anchor(&body), gated.fetch(body.clone()));
+                tokio::spawn(async move {
+                    load_anchor_metadata(&cache, DREP_CACHE, &anchor, INLINE, fetch).await
+                })
+            })
+            .collect();
+
+        gated.wait_for_running(1).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
         gated.open();
 
         for request in requests {
-            assert!(request.await.unwrap().json_metadata.is_some());
+            assert!(within(request).await.unwrap().json_metadata.is_some());
+        }
+        assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
+
+        holding.open();
+        assert!(within(held).await.unwrap().json_metadata.is_some());
+    }
+
+    /// A single-pool request that joins a fetch of its body at another url
+    /// waits on it only until its deadline, then fetches its own url.
+    #[tokio::test]
+    async fn a_request_waits_on_another_urls_fetch_until_its_deadline() {
+        let cache = memory_cache();
+        let held = pool_metadata(POOL_BODY);
+        let mut own = held.clone();
+        own.url = "https://mirror.invalid/pool.json".to_string();
+
+        let holding = Gated::default();
+        let started = tokio::spawn({
+            let (cache, held, fetch) = (
+                cache.clone(),
+                held.clone(),
+                holding.fetch(POOL_BODY.to_vec()),
+            );
+            async move {
+                load_pool_metadata(&cache, &held, OnOverload::Unfetched, move |_| {
+                    let fetched = fetch(anchor(POOL_BODY));
+                    async move { fetched.await.map_err(Some) }
+                })
+                .await
+            }
+        });
+        holding.wait_for_running(1).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let deadline = Duration::from_millis(200);
+        let serve = serving_pool(POOL_BODY, &calls);
+        let request = load_pool_metadata(&cache, &own, OnOverload::Inline(deadline), serve);
+        let (fetched, error) = within(request).await;
+        assert_eq!(fetched.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        holding.open();
+        within(started).await.unwrap();
+        assert_eq!(holding.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Past the pending limit, the single-pool and single-proposal endpoints
+    /// still fetch, and answer the fetch's error. Their fetches fail at once
+    /// here, without the network: a loopback url and an `ipfs://` url without
+    /// a gateway.
+    #[tokio::test]
+    async fn single_item_endpoints_fetch_past_the_pending_limit() {
+        let cache = memory_cache();
+
+        for bodies in [POOL_OFFCHAIN, PROPOSAL_OFFCHAIN] {
+            cache
+                .register(CacheNamespace::immutable(bodies.name, 1).with_fill_limits(1, 1))
+                .unwrap();
         }
 
-        assert_eq!(gated.calls.load(Ordering::SeqCst), 4);
-        assert_eq!(gated.most.load(Ordering::SeqCst), 2);
+        let holding = Gated::default();
+        let held_body = br#"{"body":"held"}"#.to_vec();
+        let mut held = Vec::new();
+
+        for namespace in [POOL_OFFCHAIN.name, PROPOSAL_OFFCHAIN.name] {
+            let (cache, fetch) = (cache.clone(), holding.fetch(held_body.clone()));
+            let key = Hasher::<256>::hash(&held_body);
+            held.push(tokio::spawn(async move {
+                let fill = async move {
+                    let fetched = fetch(anchor(&[0; 4])).await;
+                    Ok::<_, Infallible>(CacheEntry::new(fetched.unwrap(), 0))
+                };
+                cache.get_or_fill_async(namespace, key.as_ref(), fill).await
+            }));
+        }
+        holding.wait_for_running(2).await;
+
+        let pool = PoolMetadata {
+            url: "http://127.0.0.1:9/pool.json".to_string(),
+            hash: Hasher::<256>::hash(POOL_BODY).to_vec().into(),
+        };
+        let (missing, error) = within(fetch_pool_metadata(&cache, &pool)).await;
+        assert!(missing.is_none());
+        assert_eq!(error.unwrap().code, MetadataError::ConnectionError);
+
+        let proposal = Anchor {
+            url: "ipfs://bafyproposal".to_string(),
+            content_hash: Hasher::<256>::hash(b"proposal"),
+        };
+        let fetched = within(fetch_proposal_metadata(&cache, &[], &proposal)).await;
+        assert!(fetched.json_metadata.is_none());
+        assert!(fetched.error.is_some());
+
+        holding.open();
+        for fill in held {
+            within(fill).await.unwrap().unwrap();
+        }
+    }
+
+    /// A second request for one pool's metadata makes no outbound fetch.
+    #[tokio::test]
+    async fn a_second_request_for_a_pools_metadata_fetches_nothing() {
+        let cache = memory_cache();
+        let metadata = pool_metadata(POOL_BODY);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        for _ in 0..2 {
+            let serve = serving_pool(POOL_BODY, &calls);
+            let (fetched, error) = load_pool_metadata(&cache, &metadata, INLINE, serve).await;
+            assert_eq!(fetched.unwrap().ticker, "POOL");
+            assert!(error.is_none());
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
