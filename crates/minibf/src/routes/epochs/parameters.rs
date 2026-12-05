@@ -7,7 +7,10 @@ use dolos_core::Domain;
 
 use crate::{
     error::Error,
-    mapping::{epochs::ParametersModelBuilder, integral_json, IntoModel as _},
+    mapping::{
+        epochs::{ParametersJson, ParametersModelBuilder},
+        IntoModel as _,
+    },
     Facade,
 };
 
@@ -16,7 +19,7 @@ use super::{current_epoch, load_epoch_state, parse_epoch};
 pub async fn by_number_parameters<D: Domain>(
     State(domain): State<Facade<D>>,
     Path(number): Path<String>,
-) -> Result<Json<serde_json::Value>, Error>
+) -> Result<Json<ParametersJson>, Error>
 where
     Option<EpochState>: From<D::Entity>,
 {
@@ -34,7 +37,7 @@ where
         nonce: state.nonces.map(|x| x.active.to_string()),
     };
 
-    Ok(integral_json(model.into_model()?)?)
+    Ok(ParametersJson::new(model.into_model()?)?)
 }
 
 #[cfg(test)]
@@ -208,6 +211,158 @@ mod tests {
                 let (status, actual) = app.get_bytes(&path).await;
                 assert_eq!(status, StatusCode::OK);
                 assert_eq!(actual, expected, "response changed for {path}");
+            }
+        }
+    }
+
+    /// A JSON object's entries in the order the body writes them.
+    #[derive(Debug, PartialEq)]
+    struct Entries<T>(Vec<(String, T)>);
+
+    impl<T> Entries<T> {
+        fn keys(&self) -> Vec<&str> {
+            self.0.iter().map(|(key, _)| key.as_str()).collect()
+        }
+    }
+
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Entries<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct InOrder<T>(std::marker::PhantomData<T>);
+
+            impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for InOrder<T> {
+                type Value = Entries<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut entries = Vec::new();
+                    while let Some(entry) = map.next_entry()? {
+                        entries.push(entry);
+                    }
+                    Ok(Entries(entries))
+                }
+            }
+
+            deserializer.deserialize_map(InOrder(std::marker::PhantomData))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CostModelsBody {
+        cost_models: Entries<Entries<i64>>,
+        cost_models_raw: Entries<Vec<i64>>,
+    }
+
+    /// The cost models of hosted Blockfrost's `/epochs/latest/parameters` on
+    /// each network, in the order it writes them.
+    fn hosted_cost_models() -> [(&'static str, CostModelsBody); 3] {
+        let parse = |body: &str| serde_json::from_str(body).unwrap();
+
+        [
+            (
+                "mainnet",
+                parse(include_str!(
+                    "../../../testdata/blockfrost-epoch-parameters/mainnet-latest.json"
+                )),
+            ),
+            (
+                "preprod",
+                parse(include_str!(
+                    "../../../testdata/blockfrost-epoch-parameters/preprod-latest.json"
+                )),
+            ),
+            (
+                "preview",
+                parse(include_str!(
+                    "../../../testdata/blockfrost-epoch-parameters/preview-latest.json"
+                )),
+            ),
+        ]
+    }
+
+    /// Both parameters bodies of an app whose live cost models are `raw`.
+    async fn served_cost_models(raw: &Entries<Vec<i64>>) -> Vec<(String, CostModelsBody)> {
+        use dolos_cardano::{EpochValue, PParamValue};
+        use dolos_core::{StateStore as _, StateWriter as _};
+        use dolos_testing::{synthetic::SyntheticBlockConfig, toy_domain::ToyDomain};
+
+        let models: Vec<_> = raw
+            .0
+            .iter()
+            .map(|(language, values)| match language.as_str() {
+                "PlutusV1" => PParamValue::CostModelsPlutusV1(values.clone()),
+                "PlutusV2" => PParamValue::CostModelsPlutusV2(values.clone()),
+                "PlutusV3" => PParamValue::CostModelsPlutusV3(values.clone()),
+                other => panic!("unexpected language {other}"),
+            })
+            .collect();
+
+        let app = TestApp::new_with_cfg_and_setup(SyntheticBlockConfig::default(), |domain, _| {
+            let mut state = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+            let params = models.iter().cloned().fold(
+                state.pparams.live().cloned().unwrap_or_default(),
+                |params, model| params.with(model),
+            );
+            state.pparams = EpochValue::with_live(state.number, params);
+            let writer = domain.state().start_writer().unwrap();
+            writer.write_entity_typed(&(), &state).unwrap();
+            writer.commit().unwrap();
+        });
+        let epoch = app.tip_epoch();
+
+        let mut bodies = Vec::new();
+        for path in [
+            "/epochs/latest/parameters".to_string(),
+            format!("/epochs/{epoch}/parameters"),
+        ] {
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(status, StatusCode::OK);
+            bodies.push((path, serde_json::from_slice(&bytes).unwrap()));
+        }
+        bodies
+    }
+
+    /// Named cost models come in hosted Blockfrost's key order, not sorted.
+    #[tokio::test]
+    async fn epochs_parameters_write_cost_models_in_hosted_key_order() {
+        for (network, hosted) in hosted_cost_models() {
+            for (path, served) in served_cost_models(&hosted.cost_models_raw).await {
+                assert_eq!(
+                    served.cost_models.keys(),
+                    hosted.cost_models.keys(),
+                    "{network} {path}"
+                );
+
+                for ((language, served), (_, hosted)) in
+                    served.cost_models.0.iter().zip(&hosted.cost_models.0)
+                {
+                    assert_eq!(served.keys(), hosted.keys(), "{network} {path} {language}");
+                }
+            }
+        }
+    }
+
+    /// Reading each named model's values in the order they arrive gives back
+    /// its raw vector.
+    #[tokio::test]
+    async fn epochs_parameters_named_cost_models_rebuild_the_raw_vectors() {
+        for (network, hosted) in hosted_cost_models() {
+            for (path, served) in served_cost_models(&hosted.cost_models_raw).await {
+                let rebuilt: Vec<(String, Vec<i64>)> = served
+                    .cost_models
+                    .0
+                    .into_iter()
+                    .map(|(language, model)| {
+                        (language, model.0.into_iter().map(|(_, v)| v).collect())
+                    })
+                    .collect();
+
+                assert_eq!(Entries(rebuilt), served.cost_models_raw, "{network} {path}");
             }
         }
     }

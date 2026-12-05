@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use pallas::ledger::primitives::conway::CostModels;
+use serde::{ser::SerializeMap as _, Serialize, Serializer};
+use serde_json::Value;
 
 const V1_NAMES: [&str; 332] = [
     "addInteger-cpu-arguments-intercept",
@@ -1038,6 +1040,65 @@ fn get_name_for_value_index(plutus_version: u64, value_index: u64) -> &'static s
         V3_NAMES[value_index as usize]
     } else {
         "unknown"
+    }
+}
+
+/// A language's operation names, in the order of its raw vector.
+fn ledger_names(language: &str) -> &'static [&'static str] {
+    match language {
+        "PlutusV1" => &V1_NAMES,
+        "PlutusV2" => &V2_NAMES,
+        "PlutusV3" => &V3_NAMES,
+        _ => &[],
+    }
+}
+
+/// Named cost models, as [`map_cost_models_named`] builds them, written with
+/// each model's operations in the order of its raw vector, as Blockfrost
+/// writes them. `serde_json::Value` would sort them, and a client that reads
+/// the values in arrival order would rebuild a wrong raw vector.
+pub(crate) struct LedgerOrder<'a>(pub &'a Value);
+
+impl Serialize for LedgerOrder<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(models) = self.0.as_object() else {
+            return self.0.serialize(serializer);
+        };
+
+        let mut map = serializer.serialize_map(Some(models.len()))?;
+        for (language, model) in models {
+            map.serialize_entry(language, &NamedModel(ledger_names(language), model))?;
+        }
+        map.end()
+    }
+}
+
+/// One named model in the order of `names`; any key outside it goes last.
+struct NamedModel<'a>(&'static [&'static str], &'a Value);
+
+impl Serialize for NamedModel<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(names, model) = self;
+        let Some(model) = model.as_object() else {
+            return model.serialize(serializer);
+        };
+
+        let mut map = serializer.serialize_map(Some(model.len()))?;
+        let mut written = 0;
+        for name in names.iter() {
+            if let Some(value) = model.get(*name) {
+                map.serialize_entry(name, value)?;
+                written += 1;
+            }
+        }
+        if written < model.len() {
+            for (key, value) in model {
+                if !names.contains(&key.as_str()) {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+        }
+        map.end()
     }
 }
 
