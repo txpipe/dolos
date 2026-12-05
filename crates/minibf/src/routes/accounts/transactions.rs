@@ -499,6 +499,7 @@ mod tests {
         let walk = Pagination::default();
         for _ in 0..16 {
             let mut walked = ConsumedOutputs::new(&account, &walk);
+            assert!(matches!(walked, ConsumedOutputs::Walked(_)));
             let mut rows = vec![];
             for block in [&older, &current] {
                 rows.extend(
