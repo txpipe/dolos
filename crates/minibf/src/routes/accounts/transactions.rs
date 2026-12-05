@@ -7,11 +7,11 @@ use axum::{
 };
 use blockfrost_openapi::models::account_transactions_content_inner::AccountTransactionsContentInner;
 use dolos_cardano::{
-    indexes::{AsyncCardanoQueryExt, SlotOrder},
+    indexes::{archive_dimensions, AsyncCardanoQueryExt, SlotOrder},
     model::{AccountState, ProposalState},
     ChainSummary,
 };
-use dolos_core::{Domain, UtxoPosition};
+use dolos_core::{Domain, TxoRef, UtxoPosition};
 use futures_util::StreamExt;
 use pallas::ledger::traverse::{MultiEraBlock, MultiEraTx};
 
@@ -53,9 +53,89 @@ fn account_addresses_in_tx(
     Ok(addresses.into_iter().map(|(address, _)| address).collect())
 }
 
+/// The account's outputs that a walk forward from slot 0 has passed and no tx
+/// has spent yet: where each was produced, and its address.
+///
+/// Every output carrying the account's delegation part tags its block with the
+/// account, and the walk reads every block so tagged, so it passes each such
+/// output before any tx can spend it. An input it has not passed is not the
+/// account's, and no dependency tx needs reading.
+#[derive(Default)]
+struct WalkedOutputs {
+    unspent: HashMap<TxoRef, (UtxoPosition, String)>,
+    peak: usize,
+}
+
+impl WalkedOutputs {
+    /// [`account_addresses_in_tx`] for the next tx of the walk, resolving its
+    /// inputs against the outputs passed so far, then adding its own.
+    fn account_addresses_in_tx(
+        &mut self,
+        account: &[u8],
+        tx: &MultiEraTx<'_>,
+        position: UtxoPosition,
+    ) -> Result<Vec<String>, StatusCode> {
+        let mut addresses = HashMap::new();
+        let mut note = |address: &String, at: (UtxoPosition, usize)| {
+            addresses
+                .entry(address.clone())
+                .and_modify(|earliest| *earliest = at.min(*earliest))
+                .or_insert(at);
+        };
+
+        let hash = tx.hash();
+        let mut produced = vec![];
+        for (index, output) in tx.produces() {
+            let candidate = output
+                .address()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            if address_belongs_to_account(&candidate, account) {
+                let address = candidate.to_string();
+                note(&address, (position, index));
+                produced.push((TxoRef(hash, index as _), (position, address)));
+            }
+        }
+
+        for input in tx.consumes() {
+            if let Some((source, address)) = self.unspent.remove(&TxoRef::from(&input)) {
+                note(&address, (source, input.index() as usize));
+            }
+        }
+
+        self.unspent.extend(produced);
+        self.peak = self.peak.max(self.unspent.len());
+
+        let mut addresses: Vec<_> = addresses.into_iter().collect();
+        addresses.sort_unstable_by_key(|(_, position)| *position);
+        Ok(addresses.into_iter().map(|(address, _)| address).collect())
+    }
+}
+
+/// Where a scan finds the outputs the account's txs consume.
+enum ConsumedOutputs {
+    /// A walk forward from slot 0 has passed them itself.
+    Walked(WalkedOutputs),
+    /// Any other walk reads the dependency txs in blocks tagged with the
+    /// account.
+    Deps(InputDeps),
+}
+
+impl ConsumedOutputs {
+    fn new(account: &[u8], pagination: &Pagination) -> Self {
+        if matches!(pagination.order, Order::Asc) && pagination.from.is_none() {
+            Self::Walked(WalkedOutputs::default())
+        } else {
+            Self::Deps(
+                InputDeps::default().with_tag_filter(archive_dimensions::STAKE, account.to_vec()),
+            )
+        }
+    }
+}
+
 async fn find_account_txs_in_block<D>(
     domain: &Facade<D>,
-    deps: &mut InputDeps,
+    consumed: &mut ConsumedOutputs,
     account: &[u8],
     chain: &ChainSummary,
     pagination: &Pagination,
@@ -68,29 +148,37 @@ where
 
     let txs = block.txs();
 
-    // only the txs that will actually be scanned contribute dependencies
-    let scanned = txs
+    let scanned: Vec<_> = txs
         .iter()
         .enumerate()
         .filter(|(idx, _)| !pagination.should_skip(block.number(), *idx))
-        .map(|(_, tx)| tx);
+        .collect();
 
-    let mut resolver = deps.prepare(domain, scanned).await?;
+    let position = |idx| UtxoPosition::of_tx(block.slot(), idx);
+
+    let addresses: Vec<Vec<String>> = match consumed {
+        ConsumedOutputs::Walked(walked) => scanned
+            .iter()
+            .map(|(idx, tx)| walked.account_addresses_in_tx(account, tx, position(*idx)))
+            .collect::<Result<_, _>>()?,
+        ConsumedOutputs::Deps(deps) => {
+            // only the txs that will actually be scanned contribute dependencies
+            let mut resolver = deps
+                .prepare(domain, scanned.iter().map(|(_, tx)| *tx))
+                .await?;
+
+            scanned
+                .iter()
+                .map(|(idx, tx)| {
+                    account_addresses_in_tx(&mut resolver, account, tx, position(*idx))
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
 
     let mut matches = vec![];
 
-    for (idx, tx) in txs.iter().enumerate() {
-        if pagination.should_skip(block.number(), idx) {
-            continue;
-        }
-
-        let addresses = account_addresses_in_tx(
-            &mut resolver,
-            account,
-            tx,
-            UtxoPosition::of_tx(block.slot(), idx),
-        )?;
-
+    for ((idx, tx), addresses) in scanned.into_iter().zip(addresses) {
         let tx_hash = hex::encode(tx.hash().as_slice());
         let block_height = block.number() as i32;
         let block_time = chain.slot_time(block.slot()) as i32;
@@ -146,7 +234,7 @@ where
     );
 
     let mut matches = Vec::new();
-    let mut deps = InputDeps::default();
+    let mut consumed = ConsumedOutputs::new(&account, &pagination);
     let mut stream = Box::pin(stream);
 
     while let Some(res) = stream.next().await {
@@ -156,14 +244,28 @@ where
             continue;
         };
 
-        let mut txs =
-            find_account_txs_in_block(&domain, &mut deps, &account, &chain, &pagination, &block)
-                .await?;
+        let mut txs = find_account_txs_in_block(
+            &domain,
+            &mut consumed,
+            &account,
+            &chain,
+            &pagination,
+            &block,
+        )
+        .await?;
         matches.append(&mut txs);
 
         if matches.len() >= pagination.from() + pagination.count {
             break;
         }
+    }
+
+    if let ConsumedOutputs::Walked(walked) = &consumed {
+        tracing::debug!(
+            held = walked.unspent.len(),
+            peak = walked.peak,
+            "walked the account's outputs"
+        );
     }
 
     let transactions = matches
@@ -183,7 +285,12 @@ mod tests {
         test_support::{stake_address_accounts, TestApp, TestFault},
     };
     use blockfrost_openapi::models::account_transactions_content_inner::AccountTransactionsContentInner;
-    use dolos_core::{ArchiveIndexDelta, ArchiveStore, ArchiveWriter, ChainPoint, TxHash};
+    use std::sync::Arc;
+
+    use dolos_cardano::{indexes::CardanoIndexDeltaBuilder, owned::OwnedMultiEraOutput};
+    use dolos_core::{
+        ArchiveStore, ArchiveWriter, BlockSlot, ChainPoint, EraCbor, RawBlock, TxHash, UtxoValue,
+    };
     use dolos_testing::blocks::make_conway_block_with_txs_at;
     use pallas::{
         codec::utils::{KeepRaw, NonEmptySet},
@@ -231,6 +338,54 @@ mod tests {
         }
     }
 
+    fn input(transaction_id: TxHash, index: u64) -> TransactionInput {
+        TransactionInput {
+            transaction_id,
+            index,
+        }
+    }
+
+    /// Archive `blocks` indexed the way the roll indexes them: every consumed
+    /// input resolved against the outputs the blocks produce.
+    fn archive_indexed<D: Domain>(domain: &D, blocks: &[&RawBlock]) {
+        let mut produced = HashMap::new();
+        for raw in blocks {
+            let block = MultiEraBlock::decode(raw).unwrap();
+            for tx in block.txs() {
+                for (index, output) in tx.produces() {
+                    let value = UtxoValue::new(EraCbor::from(output), None);
+                    let output = OwnedMultiEraOutput::decode(Arc::new(value)).unwrap();
+                    produced.insert(TxoRef(tx.hash(), index as _), output);
+                }
+            }
+        }
+
+        let writer = domain.archive().start_writer().unwrap();
+        let mut indexes = CardanoIndexDeltaBuilder::new();
+        for raw in blocks {
+            let block = MultiEraBlock::decode(raw).unwrap();
+            writer
+                .apply(&ChainPoint::Specific(block.slot(), block.hash()), raw)
+                .unwrap();
+            indexes.index_block(&block, &produced);
+        }
+        writer.apply_index(&indexes.build()).unwrap();
+        writer.commit().unwrap();
+    }
+
+    fn tagged_deps(account: &[u8]) -> ConsumedOutputs {
+        ConsumedOutputs::Deps(
+            InputDeps::default().with_tag_filter(archive_dimensions::STAKE, account.to_vec()),
+        )
+    }
+
+    fn deps(consumed: &ConsumedOutputs) -> &InputDeps {
+        match consumed {
+            ConsumedOutputs::Deps(deps) => deps,
+            ConsumedOutputs::Walked(_) => unreachable!("a walk reads no dependency"),
+        }
+    }
+
     async fn assert_output_position_order(valid: bool) {
         let app = TestApp::new();
         let domain = app.facade();
@@ -247,11 +402,6 @@ mod tests {
         let [a, b, c, d, e, f, reference_only, inactive] = addresses.as_slice() else {
             unreachable!()
         };
-        let input = |transaction_id: TxHash, index| TransactionInput {
-            transaction_id,
-            index,
-        };
-
         let oldest = tx_body(&[
             a.clone(),
             a.clone(),
@@ -301,30 +451,15 @@ mod tests {
             None,
         );
 
-        let writer = domain.archive().start_writer().unwrap();
-        for raw in [&older, &current] {
-            let block = MultiEraBlock::decode(raw).unwrap();
-            writer
-                .apply(&ChainPoint::Specific(block.slot(), block.hash()), raw)
-                .unwrap();
-            writer
-                .apply_index(&[ArchiveIndexDelta {
-                    slot: block.slot(),
-                    block_hash: block.hash().to_vec(),
-                    block_number: Some(block.number()),
-                    tx_hashes: block.txs().iter().map(|tx| tx.hash().to_vec()).collect(),
-                    tags: vec![],
-                }])
-                .unwrap();
-        }
-        writer.commit().unwrap();
+        // tagged as the roll tags them: dependency reads follow the tags
+        archive_indexed(&*domain, &[&older, &current]);
 
         let expected: Vec<_> = addresses[..if valid { 6 } else { 5 }]
             .iter()
             .map(|address| Address::from_bytes(address).unwrap().to_string())
             .collect();
         let chain = domain.get_chain_summary().unwrap();
-        let mut deps = InputDeps::default();
+        let mut consumed = tagged_deps(&account);
         for order in [Order::Asc, Order::Desc] {
             let pagination = Pagination {
                 order,
@@ -336,7 +471,7 @@ mod tests {
             };
             let rows = find_account_txs_in_block(
                 &domain,
-                &mut deps,
+                &mut consumed,
                 &account,
                 &chain,
                 &pagination,
@@ -353,7 +488,32 @@ mod tests {
                 expected.reverse();
             }
             assert_eq!(actual, expected, "order={order:?}, valid={valid}");
-            assert_eq!(deps.fetches(), 4);
+            // read once for both orders; the hash no block holds is located,
+            // never read
+            assert_eq!(deps(&consumed).fetches(), 3);
+        }
+
+        // the walk passes both blocks itself and answers the same order;
+        // repeated, because a tie between two positions would fall to the
+        // order of a hash map
+        let walk = Pagination::default();
+        for _ in 0..16 {
+            let mut walked = ConsumedOutputs::new(&account, &walk);
+            assert!(matches!(walked, ConsumedOutputs::Walked(_)));
+            let mut rows = vec![];
+            for block in [&older, &current] {
+                rows.extend(
+                    find_account_txs_in_block(&domain, &mut walked, &account, &chain, &walk, block)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let actual: Vec<_> = rows
+                .into_iter()
+                .filter(|row| row.tx_hash == spending_hash)
+                .map(|row| row.address)
+                .collect();
+            assert_eq!(actual, expected, "walk, valid={valid}");
         }
     }
 
@@ -365,6 +525,422 @@ mod tests {
     #[tokio::test]
     async fn accounts_by_stake_transactions_orders_only_consumed_and_produced_collateral() {
         assert_output_position_order(false).await;
+    }
+
+    /// Blocks past the synthetic chain's tip where the account's outputs are
+    /// spent in a later block and in the same block, by valid txs and through
+    /// the collateral of phase-2-invalid ones, beside a block of outputs the
+    /// account never owns.
+    struct SpendingChain {
+        app: TestApp,
+        account: Vec<u8>,
+        addresses: Vec<String>,
+        heights: [u64; 4],
+        /// The third block, which spends the account's outputs.
+        spending: RawBlock,
+        /// The tx of the untagged block, which the third block also spends.
+        foreign: TxHash,
+        hashes: HashMap<&'static str, String>,
+    }
+
+    impl SpendingChain {
+        async fn new() -> Self {
+            let app = TestApp::new();
+            let domain = app.facade();
+            let account = Address::from_bech32(&app.vectors().stake_address)
+                .unwrap()
+                .to_vec();
+            let tip = app.tip_height().await;
+            let tip_slot = domain.get_tip_slot().unwrap();
+            let heights = [tip + 1, tip + 2, tip + 3, tip + 4];
+            let slot = |n: u64| -> BlockSlot { tip_slot + 1_000 * n };
+
+            let owned: Vec<_> = (0xc0..0xc6)
+                .map(|payment| {
+                    stake_address_accounts::base(&stake_address_accounts::primary(), payment)
+                })
+                .collect();
+            let [a, b, c, d, e, f] = owned.as_slice() else {
+                unreachable!()
+            };
+            let foreign = stake_address_accounts::base(&stake_address_accounts::other(), 0xc9);
+
+            let paid = tx_body(&[a.clone(), a.clone(), b.clone(), foreign.clone()]);
+            let paid_hash = paid.compute_hash();
+            let mut refunded = tx_body(std::slice::from_ref(a));
+            refunded.collateral_return = Some(output(c));
+            let refunded_hash = refunded.compute_hash();
+            let (_, first) = make_conway_block_with_txs_at(
+                slot(1),
+                heights[0],
+                None,
+                vec![(paid, true), (refunded, false)],
+                None,
+            );
+
+            let unowned = tx_body(&[foreign.clone(), foreign.clone()]);
+            let unowned_hash = unowned.compute_hash();
+            let (_, second) = make_conway_block_with_txs_at(
+                slot(2),
+                heights[1],
+                None,
+                vec![(unowned, true)],
+                None,
+            );
+
+            let same_block = tx_body(std::slice::from_ref(d));
+            let same_block_hash = same_block.compute_hash();
+            let mut spend = tx_body(&[e.clone(), foreign.clone()]);
+            spend.inputs = vec![
+                input(same_block_hash, 0),
+                input(paid_hash, 1),
+                input(refunded_hash, 1),
+                input(unowned_hash, 0),
+                input([0xff; 32].into(), 0),
+            ]
+            .into();
+            spend.collateral = NonEmptySet::from_vec(vec![input(paid_hash, 2)]);
+            let spend_hash = spend.compute_hash();
+            let mut fail = tx_body(std::slice::from_ref(a));
+            fail.inputs = vec![input(paid_hash, 0)].into();
+            fail.collateral =
+                NonEmptySet::from_vec(vec![input(paid_hash, 2), input(unowned_hash, 1)]);
+            fail.collateral_return = Some(output(f));
+            let fail_hash = fail.compute_hash();
+            let (_, spending) = make_conway_block_with_txs_at(
+                slot(3),
+                heights[2],
+                None,
+                vec![(same_block, true), (spend, true), (fail, false)],
+                None,
+            );
+
+            // a block the account is tagged in only through what it spends
+            let mut later = tx_body(std::slice::from_ref(&foreign));
+            later.inputs = vec![
+                input(spend_hash, 0),
+                input(fail_hash, 1),
+                input(paid_hash, 0),
+            ]
+            .into();
+            let later_hash = later.compute_hash();
+            let (_, fourth) =
+                make_conway_block_with_txs_at(slot(4), heights[3], None, vec![(later, true)], None);
+
+            archive_indexed(&*domain, &[&first, &second, &spending, &fourth]);
+
+            let addresses = owned
+                .iter()
+                .map(|address| Address::from_bytes(address).unwrap().to_string())
+                .collect();
+            let hashes = [
+                ("paid", paid_hash),
+                ("refunded", refunded_hash),
+                ("same_block", same_block_hash),
+                ("spend", spend_hash),
+                ("fail", fail_hash),
+                ("later", later_hash),
+            ]
+            .into_iter()
+            .map(|(name, hash)| (name, hash.to_string()))
+            .collect();
+
+            Self {
+                app,
+                account,
+                addresses,
+                heights,
+                spending,
+                foreign: unowned_hash,
+                hashes,
+            }
+        }
+
+        /// Every row the route answers for `query`, page after page.
+        async fn rows(&self, query: &str) -> Vec<AccountTransactionsContentInner> {
+            let stake_address = self.app.vectors().stake_address.as_str();
+            let mut rows = vec![];
+            for page in 1.. {
+                let path =
+                    format!("/accounts/{stake_address}/transactions?count=100&page={page}&{query}");
+                let (status, bytes) = self.app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                let page: Vec<AccountTransactionsContentInner> =
+                    serde_json::from_slice(&bytes).unwrap();
+                let last = page.len() < 100;
+                rows.extend(page);
+                if last {
+                    return rows;
+                }
+            }
+            unreachable!()
+        }
+
+        /// The addresses of the rows of the tx named `name`.
+        fn addresses_of(
+            &self,
+            rows: &[AccountTransactionsContentInner],
+            name: &str,
+        ) -> Vec<String> {
+            rows.iter()
+                .filter(|row| row.tx_hash == self.hashes[name])
+                .map(|row| row.address.clone())
+                .collect()
+        }
+    }
+
+    /// `height` or `height:index`, as the `from` and `to` parameters take it.
+    type Bound = (u64, Option<usize>);
+
+    fn bound_param(name: &str, bound: Option<Bound>) -> String {
+        match bound {
+            None => String::new(),
+            Some((height, None)) => format!("&{name}={height}"),
+            Some((height, Some(index))) => format!("&{name}={height}:{index}"),
+        }
+    }
+
+    fn within(
+        row: &AccountTransactionsContentInner,
+        from: Option<Bound>,
+        to: Option<Bound>,
+    ) -> bool {
+        let at = (row.block_height as u64, row.tx_index as usize);
+        let after_from = from.is_none_or(|(height, index)| at >= (height, index.unwrap_or(0)));
+        let before_to = to.is_none_or(|(height, index)| match index {
+            Some(index) => at <= (height, index),
+            None => at.0 <= height,
+        });
+        after_from && before_to
+    }
+
+    /// The walk from slot 0 resolves the account's inputs from the outputs it
+    /// has passed; every other request reads the dependency txs in blocks
+    /// tagged with the account. Both answer the same rows, in every shape.
+    #[tokio::test]
+    async fn accounts_by_stake_transactions_walk_and_tagged_reads_agree() {
+        let chain = SpendingChain::new().await;
+        let [first, _, third, last] = chain.heights;
+        let addresses: Vec<&str> = chain.addresses.iter().map(String::as_str).collect();
+        let [a, b, c, d, e, f] = addresses[..] else {
+            unreachable!()
+        };
+
+        // `from=0` lies below the history: the same blocks, read by tags
+        let walked = chain.rows(&format!("order=asc&to={last}")).await;
+        let tagged = chain.rows(&format!("order=asc&from=0&to={last}")).await;
+        assert_eq!(walked, tagged);
+        let mut desc = chain.rows(&format!("order=desc&to={last}")).await;
+        desc.reverse();
+        assert_eq!(desc, walked);
+
+        assert_eq!(chain.addresses_of(&walked, "paid"), [a, b]);
+        assert_eq!(chain.addresses_of(&walked, "refunded"), [c]);
+        assert_eq!(chain.addresses_of(&walked, "same_block"), [d]);
+        assert_eq!(chain.addresses_of(&walked, "spend"), [a, c, d, e]);
+        assert_eq!(chain.addresses_of(&walked, "fail"), [b, f]);
+        assert_eq!(chain.addresses_of(&walked, "later"), [a, e, f]);
+
+        let bounds: [(Option<Bound>, Option<Bound>); 7] = [
+            (None, Some((third, Some(1)))),
+            (None, Some((third, Some(0)))),
+            (Some((third, Some(1))), Some((last, None))),
+            (Some((third, Some(2))), Some((last, None))),
+            (Some((first, None)), Some((third, Some(1)))),
+            (Some((third, Some(1))), Some((third, Some(1)))),
+            (Some((first, Some(1))), Some((last, Some(0)))),
+        ];
+        for (from, to) in bounds {
+            let range = format!("{}{}", bound_param("from", from), bound_param("to", to));
+            let mut expected: Vec<_> = walked
+                .iter()
+                .filter(|row| within(row, from, to))
+                .cloned()
+                .collect();
+            assert!(!expected.is_empty(), "{range}");
+            assert_eq!(
+                chain.rows(&format!("order=asc{range}")).await,
+                expected,
+                "{range}"
+            );
+            expected.reverse();
+            assert_eq!(
+                chain.rows(&format!("order=desc{range}")).await,
+                expected,
+                "{range}"
+            );
+        }
+    }
+
+    /// A dependency tx in a block the account is not tagged in produced none
+    /// of its outputs: it is recorded as a miss and never read.
+    #[tokio::test]
+    async fn accounts_by_stake_transactions_never_read_a_dependency_in_an_untagged_block() {
+        let chain = SpendingChain::new().await;
+        let domain = chain.app.facade();
+        let summary = domain.get_chain_summary().unwrap();
+        let pagination = Pagination {
+            order: Order::Desc,
+            ..Default::default()
+        };
+
+        let mut tagged = tagged_deps(&chain.account);
+        let rows = find_account_txs_in_block(
+            &domain,
+            &mut tagged,
+            &chain.account,
+            &summary,
+            &pagination,
+            &chain.spending,
+        )
+        .await
+        .unwrap();
+
+        // the same block, the first one and the unknown hash are located; the
+        // untagged block's tx and the unknown hash are skipped
+        let deps = deps(&tagged);
+        assert_eq!(deps.fetches(), 3);
+        assert_eq!(deps.skips(), 2);
+        assert!(deps.held(&[chain.foreign])[&chain.foreign].is_none());
+
+        let mut unfiltered = ConsumedOutputs::Deps(InputDeps::default());
+        let expected = find_account_txs_in_block(
+            &domain,
+            &mut unfiltered,
+            &chain.account,
+            &summary,
+            &pagination,
+            &chain.spending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, expected);
+        assert_eq!(super::tests::deps(&unfiltered).fetches(), 5);
+
+        // the consumer the route builds for this request filters the same way
+        let mut routed = ConsumedOutputs::new(&chain.account, &pagination);
+        let routed_rows = find_account_txs_in_block(
+            &domain,
+            &mut routed,
+            &chain.account,
+            &summary,
+            &pagination,
+            &chain.spending,
+        )
+        .await
+        .unwrap();
+        assert_eq!(routed_rows, expected);
+        let routed = super::tests::deps(&routed);
+        assert_eq!((routed.fetches(), routed.skips()), (3, 2));
+    }
+
+    /// The route walks only `asc` with no `from`; every other shape reads the
+    /// dependency txs in blocks tagged with the account.
+    #[test]
+    fn accounts_by_stake_transactions_walk_only_asc_without_from() {
+        let from = || {
+            Some(crate::pagination::PaginationNumberAndIndex {
+                number: 1,
+                index: None,
+            })
+        };
+        for (order, from, walks) in [
+            (Order::Asc, None, true),
+            (Order::Asc, from(), false),
+            (Order::Desc, None, false),
+            (Order::Desc, from(), false),
+        ] {
+            let pagination = Pagination {
+                order,
+                from,
+                ..Default::default()
+            };
+            let consumed = ConsumedOutputs::new(b"account", &pagination);
+            assert_eq!(
+                matches!(consumed, ConsumedOutputs::Walked(_)),
+                walks,
+                "order={order:?}, from={:?}",
+                pagination.from.is_some()
+            );
+        }
+    }
+
+    /// Once more than seven in ten of the checked dependency txs turn out to be
+    /// tagged, the request stops checking and reads every dependency; at or
+    /// below that share it keeps skipping.
+    #[tokio::test]
+    async fn accounts_by_stake_transactions_stop_checking_tags_when_most_are_kept() {
+        let app = TestApp::new();
+        let domain = app.facade();
+        let account = Address::from_bech32(&app.vectors().stake_address)
+            .unwrap()
+            .to_vec();
+        let tip = app.tip_height().await;
+        let tip_slot = domain.get_tip_slot().unwrap();
+        let owned = stake_address_accounts::base(&stake_address_accounts::primary(), 0xd0);
+        let foreign = stake_address_accounts::base(&stake_address_accounts::other(), 0xd1);
+
+        let sources: Vec<_> = (0..180u64)
+            .map(|fee| {
+                let mut body = tx_body(std::slice::from_ref(&owned));
+                body.fee += fee;
+                (body, true)
+            })
+            .collect();
+        let owned_hashes: Vec<TxHash> = sources.iter().map(|(tx, _)| tx.compute_hash()).collect();
+        let unowned = tx_body(std::slice::from_ref(&foreign));
+        let unowned_hash = unowned.compute_hash();
+        let (_, tagged_block) =
+            make_conway_block_with_txs_at(tip_slot + 1_000, tip + 1, None, sources, None);
+        let (_, untagged_block) = make_conway_block_with_txs_at(
+            tip_slot + 2_000,
+            tip + 2,
+            None,
+            vec![(unowned, true)],
+            None,
+        );
+        archive_indexed(&*domain, &[&tagged_block, &untagged_block]);
+
+        let unknown = |count: usize| -> Vec<TxHash> {
+            (0..count as u32)
+                .map(|i| {
+                    let mut bytes = [0xee; 32];
+                    bytes[..4].copy_from_slice(&i.to_be_bytes());
+                    TxHash::from(bytes)
+                })
+                .collect()
+        };
+        let filtered =
+            || InputDeps::default().with_tag_filter(archive_dimensions::STAKE, account.clone());
+
+        // 180 of 256 kept: more than seven in ten, so the next batch is read
+        let mut deps = filtered();
+        let checked: Vec<_> = owned_hashes.iter().copied().chain(unknown(76)).collect();
+        deps.fetch(&domain, checked).await.unwrap();
+        assert_eq!((deps.fetches(), deps.skips()), (180, 76));
+        deps.fetch(&domain, vec![unowned_hash]).await.unwrap();
+        assert_eq!((deps.fetches(), deps.skips()), (181, 76));
+        assert!(deps.held(&[unowned_hash])[&unowned_hash].is_some());
+
+        // 179 of 256 kept: the filter keeps checking
+        let mut deps = filtered();
+        let checked: Vec<_> = owned_hashes[..179]
+            .iter()
+            .copied()
+            .chain(unknown(77))
+            .collect();
+        deps.fetch(&domain, checked).await.unwrap();
+        assert_eq!((deps.fetches(), deps.skips()), (179, 77));
+        deps.fetch(&domain, vec![unowned_hash]).await.unwrap();
+        assert_eq!((deps.fetches(), deps.skips()), (179, 78));
+
+        // below the sample size the filter keeps checking, whatever it kept
+        let mut deps = filtered();
+        deps.fetch(&domain, owned_hashes[..100].to_vec())
+            .await
+            .unwrap();
+        deps.fetch(&domain, vec![unowned_hash]).await.unwrap();
+        assert_eq!((deps.fetches(), deps.skips()), (100, 1));
     }
 
     #[tokio::test]

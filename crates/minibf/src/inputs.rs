@@ -26,14 +26,23 @@
 //! would grow past [`MAX_INPUT_DEPS`] entries it is cleared and the entries
 //! still needed are fetched again. That caps what a full-history scan of a
 //! high-activity address carries between blocks.
+//!
+//! A scan that matches only outputs the archive tags with one key can say so
+//! with [`InputDeps::with_tag_filter`]: dependency txs in blocks without the
+//! tag are then recorded as misses instead of being read.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::http::StatusCode;
 use itertools::Itertools as _;
 use pallas::ledger::traverse::{MultiEraBlock, MultiEraInput, MultiEraOutput, MultiEraTx};
 
-use dolos_core::{BlockBody, BlockSlot, Domain, EraCbor, Genesis, TxHash, UtxoPosition};
+use dolos_core::{
+    BlockBody, BlockSlot, Domain, EraCbor, Genesis, TagDimension, TxHash, UtxoPosition,
+};
 
 use crate::{
     hacks::genesis_block::{self, GenesisListing},
@@ -68,6 +77,69 @@ impl TouchedOutputPosition {
 /// well under this number.
 pub const MAX_INPUT_DEPS: usize = 4096;
 
+/// How many dependency txs a [`TagFilter`] checks before it judges whether
+/// checking pays.
+const TAG_FILTER_SAMPLE: usize = 256;
+
+/// The share of checked dependency txs, as (numerator, denominator), above
+/// which a [`TagFilter`] stops checking and every dependency is read.
+const TAG_FILTER_MAX_KEPT: (usize, usize) = (7, 10);
+
+/// Skips the dependency txs whose block the archive does not tag with `key`
+/// under `dimension`.
+///
+/// A block is tagged with the keys of every output its txs produce, so a tx
+/// in an untagged block produced no output carrying `key`: for a scan that
+/// matches only such outputs, its outputs resolve to nothing, as a missing
+/// dependency's do. Once most checked dependencies turn out to be tagged, the
+/// probes cost more than the reads they save, and the filter stops checking.
+struct TagFilter {
+    dimension: TagDimension,
+    key: Vec<u8>,
+    checked: usize,
+    kept: usize,
+}
+
+impl TagFilter {
+    fn checking(&self) -> bool {
+        let (numerator, denominator) = TAG_FILTER_MAX_KEPT;
+        self.checked < TAG_FILTER_SAMPLE || self.kept * denominator <= self.checked * numerator
+    }
+
+    /// Splits `located` into the txs to read and the hashes to record as
+    /// misses.
+    async fn split<D>(
+        &mut self,
+        domain: &Facade<D>,
+        located: Vec<(TxHash, Option<BlockSlot>)>,
+    ) -> Result<(Vec<(TxHash, Option<BlockSlot>)>, Vec<TxHash>), StatusCode>
+    where
+        D: Domain + Clone + Send + Sync + 'static,
+    {
+        let slots = located
+            .iter()
+            .filter_map(|(_, slot)| *slot)
+            .unique()
+            .collect();
+        let tagged: HashSet<BlockSlot> = domain
+            .query()
+            .tagged_slots(self.dimension, self.key.clone(), slots)
+            .await
+            .map_err(crate::log_and_500("failed to probe input tags"))?
+            .into_iter()
+            .collect();
+
+        let (keep, skip): (Vec<_>, Vec<_>) = located
+            .into_iter()
+            .partition(|(_, slot)| slot.is_some_and(|slot| tagged.contains(&slot)));
+
+        self.checked += keep.len() + skip.len();
+        self.kept += keep.len();
+
+        Ok((keep, skip.into_iter().map(|(hash, _)| hash).collect()))
+    }
+}
+
 /// Request-scoped, bounded store of the dependency txs consumed by the blocks
 /// being scanned.
 pub struct InputDeps {
@@ -75,6 +147,8 @@ pub struct InputDeps {
     cap: usize,
     fetches: usize,
     batches: usize,
+    skips: usize,
+    tag_filter: Option<TagFilter>,
 }
 
 impl Default for InputDeps {
@@ -90,7 +164,24 @@ impl InputDeps {
             cap: cap.max(1),
             fetches: 0,
             batches: 0,
+            skips: 0,
+            tag_filter: None,
         }
+    }
+
+    /// Read only the dependency txs in blocks the archive tags with `key`
+    /// under `dimension`, recording the others as misses.
+    ///
+    /// Only for a scan that matches nothing but outputs carrying that tag:
+    /// any other output a skipped tx produced resolves to nothing.
+    pub fn with_tag_filter(mut self, dimension: TagDimension, key: Vec<u8>) -> Self {
+        self.tag_filter = Some(TagFilter {
+            dimension,
+            key,
+            checked: 0,
+            kept: 0,
+        });
+        self
     }
 
     /// Number of dependency txs fetched from the domain so far.
@@ -104,6 +195,12 @@ impl InputDeps {
     /// Number of batched reads made from the domain so far.
     pub fn batches(&self) -> usize {
         self.batches
+    }
+
+    /// Number of dependency txs the tag filter recorded as misses without
+    /// reading them.
+    pub fn skips(&self) -> usize {
+        self.skips
     }
 
     /// A resolver over the txs held so far, for callers that share one
@@ -163,14 +260,7 @@ impl InputDeps {
         }
 
         if !missing.is_empty() {
-            self.fetches += missing.len();
-            self.batches += 1;
-            let fetched = domain
-                .query()
-                .tx_cbor_batch_with_positions(missing)
-                .await
-                .map_err(crate::log_and_500("failed to fetch input tx batch"))?;
-            self.txs.extend(fetched);
+            self.read_missing(domain, missing).await?;
         }
 
         tracing::debug!(
@@ -178,8 +268,51 @@ impl InputDeps {
             held = self.txs.len(),
             fetches = self.fetches(),
             batches = self.batches(),
+            skips = self.skips(),
             "prepared input dependencies"
         );
+
+        Ok(())
+    }
+
+    /// Read the txs of `missing`, or, while the tag filter is checking, those
+    /// of them in tagged blocks, recording the rest as misses.
+    async fn read_missing<D>(
+        &mut self,
+        domain: &Facade<D>,
+        missing: Vec<TxHash>,
+    ) -> Result<(), StatusCode>
+    where
+        D: Domain + Clone + Send + Sync + 'static,
+    {
+        let query = domain.query();
+
+        let fetched = match self.tag_filter.as_mut().filter(|filter| filter.checking()) {
+            Some(filter) => {
+                let located = query
+                    .locate_txs(missing)
+                    .await
+                    .map_err(crate::log_and_500("failed to locate input txs"))?;
+                let (keep, skip) = filter.split(domain, located).await?;
+                self.skips += skip.len();
+                self.txs.extend(skip.into_iter().map(|hash| (hash, None)));
+
+                if keep.is_empty() {
+                    return Ok(());
+                }
+
+                self.fetches += keep.len();
+                query.tx_cbor_batch_located(keep).await
+            }
+            None => {
+                self.fetches += missing.len();
+                query.tx_cbor_batch_with_positions(missing).await
+            }
+        };
+
+        self.batches += 1;
+        let fetched = fetched.map_err(crate::log_and_500("failed to fetch input tx batch"))?;
+        self.txs.extend(fetched);
 
         Ok(())
     }
