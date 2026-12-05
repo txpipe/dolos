@@ -1,5 +1,5 @@
-use crate::{utils::float_to_rational, PParamValue, PParamsSet};
-use dolos_core::{BrokenInvariant, Genesis};
+use crate::{utils::float_to_rational, EraTransition, PParamValue, PParamsSet};
+use dolos_core::{BrokenInvariant, ChainError, Genesis};
 use pallas::{
     crypto::hash::Hash,
     interop::hardano::configs::{alonzo, byron, conway, shelley},
@@ -213,6 +213,31 @@ pub fn intra_era_hardfork(current: &PParamsSet, target: u16) -> PParamsSet {
 /// The highest protocol major `migrate_pparams_version` can reach.
 pub const LATEST_PROTOCOL: u16 = 11;
 
+/// Whether `migrate_pparams_version` can take the protocol parameters from
+/// major version `from` to `to`: one major version at a time, up to
+/// [`LATEST_PROTOCOL`], the only bumps the ledger lets an update make.
+pub fn can_migrate_pparams(from: u16, to: u16) -> bool {
+    from < LATEST_PROTOCOL && to == from + 1
+}
+
+/// Refuse an era transition `migrate_pparams_version` can't make, so the
+/// epoch boundary carrying it stops with an error before it writes anything
+/// instead of panicking while it applies.
+pub fn check_era_transition(transition: Option<&EraTransition>) -> Result<(), ChainError> {
+    let Some(transition) = transition else {
+        return Ok(());
+    };
+
+    let from = u16::from(transition.prev_version);
+    let to = u16::from(transition.new_version);
+
+    if can_migrate_pparams(from, to) {
+        Ok(())
+    } else {
+        Err(ChainError::UnsupportedProtocolBump { from, to })
+    }
+}
+
 // Source: https://github.com/cardano-foundation/CIPs/blob/master/CIP-0059/feature-table.md
 pub fn migrate_pparams_version(
     from: u16,
@@ -246,8 +271,10 @@ pub fn migrate_pparams_version(
         (9, 10) => intra_era_hardfork(current, to),
         // Van Rossem: intra-era hard-fork to protocol version 11
         (10, 11) => intra_era_hardfork(current, to),
+        // `check_era_transition` refuses every other bump when the boundary
+        // starts, before an epoch transition carrying it is emitted.
         (from, to) => {
-            unimplemented!("don't know how to bump from version {from} to {to} (#1033)",)
+            unreachable!("check_era_transition refuses a bump from version {from} to {to}")
         }
     }
 }
@@ -307,5 +334,53 @@ mod tests {
         let result = force_pparams_version(&initial, &genesis, 0, LATEST_PROTOCOL).unwrap();
 
         assert_eq!(result.protocol_major(), Some(LATEST_PROTOCOL));
+    }
+
+    /// Every bump `can_migrate_pparams` accepts is one the migration makes,
+    /// so the guard and the match in `migrate_pparams_version` agree.
+    #[test]
+    fn every_accepted_bump_migrates() {
+        let path = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("test_data")
+            .join("mainnet")
+            .join("genesis");
+
+        let genesis = load_genesis(&path);
+        let mut pparams = from_byron_genesis(&genesis.byron);
+
+        for from in 0..LATEST_PROTOCOL {
+            assert!(can_migrate_pparams(from, from + 1));
+            pparams = migrate_pparams_version(from, from + 1, &pparams, &genesis);
+        }
+
+        assert_eq!(pparams.protocol_major(), Some(LATEST_PROTOCOL));
+    }
+
+    #[test]
+    fn unknown_bumps_are_refused() {
+        let refused = [
+            (LATEST_PROTOCOL, LATEST_PROTOCOL + 1),
+            (5, 7),
+            (3, 3),
+            (4, 3),
+            (u16::MAX, 0),
+        ];
+
+        for (from, to) in refused {
+            assert!(!can_migrate_pparams(from, to), "{from} -> {to}");
+
+            let transition = EraTransition {
+                prev_version: from.into(),
+                new_version: to.into(),
+            };
+
+            let err = check_era_transition(Some(&transition)).unwrap_err();
+            assert!(
+                matches!(err, ChainError::UnsupportedProtocolBump { from: f, to: t } if f == from && t == to),
+                "{err}"
+            );
+        }
+
+        assert!(check_era_transition(None).is_ok());
     }
 }
