@@ -2041,15 +2041,16 @@ pub struct AssetAggregate {
 pub fn add_account_assets(
     by_unit: &mut BTreeMap<String, AssetAggregate>,
     utxos: &HashMap<TxoRef, Arc<UtxoValue>>,
-    block_deps: &HashMap<TxHash, BlockRefMeta>,
 ) -> Result<(), StatusCode> {
     for (txo_ref, cbor) in utxos.iter() {
         let output = MultiEraOutput::try_from(cbor.as_ref())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let position = block_deps
-            .get(&txo_ref.0)
-            .map(|meta| (meta.slot, meta.tx_index, txo_ref.1));
+        // the stored creation position, so no block is read to locate the tx;
+        // a UTxO no block produced (genesis, AVVM, configured) has none
+        let position = cbor
+            .position()
+            .map(|at| (at.slot, usize::from(at.tx_index), txo_ref.1));
 
         for ma in output.value().assets() {
             for asset in ma.assets() {

@@ -10,7 +10,7 @@ use dolos_cardano::{
     indexes::CardanoStateIndexExt,
     model::{AccountState, ProposalState},
 };
-use dolos_core::{async_query::BlockMetaResolver, Domain, StateStore as _, TxoRef};
+use dolos_core::{Domain, StateStore as _, TxoRef};
 
 use crate::{
     error::Error,
@@ -68,9 +68,10 @@ where
 }
 
 /// The assets held by the live UTxOs of `stake`, with the chain position of
-/// the oldest and newest UTxO holding each. The UTxOs are read, located and
-/// decoded `chunk` at a time, each step off the async workers, so that a
-/// request cut by its deadline stops at the next chunk.
+/// the oldest and newest UTxO holding each, as each UTxO's value stores it.
+/// The UTxOs are read and decoded `chunk` at a time, each chunk one task off
+/// the async workers, so that a request cut by its deadline stops at the next
+/// chunk.
 async fn account_assets<D>(
     domain: &Facade<D>,
     stake: Vec<u8>,
@@ -90,31 +91,19 @@ where
         .into_iter()
         .collect();
 
-    // chain position of each utxo's tx: Blockfrost orders assets by the
-    // position of the oldest (asc) or newest (desc) utxo holding them
-    let mut block_meta = BlockMetaResolver::new(domain.query());
     let mut by_unit = BTreeMap::new();
 
     for chunk in refs.chunks(chunk.max(1)) {
         let chunk = chunk.to_vec();
 
-        let utxos = domain
+        by_unit = domain
             .blocking(move |domain| {
-                domain
+                let utxos = domain
                     .state()
                     .get_utxos(chunk)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-            })
-            .await?;
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let block_deps = block_meta
-            .resolve_batch(utxos.keys().map(|txo_ref| txo_ref.0))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        by_unit = domain
-            .blocking(move |_| {
-                mapping::add_account_assets(&mut by_unit, &utxos, &block_deps)?;
+                mapping::add_account_assets(&mut by_unit, &utxos)?;
                 Ok(by_unit)
             })
             .await?;
@@ -131,13 +120,16 @@ mod tests {
         test_support::{health_throughout, TestApp, TestFault, SLOW_READ},
     };
     use blockfrost_openapi::models::account_addresses_assets_inner::AccountAddressesAssetsInner;
-    use dolos_core::{EraCbor, StateWriter as _, UtxoSetDelta, UtxoValue};
+    use dolos_core::{
+        async_query::BlockMetaResolver, EraCbor, StateWriter as _, UtxoSetDelta, UtxoValue,
+    };
     use dolos_testing::{synthetic::SyntheticBlockConfig, utxo_with_value, MIN_UTXO_AMOUNT};
     use pallas::{
         crypto::hash::Hash,
         ledger::{
             addresses::Address,
             primitives::conway::{PositiveCoin, Value},
+            traverse::MultiEraOutput,
         },
     };
     use std::{
@@ -222,7 +214,9 @@ mod tests {
 
     #[tokio::test]
     async fn accounts_by_stake_addresses_assets_internal_error() {
-        let app = TestApp::new_with_fault(Some(TestFault::ArchiveStoreError));
+        // the route reads only the state store: positions come from the
+        // UTxO values, not the archive
+        let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
         let stake_address = app.vectors().stake_address.as_str();
         let path = format!("/accounts/{stake_address}/addresses/assets");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
@@ -355,6 +349,156 @@ mod tests {
         let second_page: Vec<AccountAddressesAssetsInner> =
             serde_json::from_slice(&bytes).expect("failed to parse second assets page");
         assert_eq!(extract_units(second_page), vec![asset_b_unit]);
+    }
+
+    /// Every tx of every block pays the account three times, so UTxOs share a
+    /// block and a tx. Each UTxO holds an asset of its own and one of four
+    /// shared ones, assigned in ref order, which is not chain order.
+    fn chain_with_shared_assets() -> TestApp {
+        let base = SyntheticBlockConfig::default();
+        let address = Address::from_bech32(&base.address)
+            .expect("bech32 address")
+            .to_vec();
+        let cfg = SyntheticBlockConfig {
+            block_count: 4,
+            txs_per_block: 3,
+            extra_outputs_by_block: vec![vec![vec![address.clone(), address]; 3]; 4],
+            ..base
+        };
+
+        TestApp::new_with_cfg_and_setup(cfg, |domain, vectors| {
+            let stake = Address::from_bech32(&vectors.stake_address)
+                .expect("invalid fixture stake address")
+                .to_vec();
+            let mut refs: Vec<_> = domain
+                .state()
+                .utxos_by_stake(&stake)
+                .expect("failed to load fixture utxos")
+                .into_iter()
+                .collect();
+            refs.sort();
+
+            let current = domain
+                .state()
+                .get_utxos(refs.clone())
+                .expect("failed to load fixture utxos");
+            let produced_utxo = refs
+                .iter()
+                .enumerate()
+                .map(|(i, txo_ref)| {
+                    let own = [0x10 + i as u8; 28];
+                    let shared = [0xF0 + (i % 4) as u8; 28];
+                    let output = asset_utxo(&vectors.address, &[(own, 1), (shared, 2)]);
+                    let position = current[txo_ref].position();
+                    (txo_ref.clone(), Arc::new(UtxoValue::new(output, position)))
+                })
+                .collect::<HashMap<_, _>>();
+
+            let writer = domain
+                .state()
+                .start_writer()
+                .expect("failed to write state");
+            writer
+                .apply_utxoset(&UtxoSetDelta {
+                    produced_utxo,
+                    ..Default::default()
+                })
+                .expect("failed to replace fixture utxos");
+            writer.commit().expect("failed to commit fixture utxos");
+        })
+    }
+
+    /// The units in `order` as the archive orders them: each UTxO located by
+    /// its tx's block, then the Blockfrost order over the oldest (asc) or
+    /// newest (desc) UTxO holding each unit, ties unit-ascending.
+    async fn block_meta_order(app: &TestApp, order: Order) -> Vec<String> {
+        let facade = app.facade();
+        let stake = Address::from_bech32(&app.vectors().stake_address)
+            .expect("invalid fixture stake address")
+            .to_vec();
+        let refs: Vec<_> = facade
+            .state()
+            .utxos_by_stake(&stake)
+            .expect("account refs")
+            .into_iter()
+            .collect();
+        let utxos = facade.state().get_utxos(refs).expect("account utxos");
+
+        let blocks = BlockMetaResolver::new(facade.query())
+            .resolve_batch(utxos.keys().map(|txo_ref| txo_ref.0))
+            .await
+            .expect("block metadata");
+
+        let mut positions = BTreeMap::<String, Vec<_>>::new();
+        for (txo_ref, value) in &utxos {
+            let meta = &blocks[&txo_ref.0];
+            let position = (meta.slot, meta.tx_index, txo_ref.1);
+            let output = MultiEraOutput::try_from(value.as_ref()).expect("decode output");
+
+            for ma in output.value().assets() {
+                for asset in ma.assets() {
+                    let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
+                    positions.entry(unit).or_default().push(position);
+                }
+            }
+        }
+
+        // the fixture must place UTxOs in one block and outputs in one tx
+        let all: Vec<_> = positions.values().flatten().collect();
+        assert!(all
+            .iter()
+            .any(|a| all.iter().any(|b| a.0 == b.0 && a.1 != b.1)));
+        assert!(all
+            .iter()
+            .any(|a| all.iter().any(|b| a.0 == b.0 && a.1 == b.1 && a.2 != b.2)));
+
+        let mut units: Vec<_> = positions.into_iter().collect();
+        match order {
+            Order::Asc => units.sort_by_key(|(_, at)| at.iter().min().copied()),
+            Order::Desc => units.sort_by_key(|(_, at)| std::cmp::Reverse(at.iter().max().copied())),
+        }
+
+        units.into_iter().map(|(unit, _)| unit).collect()
+    }
+
+    async fn route_units(app: &TestApp, query: &str) -> Vec<String> {
+        let path = format!(
+            "/accounts/{}/addresses/assets?{query}",
+            app.vectors().stake_address
+        );
+        let (status, bytes) = app.get_bytes(&path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+
+        serde_json::from_slice::<Vec<AccountAddressesAssetsInner>>(&bytes)
+            .expect("failed to parse account assets")
+            .into_iter()
+            .map(|item| item.unit)
+            .collect()
+    }
+
+    /// The stored positions order the assets as the archive's block metadata
+    /// does, in both orders, whole and across pages.
+    #[tokio::test]
+    async fn account_assets_order_matches_the_block_meta_order() {
+        let app = chain_with_shared_assets();
+
+        for (order, name) in [(Order::Asc, "asc"), (Order::Desc, "desc")] {
+            let expected = block_meta_order(&app, order).await;
+            assert!(expected.len() > 4, "fixture needs own and shared assets");
+
+            let whole = route_units(&app, &format!("order={name}")).await;
+            assert_eq!(whole, expected, "order={name}");
+
+            let mut paged = Vec::new();
+            for page in 1.. {
+                let units = route_units(&app, &format!("order={name}&count=5&page={page}")).await;
+                if units.is_empty() {
+                    break;
+                }
+                paged.extend(units);
+            }
+            assert_eq!(paged, expected, "order={name}, paged");
+        }
     }
 
     /// The whole-set load runs on the blocking pool: `/health` answers beside
