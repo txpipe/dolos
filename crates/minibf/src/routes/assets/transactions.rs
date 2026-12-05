@@ -150,8 +150,8 @@ mod tests {
             }
         }
 
-        // the synthetic chain's own rows come first; the names pick the
-        // spending chain's
+        // from the first block past the synthetic chain, every row is one of
+        // the spending chain's txs
         let [first, .., last] = chain.heights;
         let (_, query) = SpendingChain::pagination(Order::Asc, Some((first, None)), (last, None));
         let rows: Vec<AssetTransactionsInner> = chain.rows(&path, &query).await;

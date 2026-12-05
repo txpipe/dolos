@@ -1704,7 +1704,7 @@ pub mod spending_chain {
             );
 
             // the sixth spends an output holding the asset in its own block,
-            // and that collateral return through an invalid tx's collateral
+            // and bounced's collateral return through forfeit's collateral
             let held = tx_body(vec![output(&foreign, with_subject)]);
             let held_hash = held.compute_hash();
             let mut swept = tx_body(vec![output(&foreign, None)]);
@@ -1791,11 +1791,12 @@ pub mod spending_chain {
                 .collect()
         }
 
-        /// Ranges over the chain's blocks, cutting the third one between its
-        /// txs; every one ends at a height the chain holds, since a range
-        /// open at the top ends at the state's tip, below these blocks.
-        pub fn bounds(&self) -> [(Option<Bound>, Bound); 8] {
-            let [first, _, third, .., last] = self.heights;
+        /// Ranges over the chain's blocks, cutting the first, third, fourth
+        /// and last ones between their txs; every one ends at a height the
+        /// chain holds, since a range open at the top ends at the state's tip,
+        /// below these blocks.
+        pub fn bounds(&self) -> [(Option<Bound>, Bound); 9] {
+            let [first, _, third, fourth, _, last] = self.heights;
             [
                 (None, (last, None)),
                 (None, (third, Some(1))),
@@ -1804,6 +1805,7 @@ pub mod spending_chain {
                 (Some((third, Some(2))), (last, None)),
                 (Some((first, None)), (third, Some(1))),
                 (Some((third, Some(1))), (third, Some(1))),
+                (Some((first, Some(1))), (fourth, Some(1))),
                 (Some((first, Some(1))), (last, Some(1))),
             ]
         }
