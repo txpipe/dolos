@@ -2493,6 +2493,20 @@ mod tests {
     }
 
     #[test]
+    fn max_match_items_defaults_to_ten_thousand_and_zero_disables_it() {
+        let parse = |value| serde_json::from_value::<MinikupoConfig>(value).unwrap();
+
+        let omitted = parse(json!({ "listen_address": "0.0.0.0:1442" }));
+        assert_eq!(omitted.max_match_items(), Some(10_000));
+
+        let zero = parse(json!({ "listen_address": "0.0.0.0:1442", "max_match_items": 0 }));
+        assert_eq!(zero.max_match_items(), None);
+
+        let set = parse(json!({ "listen_address": "0.0.0.0:1442", "max_match_items": 5 }));
+        assert_eq!(set.max_match_items(), Some(5));
+    }
+
+    #[test]
     fn an_omitted_store_type_is_fjall_standard() {
         let state: StateStoreConfig = serde_json::from_value(json!({ "path": "s" })).unwrap();
         assert_eq!(

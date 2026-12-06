@@ -134,6 +134,42 @@ async fn a_window_under_the_limit_answers() {
     }
 }
 
+/// A window is no way around the cap: one entry over the limit inside the
+/// window is refused before any UTxO or block is read.
+#[tokio::test]
+async fn a_window_over_the_limit_is_refused_unread() {
+    let chain = chain(Measured::open(), config(10, vec![]), false);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let slot = |block: usize| chain.vectors.blocks[block].slot;
+
+    for pattern in patterns(&chain.vectors) {
+        for window in [
+            query(Some(slot(3)), Some(slot(4))),
+            query(Some(slot(8)), None),
+            query(None, Some(slot(1))),
+        ] {
+            let path = format!("/matches/{pattern}?{window}");
+            let size = rows(&uncapped, &path).await.len() as u64;
+            assert!(size > 1, "{path}: too few rows");
+
+            let at_limit = capped(&chain, size, &recorder);
+            assert_eq!(
+                rows(&at_limit, &path).await,
+                rows(&uncapped, &path).await,
+                "{path} at its size"
+            );
+
+            let limit = size - 1;
+            let over = capped(&chain, limit, &recorder);
+            let (status, body, work) = measured(&chain, &over, &path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(body, hint(limit), "{path}");
+            assert_unread(&work, &path);
+        }
+    }
+}
+
 /// `0` serves every match, as the default does on a chain under it.
 #[tokio::test]
 async fn zero_disables_the_cap() {

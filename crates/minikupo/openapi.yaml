@@ -1826,7 +1826,7 @@ paths:
         Retrieve matches from the database matching the given pattern, in descending `slot_no` order. Results are streamed to the client for more efficiency.
         See [Patterns](#section/Patterns) for more information about constructing patterns.
 
-        **Dolos (MiniKupo) only, not Kupo:** a pattern other than an output reference whose index holds more than the node's `max_match_items` outputs (10000 by default) in the requested `created_after`/`created_before` window is answered `400` at once, with a `hint` that states the limit. Narrow the request with a slot window or a more specific pattern.
+        **Dolos (MiniKupo) only, not Kupo:** a pattern other than an output reference whose index holds more than the node's `max_match_items` outputs (10000 by default) in the requested `created_after`/`created_before` window is answered `400` at once, with a `hint` that states the limit. The cap counts index entries before the `policy_id`, `asset_name`, `transaction_id` and `output_index` filters apply. A payment and delegation credential pair is refused only when both credentials are over the limit. Narrow the request with a slot window or a more specific pattern.
       parameters:
         - $ref: "#/components/parameters/pattern"
         - $ref: "#/components/parameters/resolve-hashes"
