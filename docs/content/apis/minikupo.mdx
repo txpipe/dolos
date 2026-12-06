@@ -58,6 +58,8 @@ $ curl "http://localhost:1442/matches/addr1vyc29pvl2uyzqt8nwxrcxnf558ffm27u3d9ca
 
 Every pattern but an output reference (`{index}@{tx}`, `*@{tx}`) scans an index: matches by address, payment or delegation credential, stake address, policy or asset. These share one limit with MiniBF's [heavy scans](./minibf#heavy-scans), `serve.max_concurrent_heavy_scans` requests at once (32 by default). A heavy match that finds every slot taken waits up to `serve.heavy_scan_queue_seconds` (5 by default) and is then answered `503 Service Unavailable`, with `Retry-After: 1` and a `hint`. Output-reference matches and the other routes are never refused by this limit.
 
+A heavy match whose index holds more than `max_match_items` outputs (10,000 by default) in the requested creation window is answered `400 Bad Request` at once, with a `hint` that gives the limit and how to narrow: a `created_after` and `created_before` slot window, or a more specific pattern. The cap counts the index entries in the window before the pattern's other filters (`policy_id`, `asset_name`, `transaction_id`, `output_index`) apply, so a broad pattern those filters narrow can still be refused. A payment and delegation credential pair counts the smaller of its two credentials' entries, and is refused only when both are over the limit. Kupo has no such limit: it answers every match, however large.
+
 Every request answers `504 Gateway Timeout`, with a `hint`, once it runs past `request_timeout_seconds` (120 by default).
 
 ## Configuration
@@ -69,10 +71,12 @@ The `serve.minikupo` section controls the options for the MiniKupo endpoint that
 | listen_address  | string  | "[::]:1442"   |
 | permissive_cors | boolean | true           |
 | request_timeout_seconds | integer | 120     |
+| max_match_items | integer | 10000 |
 
 - `listen_address`: the local address (`IP:PORT`) to listen for incoming connections (`[::]` represents any IP address).
 - `permissive_cors`: allow cross-origin requests from any origin.
 - `request_timeout_seconds`: the deadline of every request, the wait for a heavy-match slot included; past it the request is answered `504 Gateway Timeout`.
+- `max_match_items`: the most index entries a [heavy match](#heavy-matches) may find before it is answered `400 Bad Request`; `0` disables the cap.
 
 This is an example of the `serve.minikupo` fragment with a `dolos.toml` configuration file.
 

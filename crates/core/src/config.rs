@@ -998,6 +998,8 @@ pub struct MinikupoConfig {
     pub permissive_cors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_match_items: Option<u64>,
 }
 
 impl MinikupoConfig {
@@ -1006,6 +1008,21 @@ impl MinikupoConfig {
             listen_address,
             permissive_cors: None,
             request_timeout_seconds: None,
+            max_match_items: None,
+        }
+    }
+
+    pub fn with_max_match_items(mut self, max_match_items: u64) -> Self {
+        self.max_match_items = Some(max_match_items);
+        self
+    }
+
+    /// The most index entries a heavy match may find before it is refused;
+    /// `None` when the setting is `0`, which disables the cap.
+    pub fn max_match_items(&self) -> Option<u64> {
+        match self.max_match_items.unwrap_or(DEFAULT_MAX_MATCH_ITEMS) {
+            0 => None,
+            limit => Some(limit),
         }
     }
 
@@ -1083,6 +1100,9 @@ fn default_max_optimize_rounds() -> u8 {
 fn default_max_scan_items() -> u64 {
     3000
 }
+
+/// The default of `serve.minikupo.max_match_items`.
+pub const DEFAULT_MAX_MATCH_ITEMS: u64 = 10_000;
 
 /// The request deadline of the HTTP APIs, in seconds.
 pub const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 120;

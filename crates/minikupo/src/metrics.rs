@@ -12,7 +12,11 @@ use axum::{
     response::Response,
 };
 use dolos_core::telemetry::requests::{Family, RequestMetrics};
-use opentelemetry::KeyValue;
+use opentelemetry::{
+    global,
+    metrics::{Counter, Meter},
+    KeyValue,
+};
 
 /// The meter of the MiniKupo server's instruments.
 pub const METER: &str = "dolos-minikupo";
@@ -37,6 +41,40 @@ const STANDARD_METHODS: [&str; 9] = [
 /// The instruments on the global [`METER`].
 pub fn request_metrics() -> RequestMetrics {
     RequestMetrics::new(Family::Http, METER, SURFACE)
+}
+
+/// The match instruments, labelled with [`SURFACE`]. Cheap to clone.
+#[derive(Clone)]
+pub struct MatchMetrics {
+    refused: Counter<u64>,
+}
+
+impl MatchMetrics {
+    /// The instruments on the global [`METER`].
+    pub fn new() -> Self {
+        Self::with_meter(&global::meter(METER))
+    }
+
+    pub fn with_meter(meter: &Meter) -> Self {
+        Self {
+            refused: meter
+                .u64_counter("dolos.minikupo.match.refused")
+                .with_unit("{request}")
+                .build(),
+        }
+    }
+
+    /// Counts a match refused for finding more than `max_match_items`.
+    pub fn refused_match(&self) {
+        self.refused
+            .add(1, &[KeyValue::new(dolos_core::telemetry::SURFACE, SURFACE)]);
+    }
+}
+
+impl Default for MatchMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn method_label(method: &Method) -> &'static str {

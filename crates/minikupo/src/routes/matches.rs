@@ -22,10 +22,12 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{bad_request, heavy_scan_limit, patterns, Facade};
 
-use window::SlotWindow;
+use window::{Budget, SlotWindow};
 
 mod window;
 
+#[cfg(test)]
+mod limit_tests;
 #[cfg(test)]
 mod window_tests;
 
@@ -72,16 +74,17 @@ async fn respond<D: Domain>(
 ) -> Response {
     let query = facade.query();
     let window = SlotWindow::new(filters.created_after, filters.created_before);
+    let limit = facade.config.max_match_items();
     let refs = match parsed {
         patterns::Pattern::Address(pattern) => {
             blocking(&query, move |domain| {
-                refs_for_address_pattern(&domain, &pattern, window)
+                refs_for_address_pattern(&domain, &pattern, window, limit)
             })
             .await
         }
         patterns::Pattern::Asset(pattern) => {
             blocking(&query, move |domain| {
-                refs_for_asset_pattern(&domain, &pattern, window)
+                refs_for_asset_pattern(&domain, &pattern, window, limit)
             })
             .await
         }
@@ -93,6 +96,7 @@ async fn respond<D: Domain>(
 
     let (refs, filter) = match refs {
         Ok(result) => result,
+        Err(MatchError::OverLimit(limit)) => return over_limit(facade, limit),
         Err(err) => return err.into_response(),
     };
 
@@ -107,9 +111,30 @@ async fn respond<D: Domain>(
     Json(matches).into_response()
 }
 
+/// Refuses a match whose index walk found more than `limit` entries.
+fn over_limit<D: Domain>(facade: &Facade<D>, limit: u64) -> Response {
+    tracing::info!(
+        target: "dolos::minikupo",
+        limit,
+        "match refused: its pattern matches more outputs than max_match_items"
+    );
+    facade.metrics.refused_match();
+
+    bad_request(over_limit_hint(limit))
+}
+
+fn over_limit_hint(limit: u64) -> String {
+    format!(
+        "This pattern matches more than {limit} outputs, this node's limit. Narrow it with \
+         created_after and created_before (slot windows), or use a more specific pattern."
+    )
+}
+
 #[derive(Debug)]
 enum MatchError {
     BadRequest(String),
+    /// The index walk found more entries than this limit, `max_match_items`.
+    OverLimit(u64),
     Internal,
 }
 
@@ -117,6 +142,7 @@ impl MatchError {
     fn into_response(self) -> Response {
         match self {
             MatchError::BadRequest(hint) => bad_request(hint),
+            MatchError::OverLimit(limit) => bad_request(over_limit_hint(limit)),
             MatchError::Internal => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }
@@ -288,26 +314,35 @@ enum OutputFilter {
 
 /// The live refs of the tag `(dimension, key)`: the whole tag, or with a
 /// `window` only the refs created inside it (and those with no creation
-/// position, see [`window::refs_in_window`]).
+/// position, see [`window::refs_in_window`]). Each ref takes one from
+/// `budget`, and finding more than it holds is [`MatchError::OverLimit`].
 fn tag_refs<D: Domain>(
     domain: &D,
     dimension: TagDimension,
     key: &[u8],
     window: Option<SlotWindow>,
+    budget: &mut Budget,
 ) -> Result<UtxoSet, MatchError> {
     let state = domain.state();
 
-    match window {
-        None => state.utxos_by_tag(dimension, key),
-        Some(window) => window::refs_in_window(state, dimension, key, window),
+    let refs = match window {
+        None if budget.unlimited() => state.utxos_by_tag(dimension, key),
+        window => window::refs_in_window(state, dimension, key, window.unwrap_or_default(), budget),
     }
-    .map_err(|_| MatchError::Internal)
+    .map_err(|_| MatchError::Internal)?;
+
+    if budget.over() {
+        return Err(MatchError::OverLimit(budget.limit()));
+    }
+
+    Ok(refs)
 }
 
 fn refs_for_address_pattern<D: Domain>(
     domain: &D,
     pattern: &patterns::AddressPattern,
     window: Option<SlotWindow>,
+    limit: Option<u64>,
 ) -> Result<(UtxoSet, OutputFilter), MatchError> {
     match pattern {
         patterns::AddressPattern::Full(bytes) => {
@@ -317,7 +352,13 @@ fn refs_for_address_pattern<D: Domain>(
             match address {
                 Address::Stake(stake) => {
                     let stake_bytes = stake.to_vec();
-                    let refs = tag_refs(domain, utxo_dimensions::STAKE, &stake_bytes, window)?;
+                    let refs = tag_refs(
+                        domain,
+                        utxo_dimensions::STAKE,
+                        &stake_bytes,
+                        window,
+                        &mut Budget::new(limit),
+                    )?;
                     let delegation = stake_credential_pattern(&stake);
                     let filter = patterns::AddressPattern::Credentials {
                         payment: patterns::CredentialPattern::Any,
@@ -326,7 +367,13 @@ fn refs_for_address_pattern<D: Domain>(
                     Ok((refs, OutputFilter::Address(filter)))
                 }
                 _ => {
-                    let refs = tag_refs(domain, utxo_dimensions::ADDRESS, bytes, window)?;
+                    let refs = tag_refs(
+                        domain,
+                        utxo_dimensions::ADDRESS,
+                        bytes,
+                        window,
+                        &mut Budget::new(limit),
+                    )?;
                     Ok((refs, OutputFilter::None))
                 }
             }
@@ -338,31 +385,56 @@ fn refs_for_address_pattern<D: Domain>(
             let payment_key = credential_hash(payment);
             let stake_keys = stake_keys_for_credential(domain, delegation)?;
 
-            if payment_key.is_none() && stake_keys.is_none() {
-                return Err(MatchError::BadRequest(
-                    "wildcard credential patterns are not supported yet".to_string(),
-                ));
-            }
-
-            let mut refs = payment_key
+            let payment_refs = payment_key
                 .as_ref()
-                .map(|key| tag_refs(domain, utxo_dimensions::PAYMENT, key, window))
-                .transpose()?
-                .unwrap_or_default();
+                .map(|key| {
+                    let mut budget = Budget::new(limit);
+                    within(tag_refs(
+                        domain,
+                        utxo_dimensions::PAYMENT,
+                        key,
+                        window,
+                        &mut budget,
+                    ))
+                })
+                .transpose()?;
 
-            if let Some(stake_keys) = stake_keys {
-                let mut stake_refs = UtxoSet::new();
-                for key in stake_keys {
-                    let next = tag_refs(domain, utxo_dimensions::STAKE, &key, window)?;
-                    stake_refs.extend(next);
-                }
+            let stake_refs = stake_keys
+                .map(|keys| {
+                    // The stake keys of one credential share a budget.
+                    let mut budget = Budget::new(limit);
+                    let mut refs = UtxoSet::new();
+                    for key in keys {
+                        refs.extend(tag_refs(
+                            domain,
+                            utxo_dimensions::STAKE,
+                            &key,
+                            window,
+                            &mut budget,
+                        )?);
+                    }
+                    Ok(refs)
+                })
+                .map(within)
+                .transpose()?;
 
-                if payment_key.is_some() {
-                    refs = refs.intersection(&stake_refs).cloned().collect::<UtxoSet>();
-                } else {
-                    refs = stake_refs;
+            let refs = match (payment_refs, stake_refs) {
+                (Some(Some(payment)), Some(Some(stake))) => {
+                    payment.intersection(&stake).cloned().collect()
                 }
-            }
+                // One side over the limit: the other bounds the match, and
+                // the output filter checks both credentials.
+                (Some(Some(refs)), Some(None)) | (Some(None), Some(Some(refs))) => refs,
+                (Some(Some(refs)), None) | (None, Some(Some(refs))) => refs,
+                (Some(None), _) | (_, Some(None)) => {
+                    return Err(MatchError::OverLimit(limit.unwrap_or_default()))
+                }
+                (None, None) => {
+                    return Err(MatchError::BadRequest(
+                        "wildcard credential patterns are not supported yet".to_string(),
+                    ))
+                }
+            };
 
             Ok((refs, OutputFilter::Address(pattern.clone())))
         }
@@ -373,7 +445,9 @@ fn refs_for_asset_pattern<D: Domain>(
     domain: &D,
     pattern: &patterns::AssetPattern,
     window: Option<SlotWindow>,
+    limit: Option<u64>,
 ) -> Result<(UtxoSet, OutputFilter), MatchError> {
+    let mut budget = Budget::new(limit);
     let filter = match pattern.name() {
         patterns::AssetNamePattern::Any => OutputFilter::Asset(AssetFilter {
             policy: pattern.policy().to_vec(),
@@ -386,13 +460,23 @@ fn refs_for_asset_pattern<D: Domain>(
     };
 
     let refs = match pattern.name() {
-        patterns::AssetNamePattern::Any => {
-            tag_refs(domain, utxo_dimensions::POLICY, pattern.policy(), window)?
-        }
+        patterns::AssetNamePattern::Any => tag_refs(
+            domain,
+            utxo_dimensions::POLICY,
+            pattern.policy(),
+            window,
+            &mut budget,
+        )?,
         patterns::AssetNamePattern::Exact(name) => {
             let mut subject = pattern.policy().to_vec();
             subject.extend_from_slice(name);
-            tag_refs(domain, utxo_dimensions::ASSET, &subject, window)?
+            tag_refs(
+                domain,
+                utxo_dimensions::ASSET,
+                &subject,
+                window,
+                &mut budget,
+            )?
         }
     };
 
@@ -433,6 +517,15 @@ async fn refs_for_output_ref_pattern<D: Domain>(
     };
 
     Ok((refs, OutputFilter::None))
+}
+
+/// `Some` refs within the limit, `None` over it; other errors pass through.
+fn within(refs: Result<UtxoSet, MatchError>) -> Result<Option<UtxoSet>, MatchError> {
+    match refs {
+        Ok(refs) => Ok(Some(refs)),
+        Err(MatchError::OverLimit(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn credential_hash(pattern: &patterns::CredentialPattern) -> Option<Vec<u8>> {
@@ -1299,7 +1392,7 @@ mod tests {
             other => panic!("unexpected policy pattern {other:?}"),
         };
         let (refs, filter) =
-            refs_for_asset_pattern(app.domain(), &pattern, None).expect("policy refs");
+            refs_for_asset_pattern(app.domain(), &pattern, None, None).expect("policy refs");
         let query = AsyncQueryFacade::new(app.domain().clone());
 
         let mut candidates = select_candidates(&query, refs, filter, resolve_hashes, chunk)

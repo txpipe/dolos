@@ -1,7 +1,6 @@
 //! The live refs of one tag inside a creation-slot window, read by walking the
-//! tag in creation order instead of reading it whole.
-
-use std::ops::ControlFlow;
+//! tag in creation order instead of reading it whole, and stopped once they
+//! pass a match's [`Budget`].
 
 use dolos_core::{
     StateError, StateStore, TagDimension, TagEntry, TagOrder, TagStart, TxoRef, UtxoSet,
@@ -30,8 +29,66 @@ impl SlotWindow {
     }
 }
 
+/// The refs a match may still collect, counted across every tag it walks. A
+/// walk that would collect one more stops and marks the budget [`over`].
+///
+/// [`over`]: Budget::over
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Budget {
+    limit: Option<u64>,
+    /// `None` when the match has no limit.
+    left: Option<usize>,
+    over: bool,
+}
+
+impl Budget {
+    pub fn new(limit: Option<u64>) -> Self {
+        Self {
+            limit,
+            left: limit.map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)),
+            over: false,
+        }
+    }
+
+    /// The limit the budget started from; `0` when it has none.
+    pub fn limit(&self) -> u64 {
+        self.limit.unwrap_or_default()
+    }
+
+    pub fn unlimited(&self) -> bool {
+        self.left.is_none()
+    }
+
+    /// A walk found more refs than the budget allows.
+    pub fn over(&self) -> bool {
+        self.over
+    }
+
+    /// Takes one ref; false, and over, when none is left.
+    fn take(&mut self) -> bool {
+        match &mut self.left {
+            None => true,
+            Some(0) => {
+                self.over = true;
+                false
+            }
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+        }
+    }
+
+    /// `count`, cut so a read asks for at most one entry past the budget.
+    fn page(&self, count: usize) -> usize {
+        self.left
+            .map_or(count, |left| count.min(left.saturating_add(1)))
+    }
+}
+
 /// The refs of the tag `(dimension, key)` created inside `window`, and every
-/// ref the tag holds with no creation position.
+/// ref the tag holds with no creation position. Each ref takes one from
+/// `budget`; the walk stops at the first ref past it, with the budget over.
 ///
 /// A UTxO no block produced (genesis, AVVM, configured) has no position and
 /// sorts first in its tag ([`dolos_core::UtxoPosition::tag_order`]). It has no
@@ -42,6 +99,7 @@ pub(super) fn refs_in_window<S: StateStore>(
     dimension: TagDimension,
     key: &[u8],
     window: SlotWindow,
+    budget: &mut Budget,
 ) -> Result<UtxoSet, StateError> {
     let mut refs = UtxoSet::new();
 
@@ -49,25 +107,38 @@ pub(super) fn refs_in_window<S: StateStore>(
         None => TagStart::Skip(0),
         Some(after) => {
             // Most tags hold no entry without a position: one read tells.
-            walk(state, dimension, key, TagStart::Skip(0), 1, |entry| {
-                if entry.order != NO_POSITION {
-                    return ControlFlow::Break(());
-                }
-                refs.insert(entry.txo.clone());
-                ControlFlow::Continue(())
-            })?;
+            let positioned = |entry: &TagEntry| entry.order != NO_POSITION;
+            walk(
+                state,
+                dimension,
+                key,
+                TagStart::Skip(0),
+                1,
+                &mut refs,
+                budget,
+                positioned,
+            )?;
+
+            if budget.over() {
+                return Ok(refs);
+            }
 
             TagStart::After(before_slot(after))
         }
     };
 
-    walk(state, dimension, key, start, FIRST_PAGE, |entry| {
-        if window.before.is_some_and(|before| slot_of(entry) > before) {
-            return ControlFlow::Break(());
-        }
-        refs.insert(entry.txo.clone());
-        ControlFlow::Continue(())
-    })?;
+    let past_window =
+        |entry: &TagEntry| window.before.is_some_and(|before| slot_of(entry) > before);
+    walk(
+        state,
+        dimension,
+        key,
+        start,
+        FIRST_PAGE,
+        &mut refs,
+        budget,
+        past_window,
+    )?;
 
     Ok(refs)
 }
@@ -93,27 +164,40 @@ fn slot_of(entry: &TagEntry) -> u64 {
     u64::from_be_bytes(slot)
 }
 
-/// Hands the entries of the tag from `start`, oldest first, to `visit` until
-/// it breaks or the tag ends, reading `count` entries first.
+/// Adds the entries of the tag from `start`, oldest first, to `refs` until
+/// `stop` holds for one, the budget runs out or the tag ends, reading `count`
+/// entries first.
+#[allow(clippy::too_many_arguments)]
 fn walk<S: StateStore>(
     state: &S,
     dimension: TagDimension,
     key: &[u8],
     mut start: TagStart,
     mut count: usize,
-    mut visit: impl FnMut(&TagEntry) -> ControlFlow<()>,
+    refs: &mut UtxoSet,
+    budget: &mut Budget,
+    stop: impl Fn(&TagEntry) -> bool,
 ) -> Result<(), StateError> {
     loop {
-        let page = state.utxos_by_tag_page(dimension, key, TagOrder::Asc, start, count)?;
+        let asked = budget.page(count);
+        let page = state.utxos_by_tag_page(dimension, key, TagOrder::Asc, start, asked)?;
 
         for entry in &page {
-            if visit(entry).is_break() {
+            if stop(entry) {
                 return Ok(());
             }
+            // A window from slot 0 visits the entries with no position again.
+            if refs.contains(&entry.txo) {
+                continue;
+            }
+            if !budget.take() {
+                return Ok(());
+            }
+            refs.insert(entry.txo.clone());
         }
 
         match page.last() {
-            Some(last) if page.len() == count => start = TagStart::After(last.clone()),
+            Some(last) if page.len() == asked => start = TagStart::After(last.clone()),
             _ => return Ok(()),
         }
 

@@ -1825,6 +1825,8 @@ paths:
       description: |
         Retrieve matches from the database matching the given pattern, in descending `slot_no` order. Results are streamed to the client for more efficiency.
         See [Patterns](#section/Patterns) for more information about constructing patterns.
+
+        **Dolos (MiniKupo) only, not Kupo:** a pattern other than an output reference whose index holds more than the node's `max_match_items` outputs (10000 by default) in the requested `created_after`/`created_before` window is answered `400` at once, with a `hint` that states the limit. Narrow the request with a slot window or a more specific pattern.
       parameters:
         - $ref: "#/components/parameters/pattern"
         - $ref: "#/components/parameters/resolve-hashes"
@@ -1852,7 +1854,8 @@ paths:
         304:
           $ref: "#/components/responses/304"
         400:
-          description: Bad Request
+          description: |
+            Bad Request. On Dolos (MiniKupo), also a match over the node's `max_match_items` limit, e.g. `{"hint":"This pattern matches more than 10000 outputs, this node's limit. Narrow it with created_after and created_before (slot windows), or use a more specific pattern."}`.
           content:
             "application/json;charset=utf-8":
               schema:

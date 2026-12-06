@@ -124,6 +124,7 @@ request_timeout_seconds = 120   # 1..=3600
 listen_address = "[::]:1442"
 permissive_cors = true
 request_timeout_seconds = 120   # 1..=3600
+max_match_items = 10000         # 0 disables
 
 [serve.ouroboros]
 listen_path = "./dolos.socket"
@@ -532,8 +533,10 @@ The Kupo-compatible [MiniKupo](../apis/minikupo) endpoint.
 | `listen_address` | string, `IP:PORT` | required |
 | `permissive_cors` | boolean | `true` |
 | `request_timeout_seconds` | integer (seconds) | `120`; valid 1 to 3600 |
+| `max_match_items` | integer (outputs) | `10000`; `0` disables |
 
 - `request_timeout_seconds` is the deadline of every request, the wait for a [heavy-scan](#serve) slot included; a request still running when it passes is answered `504 Gateway Timeout`.
+- `max_match_items` caps the index entries a [heavy match](../apis/minikupo#heavy-matches) may find. A match that finds more is answered `400 Bad Request` with a `hint` at once, before any output is read. `0` serves every match whatever its size.
 
 ### `serve.ouroboros`
 

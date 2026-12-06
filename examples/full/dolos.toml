@@ -79,6 +79,7 @@ request_timeout_seconds = 120   # 1..=3600
 listen_address = "[::]:1442"
 permissive_cors = true
 request_timeout_seconds = 120   # 1..=3600
+max_match_items = 10000         # 0 disables
 
 [serve.ouroboros]
 listen_path = "./dolos.socket"

@@ -30,6 +30,7 @@ mod types;
 pub struct Facade<D: Domain> {
     pub inner: D,
     pub config: MinikupoConfig,
+    pub(crate) metrics: metrics::MatchMetrics,
 }
 
 impl<D: Domain> Deref for Facade<D> {
@@ -110,6 +111,7 @@ where
     build_router_with_facade(Facade {
         inner: domain,
         config: cfg,
+        metrics: metrics::MatchMetrics::new(),
     })
 }
 

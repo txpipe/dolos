@@ -185,6 +185,7 @@ fn the_full_reference_parses() {
     assert_eq!(minikupo.listen_address, "[::]:1442".parse().unwrap());
     assert!(minikupo.permissive_cors());
     assert_eq!(minikupo.request_timeout(), Duration::from_secs(120));
+    assert_eq!(minikupo.max_match_items(), Some(10_000));
 
     let ouroboros = serve.ouroboros.as_ref().unwrap();
     assert_eq!(ouroboros.listen_path, PathBuf::from("./dolos.socket"));
