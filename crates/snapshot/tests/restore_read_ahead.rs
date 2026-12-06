@@ -643,10 +643,12 @@ fn both_repositories_are_read_ahead_under_one_depth() {
 
     let (serial, serial_node) = journaled(&published, 1);
 
-    // Epoch 0's blocks arrive only once epoch 1's have been asked for. A
-    // blocks stream that reads ahead asks for both at its first take; one that
-    // does not asks for epoch 1's after the rest of epoch 0 is written.
+    // Each of the two closed epochs' blocks waits for the other's `GET`. A
+    // blocks stream that reads ahead asks for both at its first take, so the
+    // two are in flight together; one that does not asks for epoch 1's only
+    // after epoch 0's has been answered, which waits out the hold first.
     registry.hold(&blocks[0], &blocks[1]);
+    registry.hold(&blocks[1], &blocks[0]);
     registry.forget();
 
     let (ahead, ahead_node) = journaled(&published, DEPTH);

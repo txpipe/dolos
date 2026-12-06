@@ -73,7 +73,8 @@ struct State {
     /// answers were done.
     arrived: Vec<String>,
     served: Vec<String>,
-    /// Layer blob `GET`s being answered now, and the most there were at once.
+    /// Layer blob `GET`s waiting to be answered now (arrived, their first
+    /// byte not yet sent), and the most there were at once.
     active: usize,
     peak: usize,
     /// The same, by the repository each `GET` named.
@@ -224,12 +225,13 @@ impl FaultRegistry {
         self.state().served.clone()
     }
 
-    /// The most layer blob `GET`s answered at once.
+    /// The most layer blob `GET`s in flight at once: arrived, and waiting on
+    /// their delay or hold before the first byte of their answer.
     pub fn peak(&self) -> usize {
         self.state().peak
     }
 
-    /// The most layer blob `GET`s of the repository `name` answered at once.
+    /// [`FaultRegistry::peak`], of the repository `name`.
     pub fn peak_in(&self, name: &str) -> usize {
         self.state().peak_in.get(name).copied().unwrap_or(0)
     }
@@ -422,6 +424,12 @@ fn handle(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             if let Some(delay) = delay {
                 std::thread::sleep(delay);
             }
+
+            // No longer counted as answered once its bytes start, so a `GET`
+            // the client sends after reading this answer is never seen beside it.
+            let mut state = lock();
+            state.active -= 1;
+            *state.active_in.get_mut(&repository).unwrap() -= 1;
         }
 
         let answered = match blob {
@@ -442,10 +450,7 @@ fn handle(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         };
 
         if layer {
-            let mut state = lock();
-            state.active -= 1;
-            *state.active_in.get_mut(&repository).unwrap() -= 1;
-            state.served.push(digest);
+            lock().served.push(digest);
         }
 
         return answered;
