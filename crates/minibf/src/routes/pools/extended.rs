@@ -22,7 +22,7 @@ use crate::{
     live_stake, log_and_500,
     mapping::{bech32_pool, pools::build_pool_extended_metadata, rational_to_f64},
     offchain::{
-        cached_pool_metadata, fetch_listed_pool_metadata, settle_within, PoolMetadataLoad,
+        fetch_listed_pool_metadata, pool_metadata_at_hand, settle_within, PoolMetadataLoad,
         MAX_CONCURRENT_POOL_FETCHES,
     },
     pagination::{Pagination, PaginationParameters},
@@ -37,35 +37,38 @@ use super::{listing_order, load_listed_pools, select_pools};
 const PAGE_METADATA_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The off-chain metadata of each row of a pool page, in page order, within
-/// [`PAGE_METADATA_DEADLINE`].
+/// [`PAGE_METADATA_DEADLINE`]. A row whose failure expired answers it at once
+/// while a fetch behind the page replaces it.
 pub(super) async fn page_pool_metadata<C: dolos_core::CacheStore>(
     cache: &C,
     onchain: &[Option<&pallas::ledger::primitives::PoolMetadata>],
 ) -> Vec<PoolMetadataLoad> {
     page_pool_metadata_with(
-        cache,
         onchain,
+        |metadata| pool_metadata_at_hand(cache, metadata),
         |metadata| fetch_listed_pool_metadata(cache, metadata),
         PAGE_METADATA_DEADLINE,
     )
     .await
 }
 
-/// [`page_pool_metadata`] over `load`. Starts at most
-/// [`MAX_CONCURRENT_POOL_FETCHES`] misses at a time.
-async fn page_pool_metadata_with<'a, C, L>(
-    cache: &C,
+/// [`page_pool_metadata`] over `at_hand`, the cache read of a row, and `load`,
+/// the fetch of a miss. Starts at most [`MAX_CONCURRENT_POOL_FETCHES`] misses
+/// at a time.
+async fn page_pool_metadata_with<'a, H, L>(
     onchain: &[Option<&'a pallas::ledger::primitives::PoolMetadata>],
+    at_hand: impl Fn(&'a pallas::ledger::primitives::PoolMetadata) -> H,
     load: impl Fn(&'a pallas::ledger::primitives::PoolMetadata) -> L,
     deadline: Duration,
 ) -> Vec<PoolMetadataLoad>
 where
-    C: dolos_core::CacheStore,
+    H: std::future::Future<Output = Option<PoolMetadataLoad>>,
     L: std::future::Future<Output = PoolMetadataLoad>,
 {
+    let at_hand = &at_hand;
     let cached = join_all(onchain.iter().map(|metadata| async move {
         match metadata {
-            Some(metadata) => cached_pool_metadata(cache, metadata).await,
+            Some(metadata) => at_hand(metadata).await,
             None => Some((None, None)),
         }
     }))
@@ -298,8 +301,8 @@ mod tests {
         };
         let page = |deadline| {
             page_pool_metadata_with(
-                &cache,
                 &onchain,
+                |metadata| crate::offchain::pool_metadata_at_hand(&cache, metadata),
                 |metadata| {
                     let index = metadata.url.trim_end_matches(".json");
                     let index: usize = index.rsplit('/').next().unwrap().parse().unwrap();
@@ -372,8 +375,8 @@ mod tests {
 
         let onchain = [None, Some(&pools[1].0)];
         let page = page_pool_metadata_with(
-            &cache,
             &onchain,
+            |metadata| crate::offchain::pool_metadata_at_hand(&cache, metadata),
             |metadata| {
                 let fetch = serve(&metadata.url);
                 load_pool_metadata(&cache, metadata, OnOverload::Unfetched, fetch)
@@ -388,8 +391,8 @@ mod tests {
         dolos_core::CacheStore::wipe(&cache, crate::offchain::POOL_OFFCHAIN.name).unwrap();
         let onchain = [Some(&pools[0].0), Some(&pools[1].0)];
         let page = page_pool_metadata_with(
-            &cache,
             &onchain,
+            |metadata| crate::offchain::pool_metadata_at_hand(&cache, metadata),
             |metadata| {
                 let fetch = serve(&metadata.url);
                 load_pool_metadata(&cache, metadata, OnOverload::Unfetched, fetch)
@@ -399,6 +402,91 @@ mod tests {
         .await;
         assert_eq!(ticker(&page[0]).as_deref(), Some("AAA"));
         assert_eq!(ticker(&page[1]).as_deref(), Some("BBB"));
+    }
+
+    /// A page answers a row whose failure expired at once, while a fetch
+    /// held behind the page refreshes it; a row with no record on the same
+    /// page is still fetched and waited for.
+    #[tokio::test]
+    async fn a_page_answers_an_expired_failure_without_waiting_on_its_refresh() {
+        use crate::offchain::{load_pool_metadata, pool_metadata_at_hand_with, OnOverload};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+
+        let pools = named_pools(&["EXPIRED", "FIRST"]);
+        let app = TestApp::new();
+        let cache = app.facade().inner.cache().clone();
+        let old = connection_error("https://old.invalid");
+        crate::offchain::cache_expired_pool_failure(&cache, &pools[0].0, old.clone()).await;
+
+        // the expired row's refresh is held until the end of the test
+        let gate = Arc::new(Semaphore::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh = {
+            let (gate, refreshes, body) = (gate.clone(), refreshes.clone(), pools[0].1.clone());
+            move |_| {
+                let (gate, refreshes, body) = (gate.clone(), refreshes.clone(), body.clone());
+                async move {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.acquire().await;
+                    Ok(body)
+                }
+            }
+        };
+        // the first-ever miss answers after a short wait
+        let first = {
+            let body = pools[1].1.clone();
+            move |_| {
+                let body = body.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(body)
+                }
+            }
+        };
+
+        let onchain = [Some(&pools[0].0), Some(&pools[1].0)];
+        let page = |onchain| {
+            page_pool_metadata_with(
+                onchain,
+                |metadata| pool_metadata_at_hand_with(&cache, metadata, refresh.clone()),
+                |metadata| {
+                    load_pool_metadata(&cache, metadata, OnOverload::Unfetched, first.clone())
+                },
+                PAGE_METADATA_DEADLINE,
+            )
+        };
+        let page_once = tokio::time::timeout(Duration::from_secs(2), page(&onchain))
+            .await
+            .expect("the page waited on the refresh of an expired failure");
+
+        assert!(page_once[0].0.is_none());
+        assert_eq!(page_once[0].1, Some(old));
+        assert_eq!(page_once[1].0.as_ref().unwrap().ticker, "FIRST");
+        assert_eq!(page_once[1].1, None);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while refreshes.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the page started no refresh of the expired failure");
+
+        // the recovered host answers the page after its refresh
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let page = page(&onchain[..1]).await;
+                if page[0].0.is_some() {
+                    assert_eq!(page[0].1, None);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh never kept the recovered body");
     }
 
     #[tokio::test]

@@ -220,6 +220,12 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
 
     fn remove(&self, namespace: &str, key: &[u8]) -> Result<(), CacheError>;
 
+    /// Keeps `entry` under `key` in place of what either tier holds there, as
+    /// a fill would keep it: a fresh entry is overwritten too, which no fill
+    /// does. Blocks on the disk write, so async code calls it from a blocking
+    /// task.
+    fn replace(&self, namespace: &str, key: &[u8], entry: CacheEntry) -> Result<(), CacheError>;
+
     fn wipe(&self, namespace: &str) -> Result<(), CacheError>;
 
     fn stats(&self) -> Result<CacheStats, CacheError>;
@@ -251,6 +257,23 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
     fn refill<F, E>(&self, namespace: &str, key: &[u8], fill: F) -> Result<(), CacheError>
     where
         F: FnOnce() -> Result<CacheEntry, E> + Send + 'static,
+        E: Into<FillError> + 'static;
+
+    /// [`refill`](Self::refill) for fills that wait on the network: the fill
+    /// `start` builds runs on its own task within the namespace's
+    /// [`FillLimits`], and nothing waits for it. Does nothing while a fill of
+    /// the key is under way; past the pending limit it starts nothing and
+    /// fails with [`CacheError::Overloaded`]. `start` runs only for a fill
+    /// that is started.
+    fn refill_async<S, Fut, E>(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        start: S,
+    ) -> Result<(), CacheError>
+    where
+        S: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
         E: Into<FillError> + 'static;
 
     /// [`get_or_fill`](Self::get_or_fill) for fills that wait on the network
@@ -988,6 +1011,20 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
         Ok(())
     }
 
+    fn replace(&self, namespace: &str, key: &[u8], entry: CacheEntry) -> Result<(), CacheError> {
+        let ns = self.namespace(namespace)?;
+        let key = Bytes::copy_from_slice(key);
+
+        // an entry the disk tier does not admit still drops the one it holds
+        if self.uses_disk(&ns.spec) && !self.admits(&ns.spec, &entry) {
+            self.inner.disk.remove(ns.spec.name, &key)?;
+        }
+
+        self.store(&ns, key, entry);
+
+        Ok(())
+    }
+
     fn wipe(&self, namespace: &str) -> Result<(), CacheError> {
         let ns = self.namespace(namespace)?;
 
@@ -1085,6 +1122,37 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
         if !flights.contains_key(&key) {
             drop(self.start_fill(flights, ns, key, fill, false)?);
         }
+
+        Ok(())
+    }
+
+    fn refill_async<S, Fut, E>(
+        &self,
+        namespace: &str,
+        key: &[u8],
+        start: S,
+    ) -> Result<(), CacheError>
+    where
+        S: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CacheEntry, E>> + Send + 'static,
+        E: Into<FillError> + 'static,
+    {
+        let ns = self.namespace(namespace)?;
+        let key = flight_key(&ns.spec, key);
+
+        let flights = lock(&self.inner.flights);
+
+        if flights.contains_key(&key) {
+            return Ok(());
+        }
+
+        if let Some(limits) = ns.spec.fill_limits {
+            if ns.pending.load(Ordering::SeqCst) >= limits.pending {
+                return Err(CacheError::Overloaded);
+            }
+        }
+
+        drop(self.spawn_async_fill(flights, ns, key, start(), false)?);
 
         Ok(())
     }
@@ -1851,6 +1919,76 @@ mod tests {
             .unwrap();
         wait_for_fill(&cache, "slow", b"key").await;
         assert_eq!(cache.get("slow", b"key").unwrap(), "extended");
+    }
+
+    /// A replace overwrites a fresh entry in memory and on disk, and one the
+    /// disk tier does not admit drops the entry the disk held.
+    #[tokio::test]
+    async fn a_replace_overwrites_what_both_tiers_hold() {
+        let cache = registered(recording(&CacheConfig::default()), SLOW.with_admission(5));
+
+        let value = cache.get_or_fill("slow", b"key", || entry("v1", 5));
+        assert_eq!(value.await.unwrap(), "v1");
+
+        cache
+            .replace("slow", b"key", CacheEntry::new("v2", 5))
+            .unwrap();
+        assert_eq!(cache.get("slow", b"key").unwrap(), "v2");
+        let on_disk = cache.disk().get("slow", b"key").unwrap().unwrap();
+        assert_eq!(on_disk.value, "v2");
+
+        cache
+            .replace("slow", b"key", CacheEntry::new("cheap", 1))
+            .unwrap();
+        assert_eq!(cache.get("slow", b"key"), None);
+        assert!(cache.disk().get("slow", b"key").unwrap().is_none());
+
+        assert!(matches!(
+            cache.replace("unknown", b"key", CacheEntry::new("v3", 5)),
+            Err(CacheError::UnknownNamespace(_))
+        ));
+    }
+
+    /// An async refill starts one fill and returns without waiting for it;
+    /// while that fill runs, a refill builds nothing, a request joins it, and
+    /// past the pending limit a refill of another key starts nothing.
+    #[tokio::test]
+    async fn an_async_refill_starts_one_fill_and_waits_for_none() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let (built, running) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let gate = Arc::new(Semaphore::new(0));
+
+        let refill = |key: &[u8]| {
+            let (built, running, gate) = (built.clone(), running.clone(), gate.clone());
+            cache.refill_async("net", key, move || {
+                built.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.acquire().await;
+                    entry("refilled", 1)
+                }
+            })
+        };
+
+        for _ in 0..3 {
+            refill(&[0]).unwrap();
+        }
+        wait_for_calls(&running, 1).await;
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(refill(&[1]), Err(CacheError::Overloaded)));
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+
+        let joined = cache.get_or_fill_async("net", &[0], async { entry("never", 1) });
+        gate.add_permits(1);
+        assert_eq!(joined.await.unwrap(), "refilled");
+        assert_eq!(running.load(Ordering::SeqCst), 1);
+
+        assert!(matches!(
+            cache.refill_async("unknown", &[0], || async { entry("never", 1) }),
+            Err(CacheError::UnknownNamespace(_))
+        ));
     }
 
     #[tokio::test]
