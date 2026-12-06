@@ -464,6 +464,68 @@ mod tests {
             .collect()
     }
 
+    /// The output index ranks holders of one slot before the tx index does, so
+    /// only holders that tie on slot and output index change place. One block:
+    /// tx 0 pays C at output 0 and A at output 1, tx 1 pays B at output 0.
+    #[tokio::test]
+    async fn output_index_ranks_before_tx_index() {
+        use dolos_cardano::indexes::utxo_tags;
+        use dolos_core::{indexes::UtxoIndexDelta, UtxoPosition};
+
+        let cfg = SyntheticBlockConfig {
+            block_count: 1,
+            txs_per_block: 2,
+            ..Default::default()
+        };
+
+        let app = TestApp::new_with_cfg_and_setup(cfg, |domain, vectors| {
+            let block = &vectors.blocks[0];
+            let tx = |i: usize| -> Hash<32> { block.tx_hashes[i].parse().expect("tx hash") };
+            let at = |i: u16| Some(UtxoPosition::new(block.slot, i));
+
+            let rows = [
+                (TxoRef(tx(0), 0), at(0), asset_output(3, 1)),
+                (TxoRef(tx(1), 0), at(1), asset_output(2, 1)),
+                (TxoRef(tx(0), 1), at(0), asset_output(1, 1)),
+            ];
+
+            let added = &rows[2];
+            let output = MultiEraOutput::try_from(&added.2).expect("decode output");
+            let tags = UtxoIndexDelta {
+                produced: vec![(added.0.clone(), added.1, utxo_tags(&output))],
+                consumed: vec![],
+            };
+
+            let writer = domain.state().start_writer().expect("state writer");
+            writer
+                .apply_utxoset(&UtxoSetDelta {
+                    produced_utxo: rows
+                        .iter()
+                        .map(|(txo_ref, position, output)| {
+                            let value = UtxoValue::new(output.clone(), *position);
+                            (txo_ref.clone(), Arc::new(value))
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .expect("write asset utxos");
+            writer.apply_utxo_tags(&tags).expect("tag the added utxo");
+            writer.commit().expect("commit asset utxos");
+        });
+
+        let address = |key: u8| {
+            let output = asset_output(key, 1);
+            let output = MultiEraOutput::try_from(&output).expect("decode output");
+            output.address().expect("address").to_string()
+        };
+        // C (slot, 0, 0), B (slot, 0, 1), A (slot, 1, 0)
+        let asc = vec![address(3), address(2), address(1)];
+        let desc: Vec<_> = asc.iter().rev().cloned().collect();
+
+        assert_eq!(route_addresses(&app, "order=asc").await, asc);
+        assert_eq!(route_addresses(&app, "order=desc").await, desc);
+    }
+
     /// Holders tied on slot and output index come out in tx-index order on
     /// every request, in both orders, whole and across pages that cut a tie.
     #[tokio::test]
