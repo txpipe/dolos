@@ -707,14 +707,10 @@ fn each_stream_reads_ahead_at_its_share_of_the_depth() {
         .unwrap();
 
     assert_eq!(registry.peak_in(BLOCKS_REPOSITORY), depths.blocks);
-
-    // One over the share is a pull started as the registry was still closing
-    // the answer the restore had just taken.
-    let own = registry.peak_in(REPOSITORY);
-    assert!(
-        (depths.dolos..=depths.dolos + 1).contains(&own),
-        "the snapshot's stream fetched {own} layers at once at a share of {}",
-        depths.dolos
+    assert_eq!(
+        registry.peak_in(REPOSITORY),
+        depths.dolos,
+        "the snapshot's stream left its share of the depth"
     );
 }
 
