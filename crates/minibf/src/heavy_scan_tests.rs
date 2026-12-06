@@ -160,6 +160,11 @@ async fn heavy_routes_wait_out_the_queue_then_get_503() {
         assert!(waited >= QUEUE, "{path} skipped the queue");
         assert!(waited < QUEUE + QUEUE_SLACK, "{path} waited {waited:?}");
         assert_eq!(headers[header::RETRY_AFTER], "1", "{path}");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/json; charset=utf-8",
+            "{path}"
+        );
 
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
@@ -294,10 +299,16 @@ async fn the_deadline_counts_the_wait_for_a_slot() {
     let path = format!("/assets/{}/addresses", app.vectors().asset_unit);
 
     let started = Instant::now();
-    let (status, body) = app.get_bytes(&path).await;
+    let (status, headers, body) = app.get_with_headers(&path).await;
 
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert!(started.elapsed() < Duration::from_secs(3));
+    // The charset layer sits outside `timeout_body`, so the deadline's body
+    // gets it too.
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
 
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(

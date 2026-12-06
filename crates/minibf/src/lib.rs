@@ -1,6 +1,6 @@
 use axum::{
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse as _, Response},
     routing::{get, post},
@@ -316,6 +316,19 @@ async fn timeout_body(response: Response) -> Response {
     } else {
         response
     }
+}
+
+/// Serves a JSON body as `application/json; charset=utf-8`, as hosted
+/// Blockfrost does. Any other content type is left as it is.
+async fn json_charset(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    if headers.get(header::CONTENT_TYPE) == Some(&HeaderValue::from_static("application/json")) {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
+    response
 }
 
 pub struct Driver;
@@ -770,6 +783,7 @@ where
             request_timeout,
         ))
         .layer(axum::middleware::map_response(timeout_body))
+        .layer(axum::middleware::map_response(json_charset))
         .layer(
             trace::TraceLayer::new_for_http()
                 .make_span_with(|request: &Request<_>| {
@@ -1089,5 +1103,130 @@ mod tests {
         assert_eq!(txs.len(), 12);
         assert!(txs.values().all(Option::is_some));
         assert_eq!(reads() - before, 3);
+    }
+}
+
+#[cfg(test)]
+mod content_type_tests {
+    use axum::{
+        body::Body,
+        http::{header, HeaderMap, Method, Request, StatusCode},
+        response::IntoResponse as _,
+    };
+    use http_body_util::BodyExt as _;
+
+    use crate::test_support::TestApp;
+
+    const JSON: &str = "application/json; charset=utf-8";
+
+    const XPUB: &str = "7ec9738746cb4708df52a455b43aa3fdee8955abaf37f68ffc79bb84fbf9e1b39d77e2deb9749faf890ff8326d350ed3fd0e4aa271b35cad063692af87102152";
+
+    fn content_type(headers: &HeaderMap) -> Option<&str> {
+        headers
+            .get(header::CONTENT_TYPE)
+            .map(|value| value.to_str().unwrap())
+    }
+
+    async fn assert_utf8_json(app: &TestApp, path: &str) -> StatusCode {
+        let (status, headers, body) = app.get_with_headers(path).await;
+        assert_eq!(content_type(&headers), Some(JSON), "{path}");
+        serde_json::from_slice::<serde_json::Value>(&body).expect(path);
+        status
+    }
+
+    /// Every route family serves its JSON bodies, from `Json`, `DirectJson`
+    /// and `IntegralJson` handlers, as UTF-8 JSON, as hosted Blockfrost does.
+    #[tokio::test]
+    async fn json_bodies_are_served_as_utf8_json() {
+        let app = TestApp::new();
+        let v = app.vectors().clone();
+
+        for path in [
+            "/health".to_string(),
+            "/genesis".to_string(),
+            "/network".to_string(),
+            format!("/accounts/{}", v.stake_address),
+            format!("/accounts/{}/addresses/total", v.stake_address),
+            format!("/addresses/{}", v.address),
+            format!("/assets/{}", v.asset_unit),
+            format!("/blocks/{}", v.block_hash),
+            "/epochs/latest".to_string(),
+            "/epochs/latest/parameters".to_string(),
+            format!("/governance/dreps/{}", v.drep_id),
+            format!("/metadata/txs/labels/{}", v.metadata_label),
+            format!("/pools/{}", v.pool_id),
+            format!("/scripts/{}", v.script_hash),
+            format!("/scripts/{}/json", v.script_hash),
+            format!("/txs/{}", v.tx_hash),
+            format!("/utils/addresses/xpub/{XPUB}/0/0"),
+        ] {
+            assert_eq!(
+                assert_utf8_json(&app, &path).await,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+    }
+
+    /// Error bodies are JSON too, and carry the same content type.
+    #[tokio::test]
+    async fn json_errors_are_served_as_utf8_json() {
+        let app = TestApp::new();
+
+        for path in [
+            "/nonexistent",
+            "/network/nonexistent",
+            "/accounts/not-a-stake-address",
+            "/addresses/not-an-address",
+            "/assets/zz",
+            "/blocks/zz",
+            "/epochs/zz",
+            "/epochs/999999/parameters",
+            "/governance/proposals/zz",
+            "/pools/zz",
+            "/scripts/zz",
+            "/metadata/txs/labels?count=0",
+            "/metadata/txs/labels/9999999999",
+            "/utils/addresses/xpub/zz/0/0",
+        ] {
+            let status = assert_utf8_json(&app, path).await;
+            assert!(status.is_client_error(), "{path}: {status}");
+        }
+    }
+
+    /// A response that is not JSON keeps its own content type, or none.
+    #[tokio::test]
+    async fn other_bodies_keep_their_content_type() {
+        let app = TestApp::new();
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, _) = app.respond(request).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(content_type(&headers), None);
+
+        for media_type in [
+            "application/cbor",
+            "text/plain; charset=utf-8",
+            "application/json; charset=utf-8",
+            "application/ld+json",
+        ] {
+            let response = ([(header::CONTENT_TYPE, media_type)], "body").into_response();
+            let response = super::json_charset(response).await;
+            assert_eq!(content_type(response.headers()), Some(media_type));
+        }
+    }
+
+    /// The layer changes the header only: the body goes out byte for byte.
+    #[tokio::test]
+    async fn json_body_is_unchanged() {
+        let body = r#"{"b":1,"a":"ü"}"#;
+        let response = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+        let response = super::json_charset(response).await;
+        assert_eq!(content_type(response.headers()), Some(JSON));
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), body.as_bytes());
     }
 }

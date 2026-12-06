@@ -111,7 +111,10 @@ mod tests {
         let (status, headers, body) = app.get_with_headers("/network").await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/json; charset=utf-8"
+        );
         assert_eq!(body, scanned_body(&app));
     }
 
