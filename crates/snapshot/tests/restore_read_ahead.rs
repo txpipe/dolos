@@ -710,7 +710,7 @@ fn each_stream_reads_ahead_at_its_share_of_the_depth() {
     assert_eq!(
         registry.peak_in(REPOSITORY),
         depths.dolos,
-        "the snapshot's stream left its share of the depth"
+        "the snapshot's stream did not fetch exactly its share of the depth at once"
     );
 }
 
