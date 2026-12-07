@@ -421,7 +421,12 @@ mod tests {
         async fn metadata_of(app: &TestApp) -> serde_json::Value {
             let path = format!("/assets/{}", app.vectors().asset_unit);
             let (status, bytes) = app.get_bytes(&path).await;
-            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
 
             let asset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             asset["metadata"].clone()
