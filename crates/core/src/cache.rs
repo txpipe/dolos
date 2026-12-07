@@ -1323,12 +1323,17 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
 
             joined.hurry.notify_one();
 
-            // a fill started since this request gave up is as good as its own
-            if gave_up.is_some() {
-                return joined.result.await;
-            }
+            let filled = if gave_up.is_some() {
+                // a fill started since this request gave up is as good as its
+                // own
+                Some(joined.result.await)
+            } else {
+                self::join_within(&joined, join_within).await
+            };
 
-            match self::join_within(&joined, join_within).await {
+            match filled {
+                // an inline fill whose caller went away: join another or fill
+                Some(Err(CacheError::Aborted)) => continue,
                 Some(filled) => return filled,
                 None => gave_up = Some(joined.id),
             }
@@ -2814,5 +2819,53 @@ mod tests {
         assert!(inline == "inline" || inline == "pooled", "{inline:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(lock(&cache.inner.flights).is_empty());
+    }
+
+    /// A fill now that joined an inline fill whose caller went away runs its
+    /// own fill rather than answer the abort, and no flight is left behind.
+    #[tokio::test]
+    async fn a_fill_now_fills_when_the_inline_fill_it_joined_stops() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let first = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                cache
+                    .fill_inline("net", &[1], async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        entry("never", 1)
+                    })
+                    .await
+            }
+        });
+
+        wait_for_calls(&calls, 1).await;
+
+        let now = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                let fill = async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entry("now", 1)
+                };
+
+                cache
+                    .get_or_fill_now("net", &[1], fill, Duration::from_secs(5))
+                    .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        assert_eq!(now.await.unwrap().unwrap(), "now");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_settled(&cache, "net");
     }
 }
