@@ -177,7 +177,7 @@ async fn fetch(url: &str, unit: &str) -> Result<Option<AssetMetadata>, Unanswere
 }
 
 /// `unit`'s entry holding `value`, at [`COST_PER_BYTE`].
-fn costed(unit: &str, value: Vec<u8>) -> CacheEntry {
+pub(crate) fn costed(unit: &str, value: Vec<u8>) -> CacheEntry {
     let size = (unit.len() + value.len()) as Cost;
 
     CacheEntry::new(value, size.saturating_mul(COST_PER_BYTE))

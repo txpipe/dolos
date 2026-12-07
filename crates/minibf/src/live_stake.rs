@@ -14,7 +14,7 @@ use dolos_cardano::{
     PoolHash,
 };
 use dolos_core::{
-    CacheEntry, CacheError, CacheNamespace, CacheStore, Domain, FillError, StateStore,
+    cache::Cost, CacheEntry, CacheError, CacheNamespace, CacheStore, Domain, FillError, StateStore,
 };
 
 use crate::Facade;
@@ -22,6 +22,13 @@ use crate::Facade;
 /// The aggregate, rebuilt at most every 30 s.
 pub const CACHE: CacheNamespace =
     CacheNamespace::tip_scoped("live-stake", 1, Duration::from_secs(30));
+
+/// What the aggregate's entry costs: more per byte than any other entry, so a
+/// full memory tier never makes room from it. It is one entry, every read of
+/// these routes needs it, it is in no other tier, and its rebuild scans every
+/// account, while the many small entries of other namespaces, such as the
+/// token registry's answers, would otherwise outrank it per byte.
+const COST: Cost = Cost::MAX;
 
 /// Accounts a fill reads between two checks that its epoch is still active.
 const ACCOUNTS_PER_EPOCH_CHECK: u64 = 4096;
@@ -293,13 +300,13 @@ where
     scan(domain, epoch)
 }
 
-/// The encoded aggregate of `epoch`, costed by the accounts its scan read.
-/// Drops the previous epoch's, which nothing reads once this epoch is active.
+/// The encoded aggregate of `epoch`, at [`COST`]. Drops the previous epoch's,
+/// which nothing reads once this epoch is active.
 fn fill<D: Domain>(domain: &Facade<D>, epoch: u64) -> Result<CacheEntry, FillError>
 where
     Option<EpochState>: From<D::Entity>,
 {
-    let (aggregate, scanned) = compute(domain, epoch)?;
+    let (aggregate, _) = compute(domain, epoch)?;
 
     if let Some(previous) = epoch.checked_sub(1) {
         if let Err(error) = domain.cache().remove(CACHE.name, &cache_key(previous)) {
@@ -307,7 +314,11 @@ where
         }
     }
 
-    Ok(CacheEntry::new(aggregate.encode(), scanned))
+    Ok(costed(aggregate.encode()))
+}
+
+fn costed(value: Vec<u8>) -> CacheEntry {
+    CacheEntry::new(value, COST)
 }
 
 /// The active epoch and its live stake. A request whose fill a boundary
@@ -874,5 +885,47 @@ mod tests {
             .expect("the aggregate is cached");
 
         assert_eq!(kept.as_ref(), read.bytes.as_ref());
+    }
+
+    /// A memory tier full of token registry answers keeps the aggregate: it
+    /// makes room from the answers instead.
+    #[test]
+    fn registry_answers_do_not_evict_the_aggregate() {
+        use dolos_core::{config::CacheConfig, QueryLimiter, TieredCache};
+
+        use crate::token_registry::{self, TOKEN_REGISTRY};
+
+        let config = CacheConfig {
+            memory_mb: 1,
+            ..Default::default()
+        };
+        let cache = TieredCache::memory(&config, QueryLimiter::default());
+        register_cache(&cache).unwrap();
+        token_registry::register(&cache).unwrap();
+
+        // about mainnet's size: 3,000 pools
+        let key = cache_key(500);
+        let aggregate = vec![0; HEADER_LEN + 3_000 * RECORD_LEN];
+        cache.replace(CACHE.name, &key, costed(aggregate)).unwrap();
+
+        // unregistered units, twice the budget
+        let unit = |i: usize| format!("{i:056x}");
+        let answers = 2 * config.memory_bytes() as usize / (unit(0).len() + 4);
+
+        for i in 0..answers {
+            let answer = token_registry::costed(&unit(i), b"null".to_vec());
+            cache
+                .replace(TOKEN_REGISTRY.name, unit(i).as_bytes(), answer)
+                .unwrap();
+        }
+
+        assert!(
+            cache.get(TOKEN_REGISTRY.name, unit(0).as_bytes()).is_none(),
+            "the tier made room from the answers"
+        );
+        assert!(cache
+            .get(TOKEN_REGISTRY.name, unit(answers - 1).as_bytes())
+            .is_some());
+        assert!(cache.get(CACHE.name, &key).is_some());
     }
 }
