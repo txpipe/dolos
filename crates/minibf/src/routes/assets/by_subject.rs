@@ -353,4 +353,140 @@ mod tests {
         let path = format!("/assets/{asset}");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
     }
+
+    /// The token registry the asset route reads, and how often it was asked
+    /// for its metadata.
+    mod registry {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        use axum::{extract::Path, http::StatusCode, routing::get, Router};
+        use dolos_core::{config::MinibfConfig, CacheStore as _, Domain as _};
+        use dolos_testing::synthetic::SyntheticBlockConfig;
+
+        use crate::test_support::{TestApp, TestDomainBuilder};
+
+        /// The default chain, served with a token registry at
+        /// `/metadata/{unit}` that answers `entry` for the chain's asset, or
+        /// 404 without one, as the testnet registry does; and the count of
+        /// the requests the registry gets.
+        async fn served(
+            entry: Option<serde_json::Value>,
+        ) -> (TestApp, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let cfg = SyntheticBlockConfig {
+                block_count: 5,
+                txs_per_block: 3,
+                ..Default::default()
+            };
+
+            let (domain, vectors) = TestDomainBuilder::new_with_synthetic(cfg).finish();
+
+            // the registry spells a subject in lowercase
+            let unit = vectors.asset_unit.to_lowercase();
+            let asked = Arc::new(AtomicUsize::new(0));
+
+            let router = Router::new().route(
+                "/metadata/{unit}",
+                get({
+                    let asked = asked.clone();
+
+                    move |Path(asked_for): Path<String>| {
+                        asked.fetch_add(1, Ordering::SeqCst);
+
+                        let answer = match &entry {
+                            Some(entry) if asked_for == unit => (StatusCode::OK, entry.to_string()),
+                            _ => (StatusCode::NOT_FOUND, String::new()),
+                        };
+
+                        async move { answer }
+                    }
+                }),
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let mut minibf = MinibfConfig::new("[::]:0".parse().unwrap());
+            minibf.token_registry_url = Some(url);
+
+            let app = TestApp::from_domain(domain, vectors, None, minibf);
+
+            (app, asked, server)
+        }
+
+        /// Asserts the registry cache still holds a fresh answer for the
+        /// chain's asset. A repeat that found it stale would answer from it
+        /// and ask again in the background, which the registry's count
+        /// cannot show yet.
+        fn assert_kept_fresh(app: &TestApp) {
+            let unit = app.vectors().asset_unit.to_lowercase();
+            let kept = app
+                .facade()
+                .cache()
+                .get(crate::token_registry::TOKEN_REGISTRY.name, unit.as_bytes());
+
+            assert!(kept.is_some(), "no fresh registry answer for {unit}");
+        }
+
+        /// The `metadata` of `/assets/{asset}` for the chain's asset.
+        async fn metadata_of(app: &TestApp) -> serde_json::Value {
+            let path = format!("/assets/{}", app.vectors().asset_unit);
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+
+            let asset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            asset["metadata"].clone()
+        }
+
+        /// A registered asset asked for twice within the registry cache's
+        /// lifetime carries the registry's metadata both times, and the
+        /// registry is asked once.
+        #[tokio::test]
+        async fn a_registered_asset_asked_again_asks_the_registry_once() {
+            let entry = serde_json::json!({
+                "name": { "value": "registered" },
+                "description": { "value": "a registered token" },
+                "ticker": { "value": "REG" },
+                "decimals": { "value": 2 },
+            });
+
+            let (app, asked, server) = served(Some(entry)).await;
+
+            for _ in 0..2 {
+                let metadata = metadata_of(&app).await;
+                assert_eq!(metadata["name"], "registered", "{metadata}");
+                assert_eq!(metadata["ticker"], "REG", "{metadata}");
+                assert_eq!(metadata["decimals"], 2, "{metadata}");
+            }
+
+            assert_kept_fresh(&app);
+            server.abort();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
+
+        /// An asset the registry holds no entry for, asked for twice within
+        /// the registry cache's lifetime, carries no metadata both times, and
+        /// the registry is asked once: "not registered" is kept too.
+        #[tokio::test]
+        async fn an_unregistered_asset_asked_again_asks_the_registry_once() {
+            let (app, asked, server) = served(None).await;
+
+            for _ in 0..2 {
+                let metadata = metadata_of(&app).await;
+                assert!(metadata.is_null(), "{metadata}");
+            }
+
+            assert_kept_fresh(&app);
+            server.abort();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+        }
+    }
 }
