@@ -245,6 +245,7 @@ pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
     {
         dolos_minibf::register_live_stake_cache(domain.cache()).into_diagnostic()?;
         dolos_minibf::register_offchain_caches(domain.cache());
+        dolos_minibf::register_token_registry_cache(domain.cache()).into_diagnostic()?;
     }
 
     let mut namespaces = Namespaces {

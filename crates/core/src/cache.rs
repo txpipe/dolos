@@ -218,6 +218,11 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
     /// tier, so async code calls it from a blocking task.
     fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes>;
 
+    /// The entry under `key`, a stale tip-scoped one included, without a fill
+    /// to replace it: what a caller serves while it holds a rebuild back. May
+    /// read the disk tier, so async code calls it from a blocking task.
+    fn peek(&self, namespace: &str, key: &[u8]) -> Option<Bytes>;
+
     fn remove(&self, namespace: &str, key: &[u8]) -> Result<(), CacheError>;
 
     /// Keeps `entry` under `key` in place of what either tier holds there, as
@@ -278,7 +283,9 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
 
     /// [`get_or_fill`](Self::get_or_fill) for fills that wait on the network
     /// rather than the store: `fill` runs on its own task, outside the query
-    /// limiter and within the namespace's [`FillLimits`].
+    /// limiter and within the namespace's [`FillLimits`]. A miss joins the
+    /// key's fill under way, an inline one included, and joins another or
+    /// fills when an inline one stops with its caller.
     async fn get_or_fill_async<Fut, E>(
         &self,
         namespace: &str,
@@ -311,7 +318,10 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
     /// caller's task: the answer to a miss that
     /// [`get_or_fill_async`](Self::get_or_fill_async) refused with
     /// [`CacheError::Overloaded`]. `fill` runs outside the pending limit but
-    /// within the concurrent one, joins no flight and stops with its caller.
+    /// within the concurrent one, and stops with its caller. It is the key's
+    /// fill under way while it runs, so concurrent misses of one key ask
+    /// once: a miss joins the key's fill under way rather than filling, and
+    /// joins another or fills when the one it joined stops with its caller.
     /// An entry another fill kept while it waited for its permit is answered
     /// instead.
     async fn fill_inline<Fut, E>(
@@ -394,8 +404,6 @@ enum Wait {
     Queue(Arc<Notify>),
     /// Whichever of a fill permit and an immediate one is free first.
     Now,
-    /// A fill permit.
-    Permit,
 }
 
 struct Registered {
@@ -848,15 +856,6 @@ async fn permit(ns: &Registered, wait: Wait) -> Result<Option<OwnedSemaphorePerm
     }
 
     match wait {
-        Wait::Permit => {
-            return permits
-                .fill
-                .clone()
-                .acquire_owned()
-                .await
-                .map(Some)
-                .map_err(closed);
-        }
         Wait::Queue(hurry) => {
             let queued = pin!(permits.fill.clone().acquire_owned());
 
@@ -995,6 +994,15 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
         match self.lookup_memory(&ns.spec, key) {
             Lookup::Fresh(value) => Some(value),
             Lookup::Stale(_) => None,
+            Lookup::Miss => self.lookup_disk(&ns, &Bytes::copy_from_slice(key)),
+        }
+    }
+
+    fn peek(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
+        let ns = self.namespace(namespace).ok()?;
+
+        match self.lookup_memory(&ns.spec, key) {
+            Lookup::Fresh(value) | Lookup::Stale(value) => Some(value),
             Lookup::Miss => self.lookup_disk(&ns, &Bytes::copy_from_slice(key)),
         }
     }
@@ -1169,31 +1177,49 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
     {
         let ns = self.namespace(namespace)?;
         let key = flight_key(&ns.spec, key);
+        let mut fill = Some(fill);
 
-        let flight = {
-            let flights = lock(&self.inner.flights);
+        loop {
+            let (flight, joined) = {
+                let flights = lock(&self.inner.flights);
 
-            match self.lookup_memory(&ns.spec, &key.2) {
-                Lookup::Fresh(value) => return Ok(value),
-                Lookup::Stale(value) => {
-                    // past the fill limits the stale value is still an answer
-                    if !flights.contains_key(&key) {
-                        match self.start_async_fill(flights, ns, key, fill) {
-                            Ok(_) | Err(CacheError::Overloaded) => {}
-                            Err(error) => return Err(error),
+                match self.lookup_memory(&ns.spec, &key.2) {
+                    Lookup::Fresh(value) => return Ok(value),
+                    Lookup::Stale(value) => {
+                        // past the fill limits the stale value is still an answer
+                        if let (false, Some(fill)) = (flights.contains_key(&key), fill.take()) {
+                            match self.start_async_fill(flights, ns, key, fill) {
+                                Ok(_) | Err(CacheError::Overloaded) => {}
+                                Err(error) => return Err(error),
+                            }
                         }
+
+                        return Ok(value);
                     }
+                    Lookup::Miss => match flights.get(&key) {
+                        Some(flight) => (flight.clone(), true),
+                        None => {
+                            // a lookup gives its fill only to the flight it
+                            // starts, and ends with that flight
+                            let Some(fill) = fill.take() else {
+                                return Err(CacheError::Aborted);
+                            };
 
-                    return Ok(value);
+                            let flight =
+                                self.start_async_fill(flights, ns.clone(), key.clone(), fill)?;
+
+                            (flight, false)
+                        }
+                    },
                 }
-                Lookup::Miss => match flights.get(&key) {
-                    Some(flight) => flight.clone(),
-                    None => self.start_async_fill(flights, ns, key, fill)?,
-                },
-            }
-        };
+            };
 
-        flight.result.await
+            match flight.result.await {
+                // an inline fill whose caller went away: join another or fill
+                Err(CacheError::Aborted) if joined => continue,
+                filled => return filled,
+            }
+        }
     }
 
     async fn fill_inline<Fut, E>(
@@ -1207,14 +1233,48 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
         E: Into<FillError>,
     {
         let ns = self.namespace(namespace)?;
+        let key = flight_key(&ns.spec, key);
 
-        if let Lookup::Fresh(value) = self.lookup_memory(&ns.spec, key) {
-            return Ok(value);
+        loop {
+            let (flight, retire) = {
+                let flights = lock(&self.inner.flights);
+
+                if let Lookup::Fresh(value) = self.lookup_memory(&ns.spec, &key.2) {
+                    return Ok(value);
+                }
+
+                match flights.get(&key) {
+                    Some(flight) => (flight.clone(), None),
+                    None => {
+                        let (flight, retire, control) =
+                            self.record_flight(flights, key.clone(), None, false);
+                        (flight, Some((retire, control)))
+                    }
+                }
+            };
+
+            match retire {
+                // the key's flight while it runs, so a miss of the key joins
+                // it rather than filling again; a fill now that joins it may
+                // hurry it onto an immediate permit
+                Some((retire, control)) => {
+                    let wait = Wait::Queue(control.hurry);
+                    let filled = self
+                        .clone()
+                        .run_async_fill(ns, key.2, fill, wait, Some(control.started))
+                        .await;
+                    retire.finish(filled.clone());
+
+                    return filled;
+                }
+                None => match flight.result.await {
+                    // an inline fill whose caller went away: join another or
+                    // fill
+                    Err(CacheError::Aborted) => continue,
+                    filled => return filled,
+                },
+            }
         }
-
-        self.clone()
-            .run_async_fill(ns, Bytes::copy_from_slice(key), fill, Wait::Permit, None)
-            .await
     }
 
     async fn get_or_fill_now<Fut, E>(
@@ -1878,6 +1938,24 @@ mod tests {
         wait_for_fill(&cache, "tip", b"key").await;
         assert_eq!(get("unused").await.unwrap(), "updated");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn peek_serves_a_stale_entry_and_starts_no_fill() {
+        let cache = registered(
+            cache(),
+            CacheNamespace::tip_scoped("tip", 1, Duration::ZERO),
+        );
+
+        assert_eq!(cache.peek("tip", b"key"), None);
+        assert_eq!(cache.peek("unknown", b"key"), None);
+
+        let value = cache.get_or_fill("tip", b"key", || entry("initial", 1));
+        assert_eq!(value.await.unwrap(), "initial");
+
+        assert_eq!(cache.get("tip", b"key"), None);
+        assert_eq!(cache.peek("tip", b"key").unwrap(), "initial");
+        assert!(lock(&cache.inner.flights).is_empty());
     }
 
     #[tokio::test]
@@ -2627,5 +2705,114 @@ mod tests {
         gate.add_permits(64);
         assert_eq!(held.await.unwrap().unwrap(), "held");
         assert_settled(&cache, "net");
+    }
+
+    /// Concurrent misses of one key fill it once: the first inline fill is
+    /// the key's fill under way, and inline and async misses join it.
+    #[tokio::test]
+    async fn inline_fills_of_a_key_share_one_fill() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+
+        let inline: Vec<_> = (0..4)
+            .map(|_| {
+                let (cache, calls, gate) = (cache.clone(), calls.clone(), gate.clone());
+                tokio::spawn(async move {
+                    cache
+                        .fill_inline("net", &[1], async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let _ = gate.acquire().await;
+                            entry("inline", 1)
+                        })
+                        .await
+                })
+            })
+            .collect();
+
+        wait_for_calls(&calls, 1).await;
+
+        let joined = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                cache
+                    .get_or_fill_async("net", &[1], async { entry("never", 1) })
+                    .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.add_permits(64);
+
+        for fill in inline {
+            assert_eq!(fill.await.unwrap().unwrap(), "inline");
+        }
+
+        assert_eq!(joined.await.unwrap().unwrap(), "inline");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A miss that joined an inline fill whose caller went away joins
+    /// another or fills, and no flight is left behind.
+    #[tokio::test]
+    async fn a_miss_fills_when_the_inline_fill_it_joined_stops() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let first = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                cache
+                    .fill_inline("net", &[1], async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        entry("never", 1)
+                    })
+                    .await
+            }
+        });
+
+        wait_for_calls(&calls, 1).await;
+
+        let inline = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                cache
+                    .fill_inline("net", &[1], async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        entry("inline", 1)
+                    })
+                    .await
+            }
+        });
+
+        let pooled = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                cache
+                    .get_or_fill_async("net", &[1], async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        entry("pooled", 1)
+                    })
+                    .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        let (inline, pooled) = (
+            inline.await.unwrap().unwrap(),
+            pooled.await.unwrap().unwrap(),
+        );
+        assert_eq!(inline, pooled);
+        assert!(inline == "inline" || inline == "pooled", "{inline:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(lock(&cache.inner.flights).is_empty());
     }
 }
