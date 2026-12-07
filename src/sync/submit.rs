@@ -12,15 +12,14 @@ use opentelemetry::{
 };
 use pallas::crypto::hash::Hash;
 use pallas::ledger::traverse::MultiEraTx;
-use pallas::network::facades::{self, PeerClient};
+use pallas::network::facades::PeerClient;
 use pallas::network::miniprotocols::txsubmission::{
     self, EraTxBody, EraTxId, Request, TxIdAndSize,
 };
 use std::time::Duration;
-use tokio::task::JoinError;
 use tracing::{debug, info, warn};
 
-use super::retry::{Attempts, Failure};
+use super::retry::{keepalive_failure, Attempts, Failure};
 use super::SyncProgress;
 use crate::adapters::storage::MempoolBackend;
 use crate::prelude::*;
@@ -409,18 +408,6 @@ fn ended(what: &str, error: &txsubmission::Error) {
 
 fn reconnecting(cause: &Failure) {
     warn!(%cause, "the tx-submission session ended, reconnecting");
-}
-
-/// Why the keep-alive loop ended.
-fn keepalive_failure(result: Result<Result<(), facades::Error>, JoinError>) -> Failure {
-    const WHAT: &str = "keeping the connection alive";
-
-    match result {
-        Ok(Err(facades::Error::KeepAliveClientLoop(error))) => Failure::new(WHAT, &error),
-        Ok(Err(error)) => Failure::new(WHAT, &error),
-        Ok(Ok(())) => Failure::message(format!("{WHAT}: the loop stopped")),
-        Err(error) => Failure::new(WHAT, &error),
-    }
 }
 
 #[derive(Stage)]
@@ -871,21 +858,6 @@ mod tests {
         worker.acknowledge_propagated(&stage, 1).unwrap();
 
         assert!(stage.unacknowledged_offers.borrow().is_empty());
-    }
-
-    #[test]
-    fn a_keepalive_that_lost_its_connection_says_so() {
-        use pallas::network::miniprotocols::keepalive;
-        use pallas::network::multiplexer;
-
-        let lost = keepalive::ClientError::Plexer(multiplexer::Error::AgentDequeue);
-        let failure = keepalive_failure(Ok(Err(facades::Error::KeepAliveClientLoop(lost))));
-
-        assert_eq!(
-            failure.to_string(),
-            "keeping the connection alive: error while sending or receiving data through the \
-             channel: the connection closed"
-        );
     }
 
     #[test]

@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 
 use dolos_core::{ChainPoint, RawBlock};
 use pallas::ledger::traverse::{Era, MultiEraBlock};
-use pallas::network::facades::{KeepAliveLoop, PeerServer};
+use pallas::network::facades::{self, KeepAliveLoop, PeerServer};
 use pallas::network::miniprotocols::{
     blockfetch,
     chainsync::{self, ClientRequest, HeaderContent, Tip},
     handshake::n2n::VersionTable,
-    txsubmission, Point,
+    keepalive, txsubmission, Point,
 };
 use pallas::network::multiplexer::Bearer;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -81,6 +81,10 @@ pub struct PeerOptions {
     /// Close each session with a FIN, as a node does, rather than a reset,
     /// and count the connections the node then closes too.
     pub close_with_fin: bool,
+    /// Once a session answered a request with an await, answer its next
+    /// keep-alive ping with a cookie that does not match, then fall silent
+    /// on every protocol without closing the connection.
+    pub mismatch_keepalive_after_await: bool,
 }
 
 struct Block {
@@ -489,17 +493,50 @@ async fn session(peer: PeerServer, shared: &Shared) {
         ..
     } = peer;
 
-    let keepalive = KeepAliveLoop::server(keepalive).spawn();
+    let (awaited, on_await) = watch::channel(false);
+
+    let keepalive = if shared.options.mismatch_keepalive_after_await {
+        tokio::spawn(mismatch_after_await(keepalive, on_await))
+    } else {
+        KeepAliveLoop::server(keepalive).spawn()
+    };
 
     // Any protocol ending closes the connection.
     tokio::select! {
-        _ = serve_chainsync(chainsync, shared) => (),
+        _ = serve_chainsync(chainsync, shared, &awaited) => (),
         _ = serve_blockfetch(blockfetch, shared) => (),
         _ = serve_txsubmission(txsubmission, shared) => (),
     }
 
     keepalive.abort();
     plexer.abort().await;
+}
+
+/// Answer keep-alive pings until the session answered a request with an
+/// await, then answer the next one with a cookie that does not match and
+/// hold the agent, so that the connection stays open.
+async fn mismatch_after_await(
+    mut server: keepalive::Server,
+    awaited: watch::Receiver<bool>,
+) -> Result<(), facades::Error> {
+    let failed = facades::Error::KeepAliveServerLoop;
+
+    loop {
+        server.recv_keepalive_request().await.map_err(failed)?;
+
+        let keepalive::State::Server(cookie) = server.state().clone() else {
+            return Ok(());
+        };
+
+        if *awaited.borrow() {
+            let wrong = keepalive::Message::ResponseKeepAlive(cookie.wrapping_add(1));
+            server.send_message(&wrong).await.map_err(failed)?;
+
+            return std::future::pending().await;
+        }
+
+        server.send_keepalive_response().await.map_err(failed)?;
+    }
 }
 
 /// The connection, and a second handle on its socket that keeps it open once
@@ -532,6 +569,7 @@ async fn close_with_fin(mut socket: TcpStream, shared: &Shared) {
 async fn serve_chainsync(
     mut server: chainsync::N2NServer,
     shared: &Shared,
+    awaited: &watch::Sender<bool>,
 ) -> Result<(), chainsync::ServerError> {
     let chain = &shared.chain;
     let options = &shared.options;
@@ -591,6 +629,7 @@ async fn serve_chainsync(
                     Some(block) => block,
                     None => {
                         server.send_await_reply().await?;
+                        awaited.send_replace(true);
 
                         let block = chain.wait_for_block(next);
 

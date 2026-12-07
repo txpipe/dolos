@@ -12,7 +12,7 @@ use pallas::network::miniprotocols::Point;
 use tracing::{debug, info, warn};
 
 use super::metrics::UpstreamSessions;
-use super::retry::{Attempts, Failure};
+use super::retry::{keepalive_failure, Attempts, Failure};
 use super::{SyncLimit, SyncProgress};
 use crate::adapters::WalAdapter;
 use crate::prelude::*;
@@ -82,7 +82,11 @@ pub struct Worker {
 impl Worker {
     /// Note why the session failed, for the stage to reconnect or give up.
     fn lose(&mut self, what: &str, error: &(dyn std::error::Error + 'static)) -> WorkerError {
-        self.lost = Some(Failure::new(what, error));
+        self.lose_to(Failure::new(what, error))
+    }
+
+    fn lose_to(&mut self, failure: Failure) -> WorkerError {
+        self.lost = Some(failure);
         WorkerError::Restart
     }
 
@@ -96,16 +100,30 @@ impl Worker {
 
     /// Receive the next chainsync response, using the appropriate method
     /// depending on whether we have agency (catching up) or not (at the tip).
+    /// A keep-alive loop that ends first loses the session: chain-sync alone
+    /// may keep waiting on a connection whose keep-alive failed.
     async fn recv_next_header(
         &mut self,
         stage: &Stage,
     ) -> Result<NextResponse<HeaderContent>, WorkerError> {
-        let client = self.peer_session.chainsync();
+        let PeerClient {
+            chainsync,
+            keepalive,
+            ..
+        } = &mut self.peer_session;
 
-        let next = if client.has_agency() {
-            client.request_next().await
-        } else {
-            client.recv_while_must_reply().await
+        let next = async {
+            if chainsync.has_agency() {
+                chainsync.request_next().await
+            } else {
+                chainsync.recv_while_must_reply().await
+            }
+        };
+
+        // A resolved handle is never polled again: the session is lost.
+        let next = tokio::select! {
+            next = next => next,
+            ended = keepalive => return Err(self.lose_to(keepalive_failure(ended))),
         };
 
         let next = next.map_err(|error| self.lose("chain-sync failed", &error))?;

@@ -13,6 +13,7 @@ use gasket::framework::WorkerError;
 use pallas::network::facades;
 use pallas::network::miniprotocols::{blockfetch, chainsync, handshake, keepalive, txsubmission};
 use pallas::network::multiplexer;
+use tokio::task::JoinError;
 use tracing::{error, warn};
 
 use super::{SyncProgress, UpstreamFailure};
@@ -67,6 +68,20 @@ impl Failure {
             refused,
             stranded: false,
         }
+    }
+}
+
+/// Why a session's keep-alive loop ended. It ends with `Ok(())` only once
+/// every agent of the session is dropped, which no stage does while it holds
+/// the session: that is a loss like any other.
+pub(super) fn keepalive_failure(result: Result<Result<(), facades::Error>, JoinError>) -> Failure {
+    const WHAT: &str = "keeping the connection alive";
+
+    match result {
+        Ok(Err(facades::Error::KeepAliveClientLoop(error))) => Failure::new(WHAT, &error),
+        Ok(Err(error)) => Failure::new(WHAT, &error),
+        Ok(Ok(())) => Failure::message(format!("{WHAT}: the loop stopped")),
+        Err(error) => Failure::new(WHAT, &error),
     }
 }
 
@@ -229,4 +244,21 @@ pub(super) fn backoff(retry: &RetryConfig, n: usize) -> Duration {
     let backoff = retry.backoff_unit_seconds.saturating_mul(units);
 
     Duration::from_secs(backoff.min(retry.max_backoff_seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_keepalive_that_lost_its_connection_says_so() {
+        let lost = keepalive::ClientError::Plexer(multiplexer::Error::AgentDequeue);
+        let failure = keepalive_failure(Ok(Err(facades::Error::KeepAliveClientLoop(lost))));
+
+        assert_eq!(
+            failure.to_string(),
+            "keeping the connection alive: error while sending or receiving data through the \
+             channel: the connection closed"
+        );
+    }
 }

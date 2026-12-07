@@ -1586,6 +1586,35 @@ fn a_follow_at_the_tip_whose_peer_drops_idle_sessions_keeps_reconnecting() {
 }
 
 #[test]
+fn a_follow_at_the_tip_whose_keepalive_fails_reconnects() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = domain_over(temp.path(), no_backoff(0));
+
+    // The peer keeps every protocol open and silent once its keep-alive
+    // answer fails: only the keep-alive loop's end tells the session is gone.
+    let peer = peer(PeerOptions {
+        initial_blocks: 5,
+        mismatch_keepalive_after_await: true,
+        ..Default::default()
+    });
+
+    let (progress, stages) = start(&config, &peer, SyncLimit::Follow, &domain);
+
+    // A ping goes out every 20 seconds; the first one after the tip fails.
+    wait_until(
+        "the pull stage opens a second session",
+        Duration::from_secs(35),
+        || peer.intersects() >= 2 || stages.any_ended(),
+    );
+
+    let ended = stages.any_ended();
+    stages.teardown();
+
+    assert!(!ended, "{:?}", progress.upstream_failure());
+    assert_eq!(progress.upstream_failure(), None);
+}
+
+#[test]
 fn a_block_that_fails_to_apply_ends_a_catch_up_without_success() {
     let temp = tempfile::tempdir().unwrap();
     let (config, domain) = domain_over(temp.path(), no_backoff(0));
