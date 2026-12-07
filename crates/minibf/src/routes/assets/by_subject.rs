@@ -363,7 +363,7 @@ mod tests {
         };
 
         use axum::{extract::Path, http::StatusCode, routing::get, Router};
-        use dolos_core::config::MinibfConfig;
+        use dolos_core::{config::MinibfConfig, CacheStore as _, Domain as _};
         use dolos_testing::synthetic::SyntheticBlockConfig;
 
         use crate::test_support::{TestApp, TestDomainBuilder};
@@ -417,6 +417,20 @@ mod tests {
             (app, asked, server)
         }
 
+        /// Asserts the registry cache still holds a fresh answer for the
+        /// chain's asset. A repeat that found it stale would answer from it
+        /// and ask again in the background, which the registry's count
+        /// cannot show yet.
+        fn assert_kept_fresh(app: &TestApp) {
+            let unit = app.vectors().asset_unit.to_lowercase();
+            let kept = app
+                .facade()
+                .cache()
+                .get(crate::token_registry::TOKEN_REGISTRY.name, unit.as_bytes());
+
+            assert!(kept.is_some(), "no fresh registry answer for {unit}");
+        }
+
         /// The `metadata` of `/assets/{asset}` for the chain's asset.
         async fn metadata_of(app: &TestApp) -> serde_json::Value {
             let path = format!("/assets/{}", app.vectors().asset_unit);
@@ -453,6 +467,7 @@ mod tests {
                 assert_eq!(metadata["decimals"], 2, "{metadata}");
             }
 
+            assert_kept_fresh(&app);
             server.abort();
             assert_eq!(asked.load(Ordering::SeqCst), 1);
         }
@@ -469,6 +484,7 @@ mod tests {
                 assert!(metadata.is_null(), "{metadata}");
             }
 
+            assert_kept_fresh(&app);
             server.abort();
             assert_eq!(asked.load(Ordering::SeqCst), 1);
         }
