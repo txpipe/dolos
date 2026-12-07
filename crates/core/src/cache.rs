@@ -1099,27 +1099,45 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
     {
         let ns = self.namespace(namespace)?;
         let key = flight_key(&ns.spec, key);
+        let mut fill = Some(fill);
 
-        let flight = {
-            let flights = lock(&self.inner.flights);
+        loop {
+            let (flight, joined) = {
+                let flights = lock(&self.inner.flights);
 
-            match self.lookup_memory(&ns.spec, &key.2) {
-                Lookup::Fresh(value) => return Ok(value),
-                Lookup::Stale(value) => {
-                    if !flights.contains_key(&key) {
-                        drop(self.start_fill(flights, ns, key, fill, false)?);
+                match self.lookup_memory(&ns.spec, &key.2) {
+                    Lookup::Fresh(value) => return Ok(value),
+                    Lookup::Stale(value) => {
+                        if let (false, Some(fill)) = (flights.contains_key(&key), fill.take()) {
+                            drop(self.start_fill(flights, ns, key, fill, false)?);
+                        }
+
+                        return Ok(value);
                     }
+                    Lookup::Miss => match flights.get(&key) {
+                        Some(flight) => (flight.clone(), true),
+                        None => {
+                            // a lookup gives its fill only to the flight it
+                            // starts, and ends with that flight
+                            let Some(fill) = fill.take() else {
+                                return Err(CacheError::Aborted);
+                            };
 
-                    return Ok(value);
+                            let flight =
+                                self.start_fill(flights, ns.clone(), key.clone(), fill, true)?;
+
+                            (flight, false)
+                        }
+                    },
                 }
-                Lookup::Miss => match flights.get(&key) {
-                    Some(flight) => flight.clone(),
-                    None => self.start_fill(flights, ns, key, fill, true)?,
-                },
-            }
-        };
+            };
 
-        flight.result.await
+            match flight.result.await {
+                // an inline fill whose caller went away: join another or fill
+                Err(CacheError::Aborted) if joined => continue,
+                filled => return filled,
+            }
+        }
     }
 
     fn refill<F, E>(&self, namespace: &str, key: &[u8], fill: F) -> Result<(), CacheError>
@@ -2824,6 +2842,52 @@ mod tests {
         assert!(inline == "inline" || inline == "pooled", "{inline:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(lock(&cache.inner.flights).is_empty());
+    }
+
+    /// A blocking fill that joined an inline fill whose caller went away runs
+    /// its own fill rather than answer the abort, and no flight is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocking_fill_fills_when_the_inline_fill_it_joined_stops() {
+        let ns = CacheNamespace::immutable("net", 1).with_fill_limits(1, 1);
+        let cache = registered(cache(), ns);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let first = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                cache
+                    .fill_inline("net", &[1], async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        entry("never", 1)
+                    })
+                    .await
+            }
+        });
+
+        wait_for_calls(&calls, 1).await;
+
+        let blocking = tokio::spawn({
+            let (cache, calls) = (cache.clone(), calls.clone());
+            async move {
+                let fill = move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entry("blocking", 1)
+                };
+
+                cache.get_or_fill("net", &[1], fill).await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        assert_eq!(blocking.await.unwrap().unwrap(), "blocking");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_settled(&cache, "net");
     }
 
     /// A fill now that joined an inline fill whose caller went away runs its
