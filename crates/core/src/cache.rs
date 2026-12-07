@@ -214,8 +214,9 @@ pub trait CacheStore: Clone + Send + Sync + 'static {
     /// still under way keep nothing.
     fn register(&self, namespace: CacheNamespace) -> Result<(), CacheError>;
 
-    /// The fresh entry under `key`, if a tier holds one. May read the disk
-    /// tier, so async code calls it from a blocking task.
+    /// The fresh entry under `key`, if a tier holds one. A stale tip-scoped
+    /// entry counts as a miss. May read the disk tier, so async code calls it
+    /// from a blocking task.
     fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes>;
 
     /// The entry under `key`, a stale tip-scoped one included, without a fill
@@ -991,11 +992,15 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
     fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
         let ns = self.namespace(namespace).ok()?;
 
-        match self.lookup_memory(&ns.spec, key) {
-            Lookup::Fresh(value) => Some(value),
-            Lookup::Stale(_) => None,
-            Lookup::Miss => self.lookup_disk(&ns, &Bytes::copy_from_slice(key)),
+        // a stale entry is no answer here, so it counts as a miss: only a
+        // tip-scoped entry goes stale, and those are never on disk
+        if let Some(value) = self.fresh_in_memory(&ns.spec, key) {
+            self.inner.metrics.hit(ns.spec.name, Tier::Memory);
+            return Some(value);
         }
+
+        self.inner.metrics.miss(ns.spec.name, Tier::Memory);
+        self.lookup_disk(&ns, &Bytes::copy_from_slice(key))
     }
 
     fn peek(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
