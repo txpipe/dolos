@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use dolos_core::{
-    config::CacheConfig, telemetry, CacheEntry, CacheNamespace, CacheStore, QueryLimiter,
-    TieredCache,
+    config::CacheConfig, telemetry, CacheEntry, CacheNamespace, CacheStore, FillError,
+    QueryLimiter, TieredCache,
 };
 use opentelemetry::global;
 use opentelemetry_sdk::metrics::{
@@ -59,8 +59,12 @@ fn collect(provider: &SdkMeterProvider, exporter: &InMemoryMetricExporter) -> Ve
     points
 }
 
-#[test]
-fn a_get_counts_a_stale_entry_as_a_miss() {
+async fn filled() -> Result<CacheEntry, FillError> {
+    Ok(CacheEntry::new("filled", 1))
+}
+
+#[tokio::test]
+async fn a_stale_entry_that_is_not_served_counts_as_a_miss() {
     let exporter = InMemoryMetricExporter::default();
     let provider = SdkMeterProvider::builder()
         .with_periodic_exporter(exporter.clone())
@@ -70,10 +74,14 @@ fn a_get_counts_a_stale_entry_as_a_miss() {
     let cache = TieredCache::memory(&CacheConfig::default(), QueryLimiter::default());
     let stale = CacheNamespace::tip_scoped("stale", 1, Duration::ZERO);
     let fresh = CacheNamespace::tip_scoped("fresh", 1, Duration::from_secs(3600));
-    cache.register(stale.clone()).unwrap();
-    cache.register(fresh.clone()).unwrap();
+    let inline = CacheNamespace::tip_scoped("stale-inline", 1, Duration::ZERO);
+    let now = CacheNamespace::tip_scoped("stale-now", 1, Duration::ZERO);
 
-    for ns in [&stale, &fresh] {
+    for ns in [&stale, &fresh, &inline, &now] {
+        cache.register(ns.clone()).unwrap();
+    }
+
+    for ns in [&stale, &fresh, &inline, &now] {
         cache
             .replace(ns.name, b"key", CacheEntry::new("value", 1))
             .unwrap();
@@ -88,12 +96,22 @@ fn a_get_counts_a_stale_entry_as_a_miss() {
     // for it
     assert!(cache.peek(stale.name, b"key").is_some());
 
+    // a fill over a stale entry does not serve it
+    let value = cache.fill_inline(inline.name, b"key", filled()).await;
+    assert_eq!(value.unwrap(), "filled");
+    let value = cache
+        .get_or_fill_now(now.name, b"key", filled(), Duration::from_secs(1))
+        .await;
+    assert_eq!(value.unwrap(), "filled");
+
     assert_eq!(
         collect(&provider, &exporter),
         [
             "dolos.cache.hits{namespace=fresh,tier=memory} 3",
             "dolos.cache.hits{namespace=stale,tier=memory} 1",
             "dolos.cache.misses{namespace=stale,tier=memory} 3",
+            "dolos.cache.misses{namespace=stale-inline,tier=memory} 1",
+            "dolos.cache.misses{namespace=stale-now,tier=memory} 1",
         ]
     );
 }

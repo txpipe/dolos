@@ -537,6 +537,21 @@ impl<D: CacheDiskTier> TieredCache<D> {
         }
     }
 
+    /// The fresh entry the memory tier holds for `key`, counted as a hit. A
+    /// stale entry is no answer to a caller that serves only fresh ones, so
+    /// it counts as a miss.
+    fn lookup_fresh(&self, ns: &CacheNamespace, key: &[u8]) -> Option<Bytes> {
+        let fresh = self.fresh_in_memory(ns, key);
+        let metrics = &self.inner.metrics;
+
+        match fresh {
+            Some(_) => metrics.hit(ns.name, Tier::Memory),
+            None => metrics.miss(ns.name, Tier::Memory),
+        }
+
+        fresh
+    }
+
     /// Reads the disk tier and promotes a hit to memory. A disk error is a
     /// miss: the cache is disposable.
     fn lookup_disk(&self, ns: &Registered, key: &Bytes) -> Option<Bytes> {
@@ -992,14 +1007,11 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
     fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
         let ns = self.namespace(namespace).ok()?;
 
-        // a stale entry is no answer here, so it counts as a miss: only a
-        // tip-scoped entry goes stale, and those are never on disk
-        if let Some(value) = self.fresh_in_memory(&ns.spec, key) {
-            self.inner.metrics.hit(ns.spec.name, Tier::Memory);
+        // only a tip-scoped entry goes stale, and those are never on disk
+        if let Some(value) = self.lookup_fresh(&ns.spec, key) {
             return Some(value);
         }
 
-        self.inner.metrics.miss(ns.spec.name, Tier::Memory);
         self.lookup_disk(&ns, &Bytes::copy_from_slice(key))
     }
 
@@ -1262,7 +1274,7 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
             let (flight, retire) = {
                 let flights = lock(&self.inner.flights);
 
-                if let Lookup::Fresh(value) = self.lookup_memory(&ns.spec, &key.2) {
+                if let Some(value) = self.lookup_fresh(&ns.spec, &key.2) {
                     return Ok(value);
                 }
 
@@ -1320,7 +1332,7 @@ impl<D: CacheDiskTier> CacheStore for TieredCache<D> {
             let (joined, own) = {
                 let flights = lock(&self.inner.flights);
 
-                if let Lookup::Fresh(value) = self.lookup_memory(&ns.spec, &key.2) {
+                if let Some(value) = self.lookup_fresh(&ns.spec, &key.2) {
                     return Ok(value);
                 }
 
