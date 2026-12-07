@@ -18,6 +18,7 @@ use blockfrost_openapi::models::asset_metadata::AssetMetadata;
 use dolos_core::{cache::Cost, CacheEntry, CacheError, CacheNamespace, CacheStore};
 use reqwest::StatusCode;
 use serde::Deserialize;
+use tokio::time::Instant;
 
 /// How long an answer is served before the registry is asked again. "Not
 /// registered" is an answer, so a unit registered after it was asked for
@@ -251,13 +252,15 @@ pub async fn metadata<C: CacheStore>(cache: &C, url: &str, unit: &str) -> Option
     metadata_within(cache, url, unit, TIMEOUT).await
 }
 
-/// [`metadata`], waiting at most `patience` for the answer.
+/// [`metadata`], waiting at most `patience` for the answer, a lookup that
+/// joins a request and then asks within its own response included.
 async fn metadata_within<C: CacheStore>(
     cache: &C,
     url: &str,
     unit: &str,
     patience: Duration,
 ) -> Option<AssetMetadata> {
+    let deadline = Instant::now() + patience;
     let key = unit.as_bytes();
 
     // neither namespace is on disk, so these reads do not block
@@ -271,9 +274,9 @@ async fn metadata_within<C: CacheStore>(
     let fill = fill(cache.clone(), url.to_string(), unit.to_string());
     let asked = cache.get_or_fill_async(TOKEN_REGISTRY.name, key, fill);
 
-    match tokio::time::timeout(patience, asked).await {
+    match tokio::time::timeout_at(deadline, asked).await {
         Ok(Ok(value)) => decoded(cache, unit, &value),
-        Ok(Err(CacheError::Overloaded)) => asked_inline(cache, url, unit, patience).await,
+        Ok(Err(CacheError::Overloaded)) => asked_inline(cache, url, unit, deadline).await,
         Ok(Err(CacheError::UnknownNamespace(_))) => fetch(url, unit).await.ok().flatten(),
         Ok(Err(error)) => unanswered(unit, &error),
         Err(_) => None,
@@ -284,17 +287,17 @@ async fn metadata_within<C: CacheStore>(
 /// it, so it asks within its own task, under the same bound on requests at
 /// once, and the request stops with the response. The lookups of the unit
 /// meanwhile share the request, and one of them asks in its place when the
-/// response goes away.
+/// response goes away. It waits until the lookup's `deadline`.
 async fn asked_inline<C: CacheStore>(
     cache: &C,
     url: &str,
     unit: &str,
-    patience: Duration,
+    deadline: Instant,
 ) -> Option<AssetMetadata> {
     let fill = fill(cache.clone(), url.to_string(), unit.to_string());
     let filling = cache.fill_inline(TOKEN_REGISTRY.name, unit.as_bytes(), fill);
 
-    match tokio::time::timeout(patience, filling).await {
+    match tokio::time::timeout_at(deadline, filling).await {
         Ok(Ok(value)) => decoded(cache, unit, &value),
         Ok(Err(error)) => unanswered(unit, &error),
         Err(_) => None,
@@ -320,7 +323,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
-    use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
+    use tokio::{sync::Semaphore, task::JoinHandle};
 
     /// A unit with an entry and a unit without one.
     const REGISTERED: &str = "7c7c7c7c";
@@ -1206,6 +1209,53 @@ mod tests {
 
         for lookup in crawl {
             assert_eq!(lookup.await.unwrap(), None);
+        }
+    }
+
+    /// A lookup that joins a unit's request past [`MAX_PENDING_FETCHES`], and
+    /// asks within its own response once the lookup that made that request
+    /// goes away, still waits no longer than its patience in all. The
+    /// registry never answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lookup_that_joins_and_then_asks_waits_one_patience() {
+        const PATIENCE: Duration = Duration::from_millis(1_000);
+
+        let registry = Registry::closed("first").await;
+        let cache = memory_cache(TOKEN_REGISTRY);
+
+        // a crawl of other units keeps the bound full
+        let crawl: Vec<_> = (0..MAX_PENDING_FETCHES)
+            .map(|i| {
+                let (cache, url) = (cache.clone(), registry.url.clone());
+
+                tokio::spawn(async move { metadata(&cache, &url, &format!("c{i:03x}")).await })
+            })
+            .collect();
+
+        registry.wait_for_asked(MAX_CONCURRENT_FETCHES).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // past the bound, the first lookup asks within its own response
+        let first = tokio::spawn({
+            let (cache, url) = (cache.clone(), registry.url.clone());
+            async move { metadata_within(&cache, &url, REGISTERED, PATIENCE).await }
+        });
+
+        tokio::time::sleep(PATIENCE / 2).await;
+
+        // the joiner shares that request until the first lookup gives up, and
+        // then asks within its own response
+        let started = Instant::now();
+        let joined = metadata_within(&cache, &registry.url, REGISTERED, PATIENCE).await;
+        let waited = started.elapsed();
+
+        assert_eq!(joined, None);
+        assert_eq!(first.await.unwrap(), None);
+        assert!(waited >= PATIENCE, "{waited:?}");
+        assert!(waited < PATIENCE * 5 / 4, "{waited:?}");
+
+        for lookup in crawl {
+            lookup.abort();
         }
     }
 
