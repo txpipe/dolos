@@ -1,7 +1,4 @@
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-};
+use axum::extract::{Path, State};
 use blockfrost_openapi::models::tx_content_pool_certs_inner::TxContentPoolCertsInner;
 use dolos_core::Domain;
 
@@ -11,11 +8,12 @@ use crate::{
 };
 
 use super::parse_tx_hash;
+use crate::error::Error;
 
 pub async fn by_hash_pool_updates<D>(
     Path(tx_hash): Path<String>,
     State(domain): State<Facade<D>>,
-) -> Result<IntegralJson<Vec<TxContentPoolCertsInner>>, StatusCode>
+) -> Result<IntegralJson<Vec<TxContentPoolCertsInner>>, Error>
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
@@ -35,8 +33,9 @@ where
 
     // Blockfrost writes a whole margin here as an integer, unlike on the pool
     // routes.
-    tx.into_model()
-        .map(|updates| IntegralJson::new(updates, &["margin_cost"]))
+    let updates = tx.into_model()?;
+
+    Ok(IntegralJson::new(updates, &["margin_cost"]))
 }
 
 #[cfg(test)]
@@ -44,6 +43,7 @@ mod tests {
     use super::*;
     use crate::routes::txs::testing::*;
     use crate::test_support::{TestApp, TestFault};
+    use axum::http::StatusCode;
 
     #[tokio::test]
     async fn txs_by_hash_pool_updates_happy_path() {

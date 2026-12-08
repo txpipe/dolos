@@ -60,12 +60,13 @@ fn proposal_anchor<D: Domain>(
 /// The `/{gov_action_id}/metadata` endpoint returns the anchor and an error
 /// object.
 pub async fn proposal_metadata<D: Domain>(
-    Path((tx_hash, cert_index)): Path<(String, u32)>,
+    Path((tx_hash, cert_index)): Path<(String, String)>,
     State(domain): State<Facade<D>>,
 ) -> Result<Json<ProposalMetadata>, Error>
 where
     Option<ProposalState>: From<D::Entity>,
 {
+    let cert_index: u32 = cert_index.parse().map_err(|_| Error::InvalidCertIndex)?;
     let tx: Hash<32> = tx_hash.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let anchor = proposal_anchor(&domain, tx, cert_index)?;
@@ -196,6 +197,23 @@ mod tests {
         .await;
     }
 
+    /// A certificate index that is not a number gets Blockfrost's error body,
+    /// as on the other proposal routes, not the path extractor's text.
+    #[tokio::test]
+    async fn governance_proposal_metadata_answers_a_malformed_cert_index_with_a_body() {
+        let app = proposal_app();
+        let tx = tx_hash_of_block(&app, 0);
+
+        let (status, body) = app
+            .get_bytes(&format!("/governance/proposals/{tx}/abc/metadata"))
+            .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(&body).expect("Cannot parse the error body.");
+        assert_eq!(body["message"], "params/cert_index must be integer");
+    }
+
     #[tokio::test]
     async fn governance_proposal_metadata_by_gov_action_returns_anchor_error() {
         let app = proposal_app();
@@ -269,7 +287,7 @@ mod tests {
         assert!(read_by_id > 0);
 
         let before = log_rows();
-        let by_tx = proposal_metadata(Path((tx, 0)), State(facade)).await;
+        let by_tx = proposal_metadata(Path((tx, "0".to_owned())), State(facade)).await;
         assert!(matches!(by_tx, Err(Error::Code(StatusCode::NOT_FOUND))));
         assert_eq!(log_rows() - before, read_by_id);
     }

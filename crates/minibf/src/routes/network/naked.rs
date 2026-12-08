@@ -7,6 +7,7 @@ use blockfrost_openapi::models::network::Network;
 use dolos_cardano::model::EpochState;
 use dolos_core::Domain;
 
+use crate::error::Error;
 use crate::{
     live_stake,
     mapping::{network::NetworkModelBuilder, IntoModel},
@@ -31,7 +32,7 @@ where
     .into_model()
 }
 
-pub async fn naked<D>(State(domain): State<Facade<D>>) -> Result<Response, StatusCode>
+pub async fn naked<D>(State(domain): State<Facade<D>>) -> Result<Response, Error>
 where
     Option<EpochState>: From<D::Entity>,
     D: Domain + Clone + Send + Sync + 'static,
