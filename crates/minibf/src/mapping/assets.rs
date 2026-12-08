@@ -120,10 +120,9 @@ impl OnchainMetadata {
                 let policy_id = &unit[..56];
                 let asset_name_raw = &unit[56..];
 
-                let asset_name = hex::decode(asset_name_raw)
+                let asset_utf8 = hex::decode(asset_name_raw)
                     .ok()
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_else(|| asset_name_raw.to_string());
+                    .and_then(|v| String::from_utf8(v).ok());
 
                 let version = map.get("version").and_then(|v| match v {
                     serde_json::Value::Number(num) => num.as_i64(),
@@ -134,7 +133,11 @@ impl OnchainMetadata {
                 // moves the asset's properties out instead of copying them
                 let metadata = take_object(map.remove(policy_id))
                     .and_then(|mut policy_metadata| {
-                        let asset_metadata = take_object(policy_metadata.remove(&asset_name));
+                        let asset_metadata = take_object(take_asset_entry(
+                            &mut policy_metadata,
+                            asset_utf8.as_deref(),
+                            asset_name_raw,
+                        ));
                         drop_value(serde_json::Value::Object(policy_metadata));
                         asset_metadata
                     })
@@ -235,6 +238,26 @@ fn take_object(
             None
         }
     }
+}
+
+/// Moves out the entry of a CIP-25 policy map that names the asset: the key
+/// equal to the UTF-8 name first, then the hex name in any case. Mints key an
+/// asset either way, as the ingest-side match in `dolos_cardano::cip25` does.
+fn take_asset_entry(
+    policy_metadata: &mut serde_json::Map<String, serde_json::Value>,
+    asset_utf8: Option<&str>,
+    asset_hex: &str,
+) -> Option<serde_json::Value> {
+    if let Some(entry) = asset_utf8.and_then(|name| policy_metadata.remove(name)) {
+        return Some(entry);
+    }
+
+    let key = policy_metadata
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(asset_hex))?
+        .clone();
+
+    policy_metadata.remove(&key)
 }
 
 /// Returns the CIP-25 text of a byte string: UTF-8, or hex without a prefix.
@@ -1104,6 +1127,56 @@ mod tests {
             None,
         );
         assert_eq!(cip25_parts(&unit, label), (serde_json::json!({}), None));
+    }
+
+    /// An asset whose name is UTF-8 is also found under the hex of its name,
+    /// in any case, and a policy map that keys it both ways gives the UTF-8
+    /// entry.
+    #[test]
+    fn cip25_metadata_finds_a_utf8_asset_keyed_by_hex() {
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let name = "Vote";
+        let unit = format!("{POLICY}{}", hex::encode(name));
+        let entry = |x: &str| {
+            Metadatum::Map(KeyValuePairs::Def(vec![
+                (text("name"), text(x)),
+                (text("image"), text("ipfs://vote")),
+            ]))
+        };
+
+        for key in [hex::encode(name), hex::encode_upper(name)] {
+            let label = cip25_label(text(&key), entry("Hex"), None);
+            assert_eq!(
+                cip25_parts(&unit, label),
+                (
+                    serde_json::json!({"image": "ipfs://vote", "name": "Hex"}),
+                    Some(OnchainMetadataStandard::Cip25v1)
+                )
+            );
+        }
+
+        for assets in [
+            vec![
+                (text(&hex::encode(name)), entry("Hex")),
+                (text(name), entry("Utf8")),
+            ],
+            vec![
+                (text(name), entry("Utf8")),
+                (text(&hex::encode(name)), entry("Hex")),
+            ],
+        ] {
+            let label = Metadatum::Map(KeyValuePairs::Def(vec![(
+                text(POLICY),
+                Metadatum::Map(KeyValuePairs::Def(assets)),
+            )]));
+            assert_eq!(
+                cip25_parts(&unit, label),
+                (
+                    serde_json::json!({"image": "ipfs://vote", "name": "Utf8"}),
+                    Some(OnchainMetadataStandard::Cip25v1)
+                )
+            );
+        }
     }
 
     /// The CIP-25 converter frees what it does not keep: an entry whose key is

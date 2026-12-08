@@ -45,7 +45,7 @@ where
 {
     let pagination = Pagination::try_from(params)?;
 
-    let address_tag = address_tag(&parse_address(&address)?);
+    let address_tag = address_tag(&parse_address(&address, domain.get_network_id()?)?);
 
     // `lovelace` lists the outputs without native assets, a scan of the
     // address in creation order. Any other asset narrows the address to the

@@ -25,7 +25,7 @@ pub async fn total<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let parsed = parse_address(&address)?;
+    let parsed = parse_address(&address, domain.get_network_id()?)?;
 
     let chain = domain.get_chain_summary()?;
     let (tip_epoch, _) = chain.slot_epoch(domain.get_tip_slot()?);
