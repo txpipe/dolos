@@ -230,16 +230,21 @@ mod tests {
         assert_eq!(body, not_found_body());
     }
 
-    /// The special DReps have no registration, so no anchor: Blockfrost's 404.
+    /// The special DReps have no registration, so no anchor: Blockfrost's 404,
+    /// answered before the store is read, so a failing store does not turn it
+    /// into a 500.
     #[tokio::test]
     async fn governance_drep_metadata_special_drep_returns_404() {
-        let app = TestApp::new();
+        for app in [
+            TestApp::new(),
+            TestApp::new_with_fault(Some(TestFault::StateStoreError)),
+        ] {
+            for drep in ["drep_always_abstain", "drep_always_no_confidence"] {
+                let path = format!("/governance/dreps/{drep}/metadata");
 
-        for drep in ["drep_always_abstain", "drep_always_no_confidence"] {
-            let path = format!("/governance/dreps/{drep}/metadata");
-
-            let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
-            assert_eq!(body, not_found_body(), "{path}");
+                let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+                assert_eq!(body, not_found_body(), "{path}");
+            }
         }
     }
 
