@@ -512,13 +512,8 @@ impl AssetModelBuilder {
 
         // moves the on-chain metadata instead of copying it. until here, an
         // early return frees it through `OnchainMetadata`
-        let (onchain_metadata, onchain_metadata_standard, onchain_metadata_extra) = match onchain {
-            Some(onchain) => {
-                let (metadata, version, extra) = onchain.into_parts();
-                (Some(metadata), Some(version), Some(extra))
-            }
-            None => (None, Some(None), Some(None)),
-        };
+        let (onchain_metadata, onchain_metadata_standard, onchain_metadata_extra) =
+            onchain_fields(onchain);
 
         let asset_name = hex::encode(asset);
         let asset_name = (!asset_name.is_empty()).then_some(asset_name);
@@ -543,6 +538,25 @@ impl AssetModelBuilder {
         };
 
         Ok(out)
+    }
+}
+
+type OnchainFields = (
+    Option<HashMap<String, serde_json::Value>>,
+    Option<Option<OnchainMetadataStandard>>,
+    Option<Option<String>>,
+);
+
+/// The `onchain_metadata`, `onchain_metadata_standard` and
+/// `onchain_metadata_extra` fields of an asset. Metadata that is not present
+/// (no entry, or an empty map) reads `null` in all three, as Blockfrost does.
+fn onchain_fields(onchain: Option<OnchainMetadata>) -> OnchainFields {
+    match onchain.filter(OnchainMetadata::is_present) {
+        Some(onchain) => {
+            let (metadata, version, extra) = onchain.into_parts();
+            (Some(metadata), Some(version), Some(extra))
+        }
+        None => (None, Some(None), Some(None)),
     }
 }
 
@@ -998,6 +1012,62 @@ mod tests {
         assert_eq!(
             asset_json(asset.clone()).unwrap().to_json_vec(),
             serde_json::to_vec(&sorted_json(asset).unwrap().0).unwrap()
+        );
+    }
+
+    /// A label-721 entry that does not name the asset leaves no usable
+    /// metadata: the body reads `null`, not `{}`.
+    #[test]
+    fn metadata_without_an_entry_for_the_asset_is_null() {
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let unit = format!("{POLICY}{}", hex::encode("james"));
+
+        let other = vec![(
+            text("other"),
+            Metadatum::Map(vec![(text("name"), text("x"))].into()),
+        )];
+        let policy = vec![(text(POLICY), Metadatum::Map(other.into()))];
+        let onchain =
+            OnchainMetadata::from_metadatum(&unit, Metadatum::Map(policy.into())).unwrap();
+        assert!(onchain.as_ref().is_some_and(|x| !x.is_present()));
+
+        let (onchain_metadata, onchain_metadata_standard, onchain_metadata_extra) =
+            onchain_fields(onchain);
+        let asset = Asset {
+            policy_id: POLICY.to_string(),
+            onchain_metadata,
+            onchain_metadata_standard,
+            onchain_metadata_extra,
+            ..Default::default()
+        };
+
+        let body = String::from_utf8(asset_json(asset).unwrap().to_json_vec()).unwrap();
+        assert!(body.contains("\"onchain_metadata\":null"), "{body}");
+        assert!(
+            body.contains("\"onchain_metadata_standard\":null"),
+            "{body}"
+        );
+        assert!(body.contains("\"onchain_metadata_extra\":null"), "{body}");
+    }
+
+    /// Present metadata keeps its properties.
+    #[test]
+    fn present_metadata_is_kept() {
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let unit = format!("{POLICY}{}", hex::encode("james"));
+
+        let asset = vec![(
+            text("james"),
+            Metadatum::Map(vec![(text("name"), text("x"))].into()),
+        )];
+        let policy = vec![(text(POLICY), Metadatum::Map(asset.into()))];
+        let onchain =
+            OnchainMetadata::from_metadatum(&unit, Metadatum::Map(policy.into())).unwrap();
+
+        let (onchain_metadata, _, _) = onchain_fields(onchain);
+        assert_eq!(
+            onchain_metadata.unwrap().get("name"),
+            Some(&serde_json::json!("x"))
         );
     }
 
