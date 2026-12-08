@@ -332,6 +332,7 @@ mod tests {
             ledger::{
                 addresses::{Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart},
                 primitives::{
+                    alonzo::AuxiliaryData,
                     conway::{
                         DatumOption, PostAlonzoTransactionOutput, TransactionBody,
                         TransactionOutput, Value,
@@ -421,13 +422,27 @@ mod tests {
             mints: &[Token],
             outputs: Vec<TransactionOutput<'static>>,
         ) -> (RawBlock, Hash<32>) {
+            let mints: Vec<_> = mints.iter().map(|token| (token.clone(), 1)).collect();
+            block_with_aux(slot, input, &mints, outputs, None)
+        }
+
+        /// [`block`] minting `quantity` of each token, its tx holding
+        /// `auxiliary_data`.
+        pub fn block_with_aux(
+            slot: u64,
+            input: Option<Hash<32>>,
+            mints: &[(Token, u64)],
+            outputs: Vec<TransactionOutput<'static>>,
+            auxiliary_data: Option<AuxiliaryData>,
+        ) -> (RawBlock, Hash<32>) {
             let mint = (!mints.is_empty()).then(|| {
                 let mut map: BTreeMap<Hash<28>, BTreeMap<Bytes, NonZeroInt>> = BTreeMap::new();
 
-                for (policy, name) in mints {
-                    map.entry(Hash::from(*policy))
-                        .or_default()
-                        .insert(Bytes::from(name.clone()), NonZeroInt::try_from(1).unwrap());
+                for ((policy, name), quantity) in mints {
+                    map.entry(Hash::from(*policy)).or_default().insert(
+                        Bytes::from(name.clone()),
+                        NonZeroInt::try_from(*quantity as i64).unwrap(),
+                    );
                 }
 
                 map
@@ -469,7 +484,7 @@ mod tests {
                 slot,
                 None,
                 vec![(body, true)],
-                None,
+                auxiliary_data,
             );
 
             let tx = MultiEraBlock::decode(&raw).unwrap().txs()[0].hash();
@@ -660,6 +675,157 @@ mod tests {
 
             // WALK for the reference token, a block short for the user token
             assert!(!held_pair_flag(2 * WALK - 1).await);
+        }
+    }
+
+    /// `has_nft_onchain_metadata` follows Blockfrost: it is true exactly when
+    /// `/assets/{asset}` answers on-chain metadata for the unit, whatever its
+    /// quantity and whether the metadata validates.
+    mod nft_flag {
+        use std::collections::BTreeMap;
+
+        use blockfrost_openapi::models::asset::Asset;
+        use pallas::{
+            codec::utils::{Bytes, KeyValuePairs, PositiveCoin},
+            crypto::hash::Hash,
+            ledger::primitives::{alonzo::AuxiliaryData, conway::Value, Metadatum},
+        };
+
+        use super::{chain::*, *};
+
+        fn text(x: &str) -> Metadatum {
+            Metadatum::Text(x.to_string())
+        }
+
+        fn bytes(x: &[u8]) -> Metadatum {
+            Metadatum::Bytes(x.to_vec().into())
+        }
+
+        fn map(kvs: Vec<(Metadatum, Metadatum)>) -> Metadatum {
+            Metadatum::Map(KeyValuePairs::Def(kvs))
+        }
+
+        /// A label 721 with `properties` under `policy` and `asset`, and a
+        /// `version` when one is given.
+        fn label(
+            policy: Metadatum,
+            asset: Metadatum,
+            properties: Metadatum,
+            version: Option<i64>,
+        ) -> Metadatum {
+            let mut kvs = vec![(policy, map(vec![(asset, properties)]))];
+
+            if let Some(version) = version {
+                kvs.push((text("version"), Metadatum::Int(version.into())));
+            }
+
+            map(kvs)
+        }
+
+        /// Properties that pass CIP-25 validation.
+        fn nft_properties() -> Metadatum {
+            map(vec![
+                (text("name"), text("QA NFT")),
+                (text("image"), text("ipfs://qa")),
+            ])
+        }
+
+        /// `quantity` of `token`.
+        fn amount((policy, name): &Token, quantity: u64) -> Value {
+            let assets = BTreeMap::from([(
+                Bytes::from(name.clone()),
+                PositiveCoin::try_from(quantity).unwrap(),
+            )]);
+
+            Value::Multiasset(0, BTreeMap::from([(Hash::from(*policy), assets)]))
+        }
+
+        /// `quantity` of `token` minted and paid to the address, the mint's
+        /// tx holding `metadata` under label 721.
+        fn app(token: &Token, quantity: u64, metadata: Metadatum) -> TestApp {
+            app_with(minibf(), |tip, address| {
+                let aux = AuxiliaryData::Shelley(vec![(721, metadata)].into_iter().collect());
+
+                vec![
+                    block_with_aux(
+                        tip + 1,
+                        None,
+                        &[(token.clone(), quantity)],
+                        vec![output(address, amount(token, quantity), None)],
+                        Some(aux),
+                    )
+                    .0,
+                ]
+            })
+        }
+
+        /// The token's `has_nft_onchain_metadata`, checked against whether
+        /// `/assets/{asset}` answers on-chain metadata for it.
+        async fn flag(app: &TestApp, token: &Token) -> bool {
+            let item = extended_of(app).await;
+            let flag = item
+                .amount
+                .iter()
+                .find(|x| x.unit == unit_of(token))
+                .expect("the token is held")
+                .has_nft_onchain_metadata;
+
+            let (status, body) = app.get_bytes(&format!("/assets/{}", unit_of(token))).await;
+            assert_eq!(status, StatusCode::OK);
+            let asset: Asset = serde_json::from_slice(&body).unwrap();
+            assert_eq!(flag, asset.onchain_metadata.is_some());
+
+            flag
+        }
+
+        /// A version 2 label keys the policy and a name that is not UTF-8 by
+        /// their hex as text: Blockfrost finds no metadata, so a fungible
+        /// token minted that way is not flagged.
+        #[tokio::test]
+        async fn a_v2_label_keyed_by_text_hex_is_not_flagged() {
+            let token: Token = ([0x19; 28], vec![0x64, 0x75, 0x5d, 0x43, 0xa7, 0x0a, 0xff]);
+            let metadata = label(
+                text(&hex::encode(token.0)),
+                text(&hex::encode(&token.1)),
+                nft_properties(),
+                Some(2),
+            );
+
+            assert!(!flag(&app(&token, 11, metadata), &token).await);
+        }
+
+        /// A version 2 label keyed by the raw bytes of the policy and the name.
+        #[tokio::test]
+        async fn a_v2_label_keyed_by_bytes_is_flagged() {
+            let token: Token = ([0x2b; 28], b"QA".to_vec());
+            let metadata = label(bytes(&token.0), bytes(&token.1), nft_properties(), Some(2));
+
+            assert!(flag(&app(&token, 1, metadata), &token).await);
+        }
+
+        /// A valid CIP25v1 NFT.
+        #[tokio::test]
+        async fn a_v1_nft_is_flagged() {
+            let token: Token = ([0x1a; 28], b"QA".to_vec());
+            let metadata = label(
+                text(&hex::encode(token.0)),
+                text("QA"),
+                nft_properties(),
+                None,
+            );
+
+            assert!(flag(&app(&token, 1, metadata), &token).await);
+        }
+
+        /// Quantity is not a rule, and neither is validation: a fungible token
+        /// whose metadata resolves but has no `image` is flagged.
+        #[tokio::test]
+        async fn a_fungible_token_with_metadata_is_flagged() {
+            let token: Token = ([0x1f; 28], b"QA".to_vec());
+            let properties = map(vec![(text("name"), text("QA FT"))]);
+            let metadata = label(text(&hex::encode(token.0)), text("QA"), properties, None);
+
+            assert!(flag(&app(&token, 1_000, metadata), &token).await);
         }
     }
 
