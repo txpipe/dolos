@@ -119,7 +119,7 @@ mod tests {
     }
 
     /// The body for labels of every top-level variant. A top-level integer
-    /// becomes a string and a top-level array is wrapped in `{"array": ..}`.
+    /// becomes a string and a top-level array is the bare array.
     /// The body has the bytes that `serde_json` encodes for the entries.
     #[test]
     fn txs_metadata_json_keeps_its_output() {
@@ -148,7 +148,42 @@ mod tests {
         assert_eq!(body, serde);
         assert_eq!(
             String::from_utf8(body).unwrap(),
-            r#"[{"json_metadata":"-9","label":"1"},{"json_metadata":"0xab","label":"2"},{"json_metadata":"t","label":"3"},{"json_metadata":{"array":[{"-18446744073709551616":"huge key","0x6e616d65":"-18446744073709551616","0xff00":"0xff00","7":{"y":[],"z":-3},"a":[1,"x","0x6f6b"],"array":"array key","b":"second","map":"map key"}]},"label":"4"},{"json_metadata":{"-18446744073709551616":"huge key","0x6e616d65":"-18446744073709551616","0xff00":"0xff00","7":{"y":[],"z":-3},"a":[1,"x","0x6f6b"],"array":"array key","b":"second","map":"map key"},"label":"5"}]"#
+            r#"[{"json_metadata":"-9","label":"1"},{"json_metadata":"0xab","label":"2"},{"json_metadata":"t","label":"3"},{"json_metadata":[{"-18446744073709551616":"huge key","0x6e616d65":"-18446744073709551616","0xff00":"0xff00","7":{"y":[],"z":-3},"a":[1,"x","0x6f6b"],"array":"array key","b":"second","map":"map key"}],"label":"4"},{"json_metadata":{"-18446744073709551616":"huge key","0x6e616d65":"-18446744073709551616","0xff00":"0xff00","7":{"y":[],"z":-3},"a":[1,"x","0x6f6b"],"array":"array key","b":"second","map":"map key"},"label":"5"}]"#
+        );
+    }
+
+    /// A top-level list is the bare array, as Blockfrost answers it, and a
+    /// map beside it is unchanged.
+    #[test]
+    fn txs_metadata_top_level_list_is_a_bare_array() {
+        use crate::test_support::block_with_metadata;
+        use pallas::{codec::utils::KeyValuePairs, ledger::primitives::Metadatum};
+
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let map = |kvs: Vec<(Metadatum, Metadatum)>| Metadatum::Map(KeyValuePairs::Def(kvs));
+
+        let list = Metadatum::Array(vec![
+            Metadatum::Int(2.into()),
+            Metadatum::Array(vec![Metadatum::Array(vec![
+                text("ts-sdk.documentation.example"),
+                map(vec![(text("infoA"), Metadatum::Int(5.into()))]),
+            ])]),
+        ]);
+        let block = block_with_metadata(
+            100,
+            None,
+            vec![(674, map(vec![(text("msg"), text("hi"))])), (1564, list)],
+        );
+
+        let metadata: Vec<TxMetadataJsonInner> = TxModelBuilder::new(&block, 0)
+            .unwrap()
+            .into_model()
+            .unwrap();
+        let body = TxMetadataJsonBody(metadata).to_json_vec();
+
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"[{"json_metadata":{"msg":"hi"},"label":"674"},{"json_metadata":[2,[["ts-sdk.documentation.example",{"infoA":5}]]],"label":"1564"}]"#
         );
     }
 
@@ -169,7 +204,7 @@ mod tests {
 
         let arrays = NESTING - 1;
         let expected = format!(
-            r#"[{{"json_metadata":{{"array":{}0{}}},"label":"1"}}]"#,
+            r#"[{{"json_metadata":{}0{},"label":"1"}}]"#,
             "[".repeat(arrays),
             "]".repeat(arrays)
         );
