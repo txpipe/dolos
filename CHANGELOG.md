@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0-beta.4] - 2026-12-08
+
+### 🚀 Features
+
+- *(minibf)* Persist pool and proposal metadata in the cache store (#1514)
+- *(minibf)* Keep token registry answers in the cache (carries #1674 onto main) (#1751)
+
+### 🐛 Bug Fixes
+
+- *(cardano)* Resolve an unknown pointer to no stake credential (#1733)
+- *(minibf)* End the open era at the safe-zone horizon in /network/eras (#1731)
+- *(minibf)* Write named cost models in ledger key order (#1736)
+- *(minibf)* Fetch single-item metadata without waiting for fill slots (#1738)
+- *(minibf)* Write epoch parameters in Blockfrost's key order (#1739)
+- *(minibf)* Rank asset holders by tx index before output index (#1747)
+- *(minibf)* Serve JSON as application/json; charset=utf-8 (#1740)
+
+### 🔧 Continuous Integration
+
+- Give the Windows test job 90 minutes (#1730)
+
+### ⚡ Performance
+
+- *(minibf)* Serve live stake from one cached aggregate (#1737)
+- *(minibf)* Read only the dependency txs that can touch an account (#1741)
+- *(minibf)* Order account assets by stored UTxO positions (#1743)
+- *(minibf)* Read only the dependency txs that can touch an address or asset (#1744)
+- *(minibf)* Answer an expired metadata failure while a fetch replaces it (#1742)
+- *(minibf)* Order asset holders by stored UTxO positions (#1746)
+- *(minikupo)* Walk only the creation-slot window of a match (#1745)
+
+### 🧪 Testing
+
+- Start no process while a test opens stores in process (#1735)
+- *(snapshot)* Make the read-ahead peak assertions deterministic (#1749)
+
 ## [2.0.0-beta.3] - 2026-12-03
 
 ### 🚀 Features
@@ -24,6 +60,10 @@ All notable changes to this project will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(deny)* Accept RUSTSEC-2026-0620 for curve25519-dalek 4.x (#1694)
+
+### Release
+
+- V2.0.0-beta.3
 
 ## [2.0.0-beta.2] - 2026-11-28
 
