@@ -1278,8 +1278,8 @@ mod tests {
 
     /// In a version 2 label with several byte-keyed policies and assets, each
     /// asset gets its own entry; a byte entry wins over a text entry for the
-    /// same asset, and an invalid byte entry keeps its metadata with no
-    /// standard.
+    /// same asset, an invalid byte entry keeps its metadata with no standard,
+    /// and an asset with no entry gets no metadata.
     #[test]
     fn cip25_v2_byte_keys_select_the_asset_entry() {
         let text = |x: &str| Metadatum::Text(x.to_string());
