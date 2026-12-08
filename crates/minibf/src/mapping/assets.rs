@@ -216,7 +216,7 @@ fn take_object(
 
 /// The properties of the asset in a CIP-25 version 1 label: its policy and
 /// asset keys are read on the JSON form, by the policy id in hex and the name
-/// as UTF-8 text, or as hex when it is not UTF-8.
+/// as UTF-8 text first, then as the hex of the name in any case.
 fn cip25_v1_properties(unit: &str, metadatum: &Metadatum) -> HashMap<String, serde_json::Value> {
     match cip25_metadata_json(metadatum) {
         serde_json::Value::Object(mut map) => {
@@ -302,7 +302,8 @@ enum Cip25Keys {
 /// Finds the asset's entry in a CIP-25 version 2 label. It reads the metadatum
 /// itself, since the JSON form no longer tells byte keys from text keys. Byte
 /// keys equal to the policy id and the asset name come first; otherwise text
-/// keys match the version 1 way, the policy id in hex and the name as UTF-8.
+/// keys match the policy id in hex and the name as UTF-8 only: unlike version
+/// 1, the hex of the name does not match.
 fn cip25_v2_entry<'a>(
     label: &'a Metadatum,
     policy: &[u8],
