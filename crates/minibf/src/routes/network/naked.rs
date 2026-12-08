@@ -13,8 +13,8 @@ use crate::{
     Facade,
 };
 
-/// The body for the active epoch, its stake totals from the cached live
-/// stake.
+/// The body for the active epoch: `stake.live` from the cached live stake,
+/// `stake.active` the epoch's own active stake.
 async fn network<D>(domain: &Facade<D>) -> Result<Network, StatusCode>
 where
     Option<EpochState>: From<D::Entity>,
@@ -26,8 +26,7 @@ where
     NetworkModelBuilder {
         genesis: &genesis,
         active,
-        live_stake: stake.live_stake(),
-        active_stake: stake.active_stake(),
+        live_stake: stake.active_pools_stake(),
     }
     .into_model()
 }
@@ -47,8 +46,17 @@ where
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use dolos_cardano::model::AccountState;
-    use dolos_core::{CacheNamespace, CacheStore as _, FixedNamespace as _, StateStore as _};
+    use std::collections::HashSet;
+
+    use blockfrost_openapi::models::epoch_content::EpochContent;
+    use dolos_cardano::{
+        model::{AccountState, EpochValue, PoolDelegation, PoolState},
+        AccountKey, PoolKey,
+    };
+    use dolos_core::{
+        CacheNamespace, CacheStore as _, FixedNamespace as _, StateStore as _, StateWriter as _,
+    };
+    use pallas::{crypto::hash::Hash, ledger::primitives::StakeCredential};
 
     use super::*;
     use crate::live_stake::{cache_key, CACHE};
@@ -58,23 +66,43 @@ mod tests {
         TestFault,
     };
 
-    /// The body as a scan of every account at this moment finds it, as each
-    /// request computed it before the live stake was cached.
-    fn scanned_body(app: &TestApp) -> Vec<u8> {
+    /// The live stake of the registered accounts delegating to a pool that
+    /// is not retired, as a scan of every account and pool finds it.
+    fn delegated_live_stake(app: &TestApp) -> u64 {
         let facade = app.facade();
-        let active = active_epoch(app);
-        let accounts: Vec<_> = facade
+        let active: HashSet<_> = facade
+            .state()
+            .iter_entities_typed::<PoolState>(None)
+            .unwrap()
+            .map(|row| row.unwrap().1)
+            .filter(|pool| pool.snapshot.live().is_some_and(|s| !s.is_retired))
+            .map(|pool| pool.operator)
+            .collect();
+
+        facade
             .state()
             .iter_entities_typed::<AccountState>(None)
             .unwrap()
             .map(|row| row.unwrap().1)
-            .collect();
+            .filter(|account| account.is_registered())
+            .filter(|account| {
+                account
+                    .delegated_pool_live()
+                    .is_some_and(|p| active.contains(p))
+            })
+            .map(|account| account.live_stake())
+            .sum()
+    }
+
+    /// The body as a scan of every account and pool at this moment finds it,
+    /// with the active epoch's stored active stake.
+    fn scanned_body(app: &TestApp) -> Vec<u8> {
+        let facade = app.facade();
 
         let network = NetworkModelBuilder {
             genesis: &facade.genesis(),
-            active,
-            live_stake: accounts.iter().map(AccountState::live_stake).sum(),
-            active_stake: accounts.iter().map(AccountState::active_stake).sum(),
+            active: active_epoch(app),
+            live_stake: delegated_live_stake(app),
         }
         .into_model()
         .unwrap();
@@ -114,6 +142,91 @@ mod tests {
         assert_eq!(
             headers[header::CONTENT_TYPE],
             "application/json; charset=utf-8"
+        );
+        assert_eq!(body, scanned_body(&app));
+    }
+
+    fn stake(body: &[u8]) -> (String, String) {
+        let network: Network = serde_json::from_slice(body).unwrap();
+        (network.stake.live, network.stake.active)
+    }
+
+    #[tokio::test]
+    async fn stake_active_is_what_epochs_latest_reports() {
+        let app = TestApp::new();
+        let mut epoch = active_epoch(&app);
+        epoch.active_stake = Some(1_828_951_198_474_548);
+        write_epoch(&app, &epoch);
+
+        let latest: EpochContent = get_ok(&app, "/epochs/latest").await;
+        let (_, active) = stake(&network_body(&app).await);
+
+        assert_eq!(Some(active), latest.active_stake);
+    }
+
+    /// An account delegating to no pool, and one delegating to a retired
+    /// pool, count toward neither total.
+    #[tokio::test]
+    async fn undelegated_and_retired_pool_stake_count_toward_neither_total() {
+        let app = crate::test_support::replicated_app();
+        let facade = app.facade();
+        let live = delegated_live_stake(&app);
+        assert!(live > 0, "the fixture delegates some stake");
+
+        let template = facade
+            .state()
+            .iter_entities_typed::<AccountState>(None)
+            .unwrap()
+            .map(|row| row.unwrap().1)
+            .find(|account| account.is_registered() && account.live_stake() > 0)
+            .expect("a registered account with stake");
+        let pool = facade
+            .state()
+            .iter_entities_typed::<PoolState>(None)
+            .unwrap()
+            .map(|row| row.unwrap().1)
+            .next()
+            .expect("a pool");
+
+        let mut retired = pool.clone();
+        retired.operator = Hash::from([0xee; 28]);
+        let epoch = retired.snapshot.epoch().expect("pool epoch");
+        let mut snapshot = retired.snapshot.live().expect("live snapshot").clone();
+        snapshot.is_retired = true;
+        retired.snapshot = EpochValue::with_live(epoch, snapshot);
+
+        let with = |key: u8, delegation: PoolDelegation| {
+            let mut account = template.clone();
+            account.credential = StakeCredential::AddrKeyhash(Hash::from([key; 28]));
+            let epoch = account.pool.epoch().expect("delegation epoch");
+            account.pool = EpochValue::with_live(epoch, delegation);
+            account
+        };
+        let undelegated = with(0xe0, PoolDelegation::NotDelegated);
+        let to_retired = with(0xe1, PoolDelegation::Pool(retired.operator));
+
+        let writer = facade.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(&PoolKey(retired.operator), &retired)
+            .unwrap();
+        for account in [&undelegated, &to_retired] {
+            writer
+                .write_entity_typed(&AccountKey::from(&account.credential), account)
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        assert_eq!(delegated_live_stake(&app), live);
+
+        let body = network_body(&app).await;
+        let (served_live, served_active) = stake(&body);
+        assert_eq!(served_live, live.to_string());
+        assert_eq!(
+            served_active,
+            active_epoch(&app)
+                .active_stake
+                .unwrap_or_default()
+                .to_string()
         );
         assert_eq!(body, scanned_body(&app));
     }

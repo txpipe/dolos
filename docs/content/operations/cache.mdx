@@ -14,7 +14,7 @@ The cache is split into namespaces, one per use. Each namespace has a format ver
 | ---------------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `totals`                     | immutable  | the lifetime totals of `/addresses/{address}/total` and `/accounts/{stake_address}/addresses/total`                        |
 | `assets`                     | immutable  | each asset's supply, mint count, first mint and metadata tx, for `/assets*` and `/addresses/{address}/extended`            |
-| `live-stake`                 | tip-scoped | each pool's live stake and delegators and the network's stake totals, for `/network`, `/pools/{pool_id}` and `/pools/extended`, for 30 seconds |
+| `live-stake`                 | tip-scoped | each pool's live stake and delegators and the live stake of the pools that are not retired, for `/network`, `/pools/{pool_id}` and `/pools/extended`, for 30 seconds |
 | `drep-offchain`              | immutable  | the verified DRep metadata of `/governance/dreps` and `/governance/dreps/{drep_id}/metadata`, by content hash              |
 | `drep-offchain-failures`     | immutable  | failed DRep metadata fetches, answered for 10 minutes before a fetch replaces them, keyed by content hash and URL          |
 | `proposal-offchain`          | immutable  | verified proposal metadata for both `/governance/proposals` metadata endpoints, by content hash                            |

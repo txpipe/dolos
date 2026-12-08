@@ -69,9 +69,11 @@ impl<'a> IntoModel<Vec<NetworkErasInner>> for ChainModelBuilder<'a> {
 
 pub struct NetworkModelBuilder<'a> {
     pub genesis: &'a Genesis,
+    /// The active epoch; its stored active stake is `stake.active`, as
+    /// `/epochs/latest` reports it.
     pub active: EpochState,
+    /// The live stake delegated to pools that are not retired.
     pub live_stake: u64,
-    pub active_stake: u64,
 }
 
 impl<'a> IntoModel<Network> for NetworkModelBuilder<'a> {
@@ -94,10 +96,9 @@ impl<'a> IntoModel<Network> for NetworkModelBuilder<'a> {
                 treasury: self.active.initial_pots.treasury.to_string(),
                 reserves: self.active.initial_pots.reserves.to_string(),
             }),
-            // TODO: compute the snapshots the way the sweep does
             stake: Box::new(NetworkStake {
                 live: self.live_stake.to_string(),
-                active: self.active_stake.to_string(),
+                active: self.active.active_stake.unwrap_or_default().to_string(),
             }),
         })
     }
@@ -310,6 +311,40 @@ mod tests {
         assert_eq!(end_epoch(140486400), json!(330));
         assert_eq!(end_epoch(140788799), json!(330));
         assert_eq!(end_epoch(140788800), json!(331));
+    }
+
+    fn network_stake(active_stake: Option<u64>, live_stake: u64) -> NetworkStake {
+        let preview = PublicNetwork::preview();
+        let active = EpochState {
+            active_stake,
+            ..Default::default()
+        };
+
+        let network = NetworkModelBuilder {
+            genesis: &preview.genesis,
+            active,
+            live_stake,
+        }
+        .into_model()
+        .unwrap();
+
+        *network.stake
+    }
+
+    #[test]
+    fn the_stake_is_the_delegated_live_stake_and_the_epoch_active_stake() {
+        let stake = network_stake(Some(1_828_951_198_474_548), 1_828_961_978_224_070);
+
+        assert_eq!(stake.live, "1828961978224070");
+        assert_eq!(stake.active, "1828951198474548");
+    }
+
+    #[test]
+    fn an_epoch_without_an_active_stake_reports_zero() {
+        let stake = network_stake(None, 0);
+
+        assert_eq!(stake.live, "0");
+        assert_eq!(stake.active, "0");
     }
 
     #[test]

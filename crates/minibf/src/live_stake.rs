@@ -1,5 +1,5 @@
-//! The live stake of every pool and of the network, from one scan of every
-//! account and pool, cached per epoch for `/network`, `/pools/{pool_id}` and
+//! The live stake of every pool and of the pools that are not retired, from
+//! one scan of every account and pool, cached per epoch for `/network`, `/pools/{pool_id}` and
 //! `/pools/extended`.
 
 use std::{
@@ -21,7 +21,7 @@ use crate::Facade;
 
 /// The aggregate, rebuilt at most every 30 s.
 pub const CACHE: CacheNamespace =
-    CacheNamespace::tip_scoped("live-stake", 1, Duration::from_secs(30));
+    CacheNamespace::tip_scoped("live-stake", 2, Duration::from_secs(30));
 
 /// What the aggregate's entry costs: more per byte than any other entry, so a
 /// full memory tier never makes room from it. It is one entry, every read of
@@ -59,30 +59,21 @@ pub struct PoolLiveStake {
 /// What a fill builds.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Aggregate {
-    /// The live stake of every account, registered or not.
-    live_stake: u64,
-    /// The active stake of every account, registered or not.
-    active_stake: u64,
     /// The live stake delegated to the pools that are not retired: the
-    /// denominator of a pool's `live_size`.
+    /// denominator of a pool's `live_size` and `/network`'s `stake.live`.
     active_pools_stake: u64,
     /// The live stake of each pool registered accounts delegate to.
     pools: BTreeMap<PoolHash, PoolLiveStake>,
 }
 
-const HEADER_LEN: usize = 3 * 8;
+const HEADER_LEN: usize = 8;
 const RECORD_LEN: usize = 28 + 8 + 8;
 
 impl Aggregate {
     fn add_account(&mut self, account: &AccountState) {
-        let live_stake = account.live_stake();
-
-        self.live_stake += live_stake;
-        self.active_stake += account.active_stake();
-
         if let Some(pool) = live_pool(account) {
             let entry = self.pools.entry(pool).or_default();
-            entry.stake += live_stake;
+            entry.stake += account.live_stake();
             entry.delegators += 1;
         }
     }
@@ -97,13 +88,11 @@ impl Aggregate {
             .sum();
     }
 
-    /// The three totals, then one fixed-width record per pool in hash order,
+    /// The total, then one fixed-width record per pool in hash order,
     /// so a reader finds one pool by bisection without decoding the rest.
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HEADER_LEN + RECORD_LEN * self.pools.len());
 
-        out.extend_from_slice(&self.live_stake.to_be_bytes());
-        out.extend_from_slice(&self.active_stake.to_be_bytes());
         out.extend_from_slice(&self.active_pools_stake.to_be_bytes());
 
         for (pool, stake) in &self.pools {
@@ -140,19 +129,9 @@ impl LiveStake {
         Ok(Self { bytes })
     }
 
-    /// The live stake of every account, as `/network` reports it.
-    pub fn live_stake(&self) -> u64 {
-        read_u64(&self.bytes, 0)
-    }
-
-    /// The active stake of every account, as `/network` reports it.
-    pub fn active_stake(&self) -> u64 {
-        read_u64(&self.bytes, 8)
-    }
-
     /// The live stake delegated to pools that are not retired.
     pub fn active_pools_stake(&self) -> u64 {
-        read_u64(&self.bytes, 16)
+        read_u64(&self.bytes, 0)
     }
 
     fn record(&self, index: usize) -> &[u8] {
@@ -441,8 +420,30 @@ mod tests {
         assert_eq!(pool.stake, 10);
         assert_eq!(pool.delegators, 1);
         assert_eq!(aggregate.active_pools_stake, 30);
-        // `/network` counts every account, registered or not
-        assert_eq!(aggregate.live_stake, 150);
+    }
+
+    /// The total `/network` reports as `stake.live` leaves out an account
+    /// delegating to no pool and one delegating to a retired pool.
+    #[test]
+    fn the_delegated_total_counts_only_active_pools() {
+        let active = Hash::from([1u8; 28]);
+        let retired = Hash::from([2u8; 28]);
+
+        let mut to_retired = account(3, 20, PoolDelegation::Pool(retired), Some(1), None);
+        to_retired.retired_pool = Some(retired);
+
+        let accounts = [
+            account(2, 10, PoolDelegation::Pool(active), Some(1), None),
+            to_retired,
+            account(4, 40, PoolDelegation::NotDelegated, Some(1), None),
+            account(5, 80, PoolDelegation::NotDelegated, None, None),
+        ];
+
+        let aggregate = aggregate(&accounts, &[active]);
+        assert_eq!(aggregate.active_pools_stake, 10);
+
+        let read = LiveStake::decode(Bytes::from(aggregate.encode())).unwrap();
+        assert_eq!(read.active_pools_stake(), 10);
     }
 
     #[test]
@@ -457,7 +458,6 @@ mod tests {
 
             assert!(aggregate.pools.is_empty());
             assert_eq!(aggregate.active_pools_stake, 0);
-            assert_eq!(aggregate.live_stake, 42);
         }
     }
 
@@ -474,17 +474,13 @@ mod tests {
             .collect();
 
         let aggregate = Aggregate {
-            live_stake: u64::MAX - 1,
-            active_stake: 42,
-            active_pools_stake: 7,
+            active_pools_stake: u64::MAX - 1,
             pools: pools.clone(),
         };
 
         let read = LiveStake::decode(Bytes::from(aggregate.encode())).unwrap();
 
-        assert_eq!(read.live_stake(), u64::MAX - 1);
-        assert_eq!(read.active_stake(), 42);
-        assert_eq!(read.active_pools_stake(), 7);
+        assert_eq!(read.active_pools_stake(), u64::MAX - 1);
 
         for (pool, stake) in &pools {
             assert_eq!(read.pool(pool), *stake);
@@ -538,14 +534,6 @@ mod tests {
 
         assert_eq!(scanned, accounts.len() as u64);
         assert!(aggregate.pools.len() > 1, "too few delegated pools");
-        assert_eq!(
-            aggregate.live_stake,
-            accounts.iter().map(AccountState::live_stake).sum::<u64>()
-        );
-        assert_eq!(
-            aggregate.active_stake,
-            accounts.iter().map(AccountState::active_stake).sum::<u64>()
-        );
 
         for (pool, stake) in &aggregate.pools {
             let delegating: Vec<_> = accounts
