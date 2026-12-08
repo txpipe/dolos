@@ -503,6 +503,12 @@ mod tests {
             .delete_log_typed::<AccountEpochLog>(summary.epoch_start(epoch), &fixture_account(app))
             .expect("reward log delete failed");
         writer.commit().expect("reward log commit failed");
+
+        let row = facade
+            .archive()
+            .read_log_typed::<AccountEpochLog>(summary.epoch_start(epoch), &fixture_account(app))
+            .expect("reward log read failed");
+        assert_eq!(row, None, "row {epoch} still there");
     }
 
     /// Writes the account's pending reward, as the reward update does.
@@ -800,6 +806,40 @@ mod tests {
             vec![(PoolHash::from(LEADER_POOL), 3_000)],
             vec![(PoolHash::from(MEMBER_POOL), 4_000)],
         );
+
+        let items = fetch_rewards(&app, "count=100").await;
+        assert_eq!(
+            of_epoch(&items, earned),
+            vec![
+                entry_of(earned, "leader", "3000"),
+                entry_of(earned, "member", "4000"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_lists_pending_rewards_of_a_deregistered_account() {
+        use dolos_core::StateWriter as _;
+
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        pending_legs(&app, 3_000, 4_000);
+
+        // Deregistered after the reward update, before the boundary.
+        let facade = app.facade();
+        let account = fixture_account(&app);
+        let mut state = facade
+            .read_cardano_entity::<AccountState>(&account)
+            .expect("account read failed")
+            .expect("missing fixture account");
+        state.deregistered_at = Some(state.registered_at.unwrap_or_default() + 1);
+        state.registered_at = None;
+        assert!(!state.is_registered());
+        let writer = facade.state().start_writer().expect("state writer");
+        writer
+            .write_entity_typed(&account, &state)
+            .expect("account write failed");
+        writer.commit().expect("state commit");
 
         let items = fetch_rewards(&app, "count=100").await;
         assert_eq!(
