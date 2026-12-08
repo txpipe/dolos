@@ -31,6 +31,7 @@ futures = "0.3.31"
 hex = "0.4.3"
 itoa = "1.0.15"
 num-traits = "0.2.19"
+percent-encoding = "2.3.2"
 serde_json = "1.0.140"
 futures-core.workspace = true
 futures-util.workspace = true

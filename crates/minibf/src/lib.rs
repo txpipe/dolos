@@ -336,6 +336,21 @@ async fn json_charset(mut response: Response) -> Response {
     response
 }
 
+/// Answers the global invalid-path body for a path with a segment that
+/// decodes to `[object Object]`, the trace of a client that put an object
+/// into the URL, before any route parses that segment as its parameter.
+async fn object_object_path(request: Request, next: Next) -> Response {
+    let stringified_object = request.uri().path().split('/').any(|segment| {
+        percent_encoding::percent_decode_str(segment).decode_utf8_lossy() == "[object Object]"
+    });
+
+    if stringified_object {
+        error::Error::InvalidPath.into_response()
+    } else {
+        next.run(request).await
+    }
+}
+
 pub struct Driver;
 
 pub fn build_router<D>(cfg: MinibfConfig, domain: D) -> Router
@@ -789,6 +804,7 @@ where
     let app = routes
         .fallback(routes::invalid_path)
         .with_state(facade)
+        .layer(axum::middleware::from_fn(object_object_path))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             request_timeout,
@@ -1023,6 +1039,54 @@ mod tests {
                     "error": "Bad Request",
                     "message": "Missing or malformed block hash.",
                 }),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stringified_object_segment_answers_invalid_path() {
+        let app = TestApp::new();
+
+        for path in [
+            "/addresses/%5Bobject%20Object%5D",
+            "/addresses/%5Bobject%20Object%5D/utxos",
+            "/addresses/%5bobject%20Object%5d/transactions",
+        ] {
+            let (status, bytes) = app.get_bytes(path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+
+            let body: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| panic!("no json body for {path}"));
+            assert_eq!(
+                body,
+                json!({
+                    "status_code": 400,
+                    "error": "Bad Request",
+                    "message": "Invalid path. Please check https://docs.txpipe.io/dolos/apis/minibf",
+                }),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn other_malformed_addresses_keep_the_address_message() {
+        let app = TestApp::new();
+
+        for path in [
+            "/addresses/%5Bobject%20Array%5D",
+            "/addresses/%5Bobject%20Object%5Dx/utxos",
+            "/addresses/not_an_address",
+        ] {
+            let (status, bytes) = app.get_bytes(path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+
+            let body: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| panic!("no json body for {path}"));
+            assert_eq!(
+                body["message"],
+                json!("Invalid address for this network or malformed address format."),
                 "{path}"
             );
         }
