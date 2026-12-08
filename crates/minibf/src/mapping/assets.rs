@@ -113,58 +113,35 @@ impl OnchainMetadata {
     }
 
     fn from_metadatum(unit: &str, metadatum: Metadatum) -> Result<Option<Self>, StatusCode> {
-        let value = cip25_metadata_json(&metadatum);
+        // Blockfrost answers no metadata for a version other than 1 or 2
+        let Some(version) = cip25_label_version(&metadatum) else {
+            return Ok(None);
+        };
 
-        let (metadata, version) = match value {
-            serde_json::Value::Object(mut map) => {
-                let policy_id = &unit[..56];
-                let asset_name_raw = &unit[56..];
+        // the standard the entry can claim: text keys are not CIP-25 v2,
+        // whatever the label says
+        let (metadata, claim) = match version {
+            Cip25MetadataVersion::V1 => (cip25_v1_properties(unit, &metadatum), Some(version)),
+            Cip25MetadataVersion::V2 => {
+                let (Ok(policy), Ok(asset)) = (hex::decode(&unit[..56]), hex::decode(&unit[56..]))
+                else {
+                    return Ok(None);
+                };
 
-                let asset_name = hex::decode(asset_name_raw)
-                    .ok()
-                    .and_then(|v| String::from_utf8(v).ok())
-                    .unwrap_or_else(|| asset_name_raw.to_string());
-
-                let version = map.get("version").and_then(|v| match v {
-                    serde_json::Value::Number(num) => num.as_i64(),
-                    serde_json::Value::String(s) => s.parse::<f64>().ok().map(|f| f as i64),
-                    _ => None,
-                });
-
-                // moves the asset's properties out instead of copying them
-                let metadata = take_object(map.remove(policy_id))
-                    .and_then(|mut policy_metadata| {
-                        let asset_metadata = take_object(policy_metadata.remove(&asset_name));
-                        drop_value(serde_json::Value::Object(policy_metadata));
-                        asset_metadata
-                    })
-                    .map(|asset_metadata| asset_metadata.into_iter().collect())
-                    .unwrap_or_default();
-
-                // the metadata of the other policies and assets
-                drop_value(serde_json::Value::Object(map));
-
-                (metadata, version)
-            }
-            other => {
-                drop_value(other);
-                (HashMap::new(), None)
+                match cip25_v2_entry(&metadatum, &policy, &asset) {
+                    Some((entry, Cip25Keys::Bytes)) => (cip25_properties(entry), Some(version)),
+                    Some((entry, Cip25Keys::Text)) => (cip25_properties(entry), None),
+                    None => return Ok(None),
+                }
             }
         };
 
-        let version = match version {
-            Some(2) => Cip25MetadataVersion::V2,
-            _ => Cip25MetadataVersion::V1,
-        };
-
-        let version = if cip25_metadata_is_valid(&metadata, version) {
-            Some(match version {
+        let version = claim
+            .filter(|claim| cip25_metadata_is_valid(&metadata, *claim))
+            .map(|claim| match claim {
                 Cip25MetadataVersion::V2 => OnchainMetadataStandard::Cip25v2,
                 Cip25MetadataVersion::V1 => OnchainMetadataStandard::Cip25v1,
-            })
-        } else {
-            None
-        };
+            });
 
         let extra = None;
 
@@ -235,6 +212,145 @@ fn take_object(
             None
         }
     }
+}
+
+/// The properties of the asset in a CIP-25 version 1 label: its policy and
+/// asset keys are read on the JSON form, by the policy id in hex and the name
+/// as UTF-8 text, or as hex when it is not UTF-8.
+fn cip25_v1_properties(unit: &str, metadatum: &Metadatum) -> HashMap<String, serde_json::Value> {
+    match cip25_metadata_json(metadatum) {
+        serde_json::Value::Object(mut map) => {
+            let policy_id = &unit[..56];
+            let asset_name_raw = &unit[56..];
+
+            let asset_name = hex::decode(asset_name_raw)
+                .ok()
+                .and_then(|v| String::from_utf8(v).ok())
+                .unwrap_or_else(|| asset_name_raw.to_string());
+
+            // moves the asset's properties out instead of copying them
+            let metadata = take_object(map.remove(policy_id))
+                .and_then(|mut policy_metadata| {
+                    let asset_metadata = take_object(policy_metadata.remove(&asset_name));
+                    drop_value(serde_json::Value::Object(policy_metadata));
+                    asset_metadata
+                })
+                .map(|asset_metadata| asset_metadata.into_iter().collect())
+                .unwrap_or_default();
+
+            // the metadata of the other policies and assets
+            drop_value(serde_json::Value::Object(map));
+
+            metadata
+        }
+        other => {
+            drop_value(other);
+            HashMap::new()
+        }
+    }
+}
+
+/// The properties of one asset entry. An entry that is not a map has none.
+fn cip25_properties(entry: &Metadatum) -> HashMap<String, serde_json::Value> {
+    take_object(Some(cip25_metadata_json(entry)))
+        .map(|fields| fields.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// The CIP-25 version that a label declares in its `version` field. No field,
+/// or a falsy one (0 or empty text), is version 1, as in Blockfrost's
+/// reference. A field that reads as neither 1 nor 2 gives `None`.
+fn cip25_label_version(label: &Metadatum) -> Option<Cip25MetadataVersion> {
+    let Metadatum::Map(fields) = label else {
+        return Some(Cip25MetadataVersion::V1);
+    };
+
+    // a repeated key keeps its last value, as in the JSON form
+    let value = fields
+        .iter()
+        .rev()
+        .find(|(key, _)| matches!(key, Metadatum::Text(x) if x == "version"))
+        .map(|(_, value)| value);
+
+    let number = match value {
+        None => return Some(Cip25MetadataVersion::V1),
+        Some(Metadatum::Int(x)) if i128::from(*x) == 0 => return Some(Cip25MetadataVersion::V1),
+        Some(Metadatum::Text(x)) if x.is_empty() => return Some(Cip25MetadataVersion::V1),
+        Some(Metadatum::Int(x)) => i128::from(*x) as f64,
+        Some(Metadatum::Text(x)) => x.trim().parse::<f64>().unwrap_or(f64::NAN),
+        Some(_) => f64::NAN,
+    };
+
+    if number == 1.0 {
+        Some(Cip25MetadataVersion::V1)
+    } else if number == 2.0 {
+        Some(Cip25MetadataVersion::V2)
+    } else {
+        None
+    }
+}
+
+/// How a CIP-25 label keys the asset's entry.
+enum Cip25Keys {
+    Bytes,
+    Text,
+}
+
+/// Finds the asset's entry in a CIP-25 version 2 label. It reads the metadatum
+/// itself, since the JSON form no longer tells byte keys from text keys. Byte
+/// keys equal to the policy id and the asset name come first; otherwise text
+/// keys match the version 1 way, the policy id in hex and the name as UTF-8.
+fn cip25_v2_entry<'a>(
+    label: &'a Metadatum,
+    policy: &[u8],
+    asset: &[u8],
+) -> Option<(&'a Metadatum, Cip25Keys)> {
+    let bytes = |expected: &[u8], key: &Metadatum| match key {
+        Metadatum::Bytes(x) => x.as_slice() == expected,
+        _ => false,
+    };
+
+    if let Some(entry) = cip25_entry(label, |key| bytes(policy, key), |key| bytes(asset, key)) {
+        return Some((entry, Cip25Keys::Bytes));
+    }
+
+    let policy_hex = hex::encode(policy);
+    let asset_utf8 = std::str::from_utf8(asset).ok()?;
+    let text = |expected: &str, key: &Metadatum| match key {
+        Metadatum::Text(x) => x == expected,
+        _ => false,
+    };
+
+    cip25_entry(
+        label,
+        |key| text(&policy_hex, key),
+        |key| text(asset_utf8, key),
+    )
+    .map(|entry| (entry, Cip25Keys::Text))
+}
+
+/// The entry under the last policy key and then the last asset key that
+/// match, as repeated keys resolve in the JSON form.
+fn cip25_entry(
+    label: &Metadatum,
+    policy: impl Fn(&Metadatum) -> bool,
+    asset: impl Fn(&Metadatum) -> bool,
+) -> Option<&Metadatum> {
+    let Metadatum::Map(policies) = label else {
+        return None;
+    };
+
+    let (_, assets) = policies.iter().rev().find(|(key, _)| policy(key))?;
+
+    let Metadatum::Map(assets) = assets else {
+        return None;
+    };
+
+    assets
+        .iter()
+        .rev()
+        .find(|(key, _)| asset(key))
+        .map(|(_, entry)| entry)
 }
 
 /// Returns the CIP-25 text of a byte string: UTF-8, or hex without a prefix.
@@ -1019,15 +1135,28 @@ mod tests {
     /// The CIP-25 label of one policy and one asset: `{policy: {asset:
     /// entry}}`, and an optional top-level `version`.
     fn cip25_label(asset: Metadatum, entry: Metadatum, version: Option<Metadatum>) -> Metadatum {
-        let text = |x: &str| Metadatum::Text(x.to_string());
+        cip25_label_keyed(Metadatum::Text(POLICY.to_string()), asset, entry, version)
+    }
 
+    /// The CIP-25 label of [`cip25_label`], with the policy keyed by `policy`.
+    fn cip25_label_keyed(
+        policy: Metadatum,
+        asset: Metadatum,
+        entry: Metadatum,
+        version: Option<Metadatum>,
+    ) -> Metadatum {
         let mut label = vec![(
-            text(POLICY),
+            policy,
             Metadatum::Map(KeyValuePairs::Def(vec![(asset, entry)])),
         )];
-        label.extend(version.map(|version| (text("version"), version)));
+        label.extend(version.map(|version| (Metadatum::Text("version".to_string()), version)));
 
         Metadatum::Map(KeyValuePairs::Def(label))
+    }
+
+    /// The policy id as a byte key.
+    fn policy_bytes() -> Metadatum {
+        Metadatum::Bytes(hex::decode(POLICY).unwrap().into())
     }
 
     /// The properties and standard that `from_metadatum` finds for `unit`.
@@ -1046,8 +1175,9 @@ mod tests {
         )
     }
 
-    /// The `version` field selects CIP-25 v2 as an integer or as a string.
-    /// Only v2 allows an array of strings for `image`.
+    /// The `version` field selects CIP-25 v2 as an integer or as a string,
+    /// for an entry keyed by bytes. Only v2 allows an array of strings for
+    /// `image`.
     #[test]
     fn cip25_metadata_reads_its_version() {
         let text = |x: &str| Metadatum::Text(x.to_string());
@@ -1062,18 +1192,126 @@ mod tests {
             ]))
         };
         let expected = serde_json::json!({"image": ["ipfs://", "a"], "name": "James"});
+        let byte_label = |version| {
+            cip25_label_keyed(
+                policy_bytes(),
+                Metadatum::Bytes(b"james".to_vec().into()),
+                properties(),
+                Some(version),
+            )
+        };
 
-        for (version, standard) in [
-            (
-                Some(Metadatum::Int(2.into())),
-                Some(OnchainMetadataStandard::Cip25v2),
-            ),
-            (Some(text("2")), Some(OnchainMetadataStandard::Cip25v2)),
-            (Some(Metadatum::Int(1.into())), None),
-            (None, None),
-        ] {
+        for version in [Metadatum::Int(2.into()), text("2"), text("2.0")] {
+            assert_eq!(
+                cip25_parts(&unit, byte_label(version)),
+                (expected.clone(), Some(OnchainMetadataStandard::Cip25v2))
+            );
+        }
+
+        for version in [Some(Metadatum::Int(1.into())), Some(text("1")), None] {
             let label = cip25_label(text("james"), properties(), version);
-            assert_eq!(cip25_parts(&unit, label), (expected.clone(), standard));
+            assert_eq!(cip25_parts(&unit, label), (expected.clone(), None));
+        }
+    }
+
+    /// A version 2 label with text keys is not CIP-25 v2. A text policy id in
+    /// hex and a UTF-8 text name still give the entry, with no standard; a
+    /// name keyed by its hex gives no metadata at all.
+    #[test]
+    fn cip25_v2_metadata_needs_byte_keys() {
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let unit = format!("{POLICY}{}", hex::encode("james"));
+        let properties = || {
+            Metadatum::Map(KeyValuePairs::Def(vec![
+                (text("name"), text("James")),
+                (text("image"), text("ipfs://james")),
+            ]))
+        };
+        let expected = serde_json::json!({"image": "ipfs://james", "name": "James"});
+        let v2 = || Some(Metadatum::Int(2.into()));
+
+        // byte policy and byte name
+        let label = cip25_label_keyed(
+            policy_bytes(),
+            Metadatum::Bytes(b"james".to_vec().into()),
+            properties(),
+            v2(),
+        );
+        assert_eq!(
+            cip25_parts(&unit, label),
+            (expected.clone(), Some(OnchainMetadataStandard::Cip25v2))
+        );
+
+        // text policy in hex and the name as UTF-8 text
+        let label = cip25_label(text("james"), properties(), v2());
+        assert_eq!(cip25_parts(&unit, label), (expected.clone(), None));
+
+        // text policy in hex and the name as hex text, in either case
+        for name in [hex::encode("james"), hex::encode_upper("james")] {
+            let label = cip25_label(text(&name), properties(), v2());
+            assert!(OnchainMetadata::from_metadatum(&unit, label)
+                .unwrap()
+                .is_none());
+        }
+
+        // a name that is not UTF-8, keyed by its hex
+        let unit = format!("{POLICY}54757832ff");
+        let label = cip25_label(text("54757832ff"), properties(), v2());
+        assert!(OnchainMetadata::from_metadatum(&unit, label)
+            .unwrap()
+            .is_none());
+
+        // a byte policy and a text name match neither way
+        let unit = format!("{POLICY}{}", hex::encode("james"));
+        let label = cip25_label_keyed(policy_bytes(), text("james"), properties(), v2());
+        assert!(OnchainMetadata::from_metadatum(&unit, label)
+            .unwrap()
+            .is_none());
+
+        // the same text keys under version 1 are CIP-25 v1
+        let label = cip25_label(text("james"), properties(), None);
+        assert_eq!(
+            cip25_parts(&unit, label),
+            (expected, Some(OnchainMetadataStandard::Cip25v1))
+        );
+    }
+
+    /// A `version` that reads as neither 1 nor 2 gives no metadata, and a
+    /// falsy one reads as 1.
+    #[test]
+    fn cip25_metadata_with_an_unknown_version_is_none() {
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let unit = format!("{POLICY}{}", hex::encode("james"));
+        let properties = || {
+            Metadatum::Map(KeyValuePairs::Def(vec![
+                (text("name"), text("James")),
+                (text("image"), text("ipfs://james")),
+            ]))
+        };
+
+        for version in [
+            Metadatum::Int(3.into()),
+            text("3"),
+            text("2.5"),
+            text("two"),
+            text("0"),
+            Metadatum::Bytes(b"2".to_vec().into()),
+        ] {
+            let label = cip25_label(text("james"), properties(), Some(version.clone()));
+            assert!(
+                OnchainMetadata::from_metadatum(&unit, label)
+                    .unwrap()
+                    .is_none(),
+                "{version:?}"
+            );
+        }
+
+        for version in [Metadatum::Int(0.into()), text("")] {
+            let label = cip25_label(text("james"), properties(), Some(version));
+            assert_eq!(
+                cip25_parts(&unit, label).1,
+                Some(OnchainMetadataStandard::Cip25v1)
+            );
         }
     }
 
