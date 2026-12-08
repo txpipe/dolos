@@ -99,6 +99,12 @@ fn parse_account_key_param(address: &str, network: Network) -> Result<AccountKey
             stake_address.ok_or(Error::InvalidStakeAddress)?
         };
 
+    // An address of another network names the same credential, but it is not
+    // this node's account: answer it as malformed, as Blockfrost does.
+    if address.network() != network {
+        return Err(Error::InvalidStakeAddress);
+    }
+
     let account = AccountKey(dolos_cardano::pallas_extras::stake_address_to_cred(
         &address,
     ));
@@ -573,6 +579,100 @@ mod tests {
         assert_bad_request(encode_bech32("script", &[9u8; 32]));
         // An unknown prefix is not a credential and is not a valid address.
         assert_bad_request(encode_bech32("addr_vk", &[7u8; 32]));
+    }
+
+    #[test]
+    fn addresses_of_another_network_are_rejected() {
+        let payload = StakePayload::Stake(Hash::<28>::from([7u8; 28]));
+        let shelley = |network| {
+            pallas::ledger::addresses::ShelleyAddress::new(
+                network,
+                pallas::ledger::addresses::ShelleyPaymentPart::key_hash(Hash::from([3u8; 28])),
+                pallas::ledger::addresses::ShelleyDelegationPart::key_hash(Hash::from([7u8; 28])),
+            )
+            .to_bech32()
+            .expect("bech32")
+        };
+
+        for (own, other) in [
+            (Network::Testnet, Network::Mainnet),
+            (Network::Mainnet, Network::Testnet),
+        ] {
+            let foreign = StakeAddress::new(other, payload.clone())
+                .to_bech32()
+                .expect("bech32");
+            let result = parse_account_key_param(&foreign, own).err();
+            assert!(matches!(result, Some(Error::InvalidStakeAddress)));
+
+            let result = parse_account_key_param(&shelley(other), own).err();
+            assert!(matches!(result, Some(Error::InvalidStakeAddress)));
+
+            let native = StakeAddress::new(own, payload.clone())
+                .to_bech32()
+                .expect("bech32");
+            assert!(parse_account_key_param(&native, own).is_ok());
+            assert!(parse_account_key_param(&shelley(own), own).is_ok());
+        }
+    }
+
+    /// Every `/accounts/{stake_address}` route of a node answers 400 to the
+    /// stake address of the other network, though the credential is known.
+    #[tokio::test]
+    async fn every_account_route_rejects_another_networks_address() {
+        const ROUTES: &[&str] = &[
+            "",
+            "/registrations",
+            "/delegations",
+            "/addresses",
+            "/addresses/assets",
+            "/addresses/total",
+            "/utxos",
+            "/history",
+            "/rewards",
+            "/mirs",
+            "/withdrawals",
+            "/transactions",
+        ];
+        const BODY: &str = r#"{"status_code":400,"error":"Bad Request","message":"Invalid or malformed stake address format."}"#;
+
+        let testnet = TestApp::new();
+        let (mainnet_domain, mainnet_vectors) =
+            crate::test_support::TestDomainBuilder::new_with_synthetic_and_genesis(
+                SyntheticBlockConfig::default(),
+                |genesis| genesis.shelley.network_id = Some("Mainnet".to_string()),
+            )
+            .finish();
+        let mainnet = TestApp::from_domain(
+            mainnet_domain,
+            Some(mainnet_vectors),
+            None,
+            dolos_core::config::MinibfConfig::new("[::]:0".parse().expect("listen address")),
+        );
+
+        let Ok(Address::Stake(own)) = Address::from_bech32(&testnet.vectors().stake_address) else {
+            panic!("synthetic stake address");
+        };
+        assert_eq!(own.network(), Network::Testnet);
+        let on_mainnet = StakeAddress::new(Network::Mainnet, own.payload().clone())
+            .to_bech32()
+            .expect("bech32");
+
+        let (status, _) = testnet
+            .get_bytes(&format!("/accounts/{}", own.to_bech32().unwrap()))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        for (app, address) in [
+            (&testnet, &on_mainnet),
+            (&mainnet, &own.to_bech32().unwrap()),
+        ] {
+            for route in ROUTES {
+                let path = format!("/accounts/{address}{route}");
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+                assert_eq!(String::from_utf8_lossy(&bytes), BODY, "{path}");
+            }
+        }
     }
 
     fn proposal_return_accounts_block(

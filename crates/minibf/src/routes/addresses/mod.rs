@@ -13,7 +13,7 @@ use dolos_core::{BlockBody, BlockSlot, Domain, StateStore as _, Tag, TxoRef};
 use futures_util::{Stream, StreamExt};
 use itertools::Either;
 use pallas::ledger::{
-    addresses::{Address, ShelleyPaymentPart, StakePayload},
+    addresses::{Address, Network, ShelleyPaymentPart, StakePayload},
     traverse::{MultiEraOutput, MultiEraTx},
 };
 
@@ -82,7 +82,11 @@ enum ParsedAddress {
 /// - Payment credentials (addr_vkh*, script*) via bech32
 /// - Shelley/stake addresses via bech32
 /// - Byron addresses via base58
-fn parse_address(address: &str) -> Result<ParsedAddress, Error> {
+///
+/// A Shelley address of the other kind of network (mainnet against any
+/// testnet) is invalid, as on Blockfrost. Byron, stake and credential forms
+/// are not checked for network.
+fn parse_address(address: &str, network: Network) -> Result<ParsedAddress, Error> {
     // Payment credentials
     if address.starts_with("addr_vkh") || address.starts_with("script") {
         let (hrp, addr) = bech32::decode(address).map_err(|_| Error::InvalidAddress)?;
@@ -98,6 +102,10 @@ fn parse_address(address: &str) -> Result<ParsedAddress, Error> {
 
         return match addr {
             Address::Shelley(shelley) => {
+                if shelley.network().is_mainnet() != network.is_mainnet() {
+                    return Err(Error::InvalidAddress);
+                }
+
                 let stake_address = pallas_extras::shelley_address_to_stake_address(&shelley)
                     .map(|x| {
                         x.to_bech32()
@@ -187,7 +195,7 @@ fn blocks_for_address_stream<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    match parse_address(address)? {
+    match parse_address(address, domain.get_network_id()?)? {
         ParsedAddress::Payment { key, .. } => Ok((
             Box::pin(
                 domain
@@ -430,7 +438,7 @@ mod tests {
     #[test]
     fn test_parse_address_payment() {
         let addr = "addr_vkh1h7wl3l3w6heru0us8mdc3v3jlahq79w49cpypsuvgjhdwp5apep";
-        let parsed = parse_address(addr);
+        let parsed = parse_address(addr, Network::Mainnet);
         assert!(matches!(
             parsed,
             Ok(ParsedAddress::Payment {
@@ -443,21 +451,119 @@ mod tests {
     #[test]
     fn test_parse_address_shelley() {
         let addr = "addr1q9dhugez3ka82k2kgh7r2lg0j7aztr8uell46kydfwu3vk6n8w2cdu8mn2ha278q6q25a9rc6gmpfeekavuargcd32vsvxhl7e";
-        let parsed = parse_address(addr);
+        let parsed = parse_address(addr, Network::Mainnet);
         assert!(matches!(parsed, Ok(ParsedAddress::Shelley { .. })));
     }
 
     #[test]
     fn test_parse_address_byron() {
         let addr = "37btjrVyb4KDXBNC4haBVPCrro8AQPHwvCMp3RFhhSVWwfFmZ6wwzSK6JK1hY6wHNmtrpTf1kdbva8TCneM2YsiXT7mrzT21EacHnPpz5YyUdj64na";
-        let parsed = parse_address(addr);
+        let parsed = parse_address(addr, Network::Mainnet);
         assert!(matches!(parsed, Ok(ParsedAddress::Byron { .. })));
+    }
+
+    #[test]
+    fn test_parse_address_of_another_network() {
+        let mainnet = "addr1q9dhugez3ka82k2kgh7r2lg0j7aztr8uell46kydfwu3vk6n8w2cdu8mn2ha278q6q25a9rc6gmpfeekavuargcd32vsvxhl7e";
+        let Ok(Address::Shelley(shelley)) = Address::from_bech32(mainnet) else {
+            panic!("shelley address");
+        };
+        let testnet = pallas::ledger::addresses::ShelleyAddress::new(
+            Network::Testnet,
+            shelley.payment().clone(),
+            shelley.delegation().clone(),
+        )
+        .to_bech32()
+        .unwrap();
+
+        for (address, own, other) in [
+            (mainnet, Network::Mainnet, Network::Testnet),
+            (testnet.as_str(), Network::Testnet, Network::Mainnet),
+            (testnet.as_str(), Network::Other(2), Network::Mainnet),
+        ] {
+            assert!(matches!(
+                parse_address(address, own),
+                Ok(ParsedAddress::Shelley { .. })
+            ));
+            assert!(matches!(
+                parse_address(address, other),
+                Err(Error::InvalidAddress)
+            ));
+        }
+
+        let byron = "37btjrVyb4KDXBNC4haBVPCrro8AQPHwvCMp3RFhhSVWwfFmZ6wwzSK6JK1hY6wHNmtrpTf1kdbva8TCneM2YsiXT7mrzT21EacHnPpz5YyUdj64na";
+        assert!(matches!(
+            parse_address(byron, Network::Testnet),
+            Ok(ParsedAddress::Byron { .. })
+        ));
+    }
+
+    /// Every `/addresses/{address}` route answers 400 to a Shelley address
+    /// of the other kind of network, though its credential is on chain.
+    #[tokio::test]
+    async fn every_address_route_rejects_another_networks_address() {
+        use crate::test_support::{TestApp, TestDomainBuilder};
+        use dolos_testing::synthetic::SyntheticBlockConfig;
+        use pallas::ledger::addresses::ShelleyAddress;
+
+        const BODY: &str = r#"{"status_code":400,"error":"Bad Request","message":"Invalid address for this network or malformed address format."}"#;
+
+        let testnet = TestApp::new();
+        let (mainnet_domain, mainnet_vectors) = TestDomainBuilder::new_with_synthetic_and_genesis(
+            SyntheticBlockConfig::default(),
+            |genesis| genesis.shelley.network_id = Some("Mainnet".to_string()),
+        )
+        .finish();
+        let mainnet = TestApp::from_domain(
+            mainnet_domain,
+            Some(mainnet_vectors),
+            None,
+            dolos_core::config::MinibfConfig::new("[::]:0".parse().expect("listen address")),
+        );
+
+        let own = testnet.vectors().address.clone();
+        let Ok(Address::Shelley(shelley)) = Address::from_bech32(&own) else {
+            panic!("synthetic shelley address");
+        };
+        assert_eq!(shelley.network(), Network::Testnet);
+        let on_mainnet = ShelleyAddress::new(
+            Network::Mainnet,
+            shelley.payment().clone(),
+            shelley.delegation().clone(),
+        )
+        .to_bech32()
+        .expect("bech32");
+
+        let asset = testnet.vectors().asset_unit.clone();
+        let routes = [
+            String::new(),
+            "/extended".into(),
+            "/total".into(),
+            "/utxos".into(),
+            format!("/utxos/{asset}"),
+            "/transactions".into(),
+            "/txs".into(),
+        ];
+
+        for route in &routes {
+            let (status, _) = testnet.get_bytes(&format!("/addresses/{own}{route}")).await;
+            assert_eq!(status, StatusCode::OK, "{route}");
+        }
+
+        for (app, address) in [(&testnet, &on_mainnet), (&mainnet, &own)] {
+            for route in &routes {
+                let path = format!("/addresses/{address}{route}");
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+                assert_eq!(String::from_utf8_lossy(&bytes), BODY, "{path}");
+            }
+        }
     }
 
     #[test]
     fn test_parse_address_invalid() {
         let addr = "invalid_address";
-        let parsed = parse_address(addr);
+        let parsed = parse_address(addr, Network::Mainnet);
         assert!(matches!(parsed, Err(Error::InvalidAddress)));
     }
 }
