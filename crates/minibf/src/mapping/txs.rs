@@ -672,7 +672,7 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
             withdrawal_count: tx.withdrawals().collect::<Vec<_>>().len() as i32,
             mir_cert_count: count_certs!(tx, "alonzo", MoveInstantaneousRewardsCert) as i32,
             delegation_count: count_certs!(tx, StakeDelegation) as i32,
-            stake_cert_count: count_certs!(tx, StakeRegistration) as i32,
+            stake_cert_count: tx.certs().iter().filter_map(stake_cert).count() as i32,
             pool_update_count: count_certs!(tx, PoolRegistration) as i32,
             pool_retire_count: count_certs!(tx, PoolRetirement) as i32,
             asset_mint_or_burn_count: tx.mints().iter().flat_map(|x| x.assets()).count() as i32,
@@ -1367,63 +1367,37 @@ struct StakeCertModelBuilder {
 
 impl StakeCertModelBuilder {
     fn new(cert: MultiEraCert, cert_index: usize, network: Network) -> Option<Self> {
-        match cert {
-            MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-                AlonzoCert::StakeRegistration(stake_credential) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: true,
-                    cert_index,
-                    network,
-                }),
-                AlonzoCert::StakeDeregistration(stake_credential) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: false,
-                    cert_index,
-                    network,
-                }),
-                _ => None,
-            },
-            MultiEraCert::Conway(cow) => match cow.deref().deref() {
-                ConwayCert::StakeRegistration(stake_credential) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: true,
-                    cert_index,
-                    network,
-                }),
-                ConwayCert::StakeDeregistration(stake_credential) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: false,
-                    cert_index,
-                    network,
-                }),
-                ConwayCert::Reg(stake_credential, _) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: true,
-                    cert_index,
-                    network,
-                }),
-                ConwayCert::StakeRegDeleg(stake_credential, _, _) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: true,
-                    cert_index,
-                    network,
-                }),
-                ConwayCert::StakeVoteRegDeleg(stake_credential, _, _, _) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: true,
-                    cert_index,
-                    network,
-                }),
-                ConwayCert::UnReg(stake_credential, _) => Some(Self {
-                    stake_credential: stake_credential.clone(),
-                    is_registration: false,
-                    cert_index,
-                    network,
-                }),
-                _ => None,
-            },
+        let (stake_credential, is_registration) = stake_cert(&cert)?;
+
+        Some(Self {
+            stake_credential,
+            is_registration,
+            cert_index,
+            network,
+        })
+    }
+}
+
+/// The credential of a stake key registration or deregistration certificate,
+/// in any era's shape, and whether it registers. These are the certificates
+/// `/txs/{hash}/stakes` lists and `stake_cert_count` counts.
+fn stake_cert(cert: &MultiEraCert) -> Option<(StakeCredential, bool)> {
+    match cert {
+        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
+            AlonzoCert::StakeRegistration(cred) => Some((cred.clone(), true)),
+            AlonzoCert::StakeDeregistration(cred) => Some((cred.clone(), false)),
             _ => None,
-        }
+        },
+        MultiEraCert::Conway(cow) => match cow.deref().deref() {
+            ConwayCert::StakeRegistration(cred) => Some((cred.clone(), true)),
+            ConwayCert::StakeDeregistration(cred) => Some((cred.clone(), false)),
+            ConwayCert::Reg(cred, _) => Some((cred.clone(), true)),
+            ConwayCert::StakeRegDeleg(cred, _, _) => Some((cred.clone(), true)),
+            ConwayCert::StakeVoteRegDeleg(cred, _, _, _) => Some((cred.clone(), true)),
+            ConwayCert::UnReg(cred, _) => Some((cred.clone(), false)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
