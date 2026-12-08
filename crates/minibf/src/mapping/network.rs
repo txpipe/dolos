@@ -72,8 +72,24 @@ pub struct NetworkModelBuilder<'a> {
     /// The active epoch; its stored active stake is `stake.active`, as
     /// `/epochs/latest` reports it.
     pub active: EpochState,
+    /// The active epoch as read when the body is built, after the live
+    /// stake: its rolling stats carry `supply.circulating` to the tip.
+    pub current: EpochState,
     /// The live stake delegated to pools that are not retired.
     pub live_stake: u64,
+}
+
+/// The lovelace in the UTxO set plus the withdrawable reward balances at the
+/// tip: the epoch-start pots moved by the epoch's UTxO changes and
+/// withdrawals so far.
+fn circulating_supply(epoch: &EpochState) -> u64 {
+    let pots = &epoch.initial_pots;
+    let rolling = epoch.rolling.live().cloned().unwrap_or_default();
+
+    let utxos = (pots.utxos + rolling.produced_utxos).saturating_sub(rolling.consumed_utxos);
+    let rewards = pots.rewards.saturating_sub(rolling.withdrawals);
+
+    utxos + rewards
 }
 
 impl<'a> IntoModel<Network> for NetworkModelBuilder<'a> {
@@ -82,10 +98,9 @@ impl<'a> IntoModel<Network> for NetworkModelBuilder<'a> {
     fn into_model(self) -> Result<Network, StatusCode> {
         let max_supply = self.genesis.shelley.max_lovelace_supply.unwrap_or_default();
 
-        // TODO: Blockfrost's `total` is what Dolos calls circulating, and its
-        // `circulating` leaves the deposits out; check the discrepancy.
-        let total_supply = self.active.initial_pots.circulating();
-        let circulating = self.active.initial_pots.utxos + self.active.initial_pots.rewards;
+        // the supply not in the reserves at the epoch start
+        let total_supply = max_supply.saturating_sub(self.active.initial_pots.reserves);
+        let circulating = circulating_supply(&self.current);
 
         Ok(Network {
             supply: Box::new(NetworkSupply {
@@ -322,6 +337,7 @@ mod tests {
 
         let network = NetworkModelBuilder {
             genesis: &preview.genesis,
+            current: active.clone(),
             active,
             live_stake,
         }

@@ -15,18 +15,22 @@ use crate::{
 };
 
 /// The body for the active epoch: `stake.live` from the cached live stake,
-/// `stake.active` the epoch's own active stake.
+/// `stake.active` the epoch's own active stake, and `supply.circulating` from
+/// the epoch state read after the stake, at the tip.
 async fn network<D>(domain: &Facade<D>) -> Result<Network, StatusCode>
 where
     Option<EpochState>: From<D::Entity>,
     D: Domain + Clone + Send + Sync + 'static,
 {
     let (active, stake) = live_stake::load(domain).await?;
+    let current = dolos_cardano::load_epoch::<D>(domain.state())
+        .map_err(crate::log_and_500("failed to read the active epoch"))?;
     let genesis = domain.genesis();
 
     NetworkModelBuilder {
         genesis: &genesis,
         active,
+        current,
         live_stake: stake.active_pools_stake(),
     }
     .into_model()
@@ -103,6 +107,7 @@ mod tests {
         let network = NetworkModelBuilder {
             genesis: &facade.genesis(),
             active: active_epoch(app),
+            current: active_epoch(app),
             live_stake: delegated_live_stake(app),
         }
         .into_model()
@@ -406,5 +411,178 @@ mod tests {
         }
 
         assert_eq!(account_scans(&app) - scans, 1);
+    }
+
+    /// The lovelace in the UTxO set, by a scan of it.
+    fn scanned_utxos(app: &TestApp) -> u64 {
+        use pallas::ledger::traverse::{Era, MultiEraOutput};
+
+        app.facade()
+            .state()
+            .iter_utxos()
+            .unwrap()
+            .map(|entry| {
+                let (_, value) = entry.unwrap();
+                let era = Era::try_from(value.era()).unwrap();
+                MultiEraOutput::decode(era, value.cbor())
+                    .unwrap()
+                    .value()
+                    .coin()
+            })
+            .sum()
+    }
+
+    /// Every account's withdrawable reward balance, by a scan of them.
+    fn scanned_rewards(app: &TestApp) -> u64 {
+        app.facade()
+            .state()
+            .iter_entities_typed::<AccountState>(None)
+            .unwrap()
+            .map(|row| row.unwrap().1)
+            .filter_map(|account| account.stake.live().map(|stake| stake.withdrawable()))
+            .sum()
+    }
+
+    fn scanned_supply(app: &TestApp) -> u64 {
+        scanned_utxos(app) + scanned_rewards(app)
+    }
+
+    fn supply(network: &Network) -> (u64, u64) {
+        (
+            network.supply.circulating.parse().unwrap(),
+            network.supply.total.parse().unwrap(),
+        )
+    }
+
+    /// Credits `amount` to every registered account's reward balance, and
+    /// rebases the epoch's pots so that they hold what the UTxO set and the
+    /// reward balances hold. The synthetic genesis pots leave out the seed
+    /// UTxOs, and its withdrawals would otherwise draw on empty balances.
+    fn fund_rewards_and_rebase_pots(app: &TestApp, amount: u64) {
+        let facade = app.facade();
+        let writer = facade.state().start_writer().unwrap();
+
+        let accounts: Vec<_> = facade
+            .state()
+            .iter_entities_typed::<AccountState>(None)
+            .unwrap()
+            .map(|row| row.unwrap().1)
+            .filter(|account| account.is_registered())
+            .collect();
+        assert!(!accounts.is_empty(), "the first block registers accounts");
+
+        for mut account in accounts {
+            account.stake.unwrap_live_mut().rewards_sum += amount;
+            writer
+                .write_entity_typed(&AccountKey::from(&account.credential), &account)
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let mut epoch = active_epoch(app);
+        let rolling = epoch.rolling.live().cloned().unwrap_or_default();
+        epoch.initial_pots.utxos =
+            scanned_utxos(app) + rolling.consumed_utxos - rolling.produced_utxos;
+        epoch.initial_pots.rewards = scanned_rewards(app) + rolling.withdrawals;
+        write_epoch(app, &epoch);
+    }
+
+    /// Over blocks that pay fees, take stake and DRep deposits and withdraw
+    /// rewards, each tx spending a seed of `seed_amount` into an output of
+    /// `lovelace`, `circulating` follows the UTxO set and the reward balances
+    /// block by block and back through a rollback, and `total` holds still.
+    async fn circulating_follows_the_tip(seed_amount: u64, lovelace: u64) {
+        use dolos_core::{config::MinibfConfig, sync::SyncExt as _, ChainPoint};
+        use dolos_testing::{
+            synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
+            toy_domain::ToyDomain,
+        };
+        use pallas::ledger::traverse::MultiEraBlock;
+
+        let genesis = Arc::new(dolos_cardano::include::preview::load());
+        let cfg = SyntheticBlockConfig {
+            block_count: 5,
+            txs_per_block: 3,
+            slot: PREVIEW_EPOCH_2_START,
+            seed_amount,
+            lovelace,
+            ..Default::default()
+        };
+        let (blocks, vectors, chain_config) = build_synthetic_blocks(cfg);
+        let domain = ToyDomain::new_with_genesis_and_config(genesis, chain_config, None, None);
+        let minibf = MinibfConfig::new("[::]:0".parse().unwrap());
+        let app = TestApp::from_domain(domain, Some(vectors), None, minibf);
+        let facade = app.facade();
+
+        let points: Vec<_> = blocks
+            .iter()
+            .map(|raw| {
+                let block = MultiEraBlock::decode(raw).unwrap();
+                ChainPoint::Specific(block.slot(), block.hash())
+            })
+            .collect();
+
+        facade.inner.roll_forward(blocks[0].clone()).unwrap();
+        fund_rewards_and_rebase_pots(&app, 100_000_000);
+
+        let (circulating, total) = supply(&get_ok(&app, "/network").await);
+        assert_eq!(circulating, scanned_supply(&app));
+
+        let mut seen = vec![circulating];
+        for raw in &blocks[1..] {
+            facade.inner.roll_forward(raw.clone()).unwrap();
+
+            let network: Network = get_ok(&app, "/network").await;
+            assert_eq!(supply(&network), (scanned_supply(&app), total));
+            seen.push(scanned_supply(&app));
+        }
+
+        let rolling = active_epoch(&app).rolling.live().cloned().unwrap();
+        assert!(rolling.gathered_fees > 0, "the blocks pay fees");
+        assert!(rolling.withdrawals > 0, "the blocks withdraw rewards");
+        assert!(rolling.new_accounts > 0, "the blocks take stake deposits");
+        assert!(rolling.drep_deposits > 0, "the blocks take DRep deposits");
+        assert_ne!(
+            rolling.produced_utxos, rolling.consumed_utxos,
+            "the blocks move the UTxO set"
+        );
+        assert_ne!(seen.first(), seen.last(), "the blocks move the supply");
+
+        facade.inner.rollback(&points[2]).unwrap();
+
+        let network: Network = get_ok(&app, "/network").await;
+        assert_eq!(supply(&network), (scanned_supply(&app), total));
+        assert_eq!(scanned_supply(&app), seen[2]);
+    }
+
+    /// Each tx's output is less than its input, as when it pays a fee and
+    /// deposits: the blocks take lovelace out of the UTxO set.
+    #[tokio::test]
+    async fn circulating_follows_blocks_that_take_from_the_utxo_set() {
+        let min = dolos_testing::MIN_UTXO_AMOUNT;
+        circulating_follows_the_tip(min + 2_001_007, min).await;
+    }
+
+    /// Each tx's output is more than its input, as when it pays a withdrawal
+    /// out: the blocks add lovelace to the UTxO set.
+    #[tokio::test]
+    async fn circulating_follows_blocks_that_add_to_the_utxo_set() {
+        let min = dolos_testing::MIN_UTXO_AMOUNT;
+        circulating_follows_the_tip(min, min + 1_000_000).await;
+    }
+
+    /// The first slot of preview's epoch 2, where the synthetic chain starts.
+    const PREVIEW_EPOCH_2_START: u64 = 172_800;
+
+    #[test]
+    fn total_and_reserves_add_up_to_the_maximum_supply() {
+        let app = TestApp::new();
+        let network: Network = serde_json::from_slice(&scanned_body(&app)).unwrap();
+
+        let max: u64 = network.supply.max.parse().unwrap();
+        let total: u64 = network.supply.total.parse().unwrap();
+        let reserves: u64 = network.supply.reserves.parse().unwrap();
+
+        assert_eq!(total + reserves, max);
     }
 }
