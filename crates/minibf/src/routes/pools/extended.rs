@@ -20,7 +20,10 @@ use itertools::Itertools;
 use crate::{
     error::Error,
     live_stake, log_and_500,
-    mapping::{bech32_pool, pools::build_pool_extended_metadata, rational_to_f64},
+    mapping::{
+        bech32_pool,
+        pools::{build_pool_extended_metadata, margin_f64},
+    },
     offchain::{
         fetch_listed_pool_metadata, pool_metadata_at_hand, settle_within, PoolMetadataLoad,
         MAX_CONCURRENT_POOL_FETCHES,
@@ -184,7 +187,7 @@ where
                 .unwrap_or_default(),
             margin_cost: params
                 .as_ref()
-                .map(|x| rational_to_f64::<6>(&x.margin))
+                .map(|x| margin_f64(x.margin.numerator, x.margin.denominator))
                 .unwrap_or_default(),
             fixed_cost: params
                 .as_ref()
