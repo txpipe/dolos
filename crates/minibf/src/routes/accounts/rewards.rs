@@ -746,7 +746,7 @@ mod tests {
         (
             r#type.to_string(),
             amount.to_string(),
-            mapping::bech32_pool(&PoolHash::from(pool)).expect("pool bech32"),
+            mapping::bech32_pool(PoolHash::from(pool)).expect("pool bech32"),
         )
     }
 
