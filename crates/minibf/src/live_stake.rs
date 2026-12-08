@@ -1,6 +1,6 @@
 //! The live stake of every pool and of the pools that are not retired, from
-//! one scan of every account and pool, cached per epoch for `/network`, `/pools/{pool_id}` and
-//! `/pools/extended`.
+//! one scan of every account and pool, cached per epoch for `/network`,
+//! `/pools/{pool_id}` and `/pools/extended`.
 
 use std::{
     collections::{BTreeMap, HashSet},
