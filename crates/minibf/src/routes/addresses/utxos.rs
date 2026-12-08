@@ -24,7 +24,7 @@ where
 {
     let pagination = Pagination::try_from(params)?;
 
-    let tag = address_tag(&parse_address(&address)?);
+    let tag = address_tag(&parse_address(&address, domain.get_network_id()?)?);
 
     let utxos = crate::utxos::load_tag_page(&domain, &tag, &pagination).await?;
 
