@@ -8,7 +8,7 @@ use serde_json::Value as JsonValue;
 const CIP25_REQUIRED_KEYS: &[&str] = &["name", "image"];
 const CIP25_STRING_KEYS: &[&str] = &["name", "mediaType"];
 const CIP25_STRING_OR_STRING_ARRAY_KEYS: &[&str] = &["image", "description"];
-const CIP25_FILES_REQUIRED_KEYS: &[&str] = &["name", "mediaType", "src"];
+const CIP25_FILES_REQUIRED_KEYS: &[&str] = &["mediaType", "src"];
 const CIP25_FILES_STRING_KEYS: &[&str] = &["name", "mediaType"];
 const CIP25_FILES_STRING_OR_STRING_ARRAY_KEYS: &[&str] = &["src"];
 const CIP25_METADATA_LABEL: u64 = 721;
@@ -178,4 +178,93 @@ fn cip25_files_are_valid(value: &JsonValue, allow_array: bool) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn metadata_with_files(files: JsonValue) -> HashMap<String, JsonValue> {
+        let mut metadata = HashMap::new();
+        metadata.insert("name".to_string(), json!("Token"));
+        metadata.insert("image".to_string(), json!("ipfs://image"));
+        metadata.insert("files".to_string(), files);
+        metadata
+    }
+
+    #[test]
+    fn file_without_name_is_valid() {
+        let metadata =
+            metadata_with_files(json!([{ "mediaType": "image/png", "src": "ipfs://src" }]));
+
+        assert!(cip25_metadata_is_valid(&metadata, Cip25MetadataVersion::V1));
+        assert!(cip25_metadata_is_valid(&metadata, Cip25MetadataVersion::V2));
+    }
+
+    #[test]
+    fn file_with_name_is_valid() {
+        let metadata = metadata_with_files(
+            json!([{ "name": "f", "mediaType": "image/png", "src": "ipfs://src" }]),
+        );
+
+        assert!(cip25_metadata_is_valid(&metadata, Cip25MetadataVersion::V1));
+        assert!(cip25_metadata_is_valid(&metadata, Cip25MetadataVersion::V2));
+    }
+
+    #[test]
+    fn file_with_non_string_name_is_invalid() {
+        let metadata = metadata_with_files(
+            json!([{ "name": 1, "mediaType": "image/png", "src": "ipfs://src" }]),
+        );
+
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V1
+        ));
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V2
+        ));
+    }
+
+    #[test]
+    fn file_without_src_is_invalid() {
+        let metadata = metadata_with_files(json!([{ "name": "f", "mediaType": "image/png" }]));
+
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V1
+        ));
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V2
+        ));
+    }
+
+    #[test]
+    fn file_without_media_type_is_invalid() {
+        let metadata = metadata_with_files(json!([{ "name": "f", "src": "ipfs://src" }]));
+
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V1
+        ));
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V2
+        ));
+    }
+
+    #[test]
+    fn file_src_array_is_v2_only() {
+        let metadata =
+            metadata_with_files(json!([{ "mediaType": "image/png", "src": ["ipfs://", "src"] }]));
+
+        assert!(!cip25_metadata_is_valid(
+            &metadata,
+            Cip25MetadataVersion::V1
+        ));
+        assert!(cip25_metadata_is_valid(&metadata, Cip25MetadataVersion::V2));
+    }
 }
