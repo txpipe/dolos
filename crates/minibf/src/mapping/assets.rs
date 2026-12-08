@@ -1276,6 +1276,73 @@ mod tests {
         );
     }
 
+    /// In a version 2 label with several byte-keyed policies and assets, each
+    /// asset gets its own entry; a byte entry wins over a text entry for the
+    /// same asset, and an invalid byte entry keeps its metadata with no
+    /// standard.
+    #[test]
+    fn cip25_v2_byte_keys_select_the_asset_entry() {
+        let text = |x: &str| Metadatum::Text(x.to_string());
+        let bytes = |x: &[u8]| Metadatum::Bytes(x.to_vec().into());
+        let map = |pairs: Vec<(Metadatum, Metadatum)>| Metadatum::Map(KeyValuePairs::Def(pairs));
+        let entry = |name: &str| {
+            map(vec![
+                (text("name"), text(name)),
+                (text("image"), text("ipfs://x")),
+            ])
+        };
+        let other = "ab".repeat(28);
+
+        let label = map(vec![
+            (
+                policy_bytes(),
+                map(vec![
+                    (bytes(b"alice"), entry("Alice")),
+                    (bytes(b"bob"), entry("Bob")),
+                    (bytes(b"carol"), map(vec![(text("name"), text("Carol"))])),
+                ]),
+            ),
+            (
+                bytes(&hex::decode(&other).unwrap()),
+                map(vec![(bytes(b"alice"), entry("Other Alice"))]),
+            ),
+            (
+                text(POLICY),
+                map(vec![(text("alice"), entry("Text Alice"))]),
+            ),
+            (text("version"), Metadatum::Int(2.into())),
+        ]);
+
+        let unit = |policy: &str, name: &str| format!("{policy}{}", hex::encode(name));
+        let v2 = Some(OnchainMetadataStandard::Cip25v2);
+
+        for (unit, name, standard) in [
+            (unit(POLICY, "alice"), "Alice", v2),
+            (unit(POLICY, "bob"), "Bob", v2),
+            (unit(&other, "alice"), "Other Alice", v2),
+        ] {
+            assert_eq!(
+                cip25_parts(&unit, label.clone()),
+                (
+                    serde_json::json!({"name": name, "image": "ipfs://x"}),
+                    standard
+                ),
+                "{unit}"
+            );
+        }
+
+        assert_eq!(
+            cip25_parts(&unit(POLICY, "carol"), label.clone()),
+            (serde_json::json!({"name": "Carol"}), None)
+        );
+
+        assert!(
+            OnchainMetadata::from_metadatum(&unit(POLICY, "dave"), label)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     /// A `version` that reads as neither 1 nor 2 gives no metadata, and a
     /// falsy one reads as 1.
     #[test]
