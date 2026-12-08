@@ -45,6 +45,46 @@ mod tests {
         let _: Vec<TxContentStakeAddrInner> = get_ok(&app, &path).await;
     }
 
+    /// `stake_cert_count` counts every certificate `/stakes` lists,
+    /// deregistrations included, in the pre-Conway and the Conway shapes.
+    #[tokio::test]
+    async fn txs_stake_cert_count_matches_stakes_rows() {
+        use blockfrost_openapi::models::tx_content::TxContent;
+        use dolos_testing::synthetic::SyntheticBlockConfig;
+        use pallas::ledger::primitives::{conway::Certificate, StakeCredential};
+
+        let key = StakeCredential::AddrKeyhash([0x6a; 28].into());
+        let conway = StakeCredential::AddrKeyhash([0x6b; 28].into());
+
+        let app = TestApp::new_with_cfg(SyntheticBlockConfig {
+            block_count: 2,
+            plain_txs: true,
+            extra_certs_by_block: vec![
+                vec![vec![
+                    Certificate::StakeRegistration(key.clone()),
+                    Certificate::StakeDeregistration(key),
+                ]],
+                vec![vec![
+                    Certificate::Reg(conway.clone(), 2_000_000),
+                    Certificate::UnReg(conway, 2_000_000),
+                ]],
+            ],
+            ..Default::default()
+        });
+
+        for block in 0..2 {
+            let tx = app.vectors().blocks[block].tx_hashes[0].clone();
+
+            let content: TxContent = get_ok(&app, &format!("/txs/{tx}")).await;
+            let stakes: Vec<TxContentStakeAddrInner> =
+                get_ok(&app, &format!("/txs/{tx}/stakes")).await;
+
+            let registrations: Vec<bool> = stakes.iter().map(|x| x.registration).collect();
+            assert_eq!(registrations, [true, false], "block {block}");
+            assert_eq!(content.stake_cert_count, 2, "block {block}");
+        }
+    }
+
     #[tokio::test]
     async fn txs_by_hash_stakes_bad_request() {
         let app = TestApp::new();
