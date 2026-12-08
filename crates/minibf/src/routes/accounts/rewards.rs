@@ -6,7 +6,7 @@ use axum::{
 use blockfrost_openapi::models::account_reward_content_inner::AccountRewardContentInner;
 use dolos_cardano::{
     model::{AccountState, ProposalState},
-    AccountEpochLog, AccountKey, ChainSummary, PoolHash,
+    AccountEpochLog, AccountKey, ChainSummary, PendingRewardState, PoolHash,
 };
 use dolos_core::{ArchiveStore as _, Domain};
 use pallas::ledger::primitives::Epoch;
@@ -26,7 +26,9 @@ use super::{account_exists, parse_account_key_param};
 /// contains the deposit refunds from the row two epochs before this epoch.
 ///
 /// Each `leader_rewards` item becomes a separate entry. This preserves all
-/// leader rewards when one account operates more than one pool.
+/// leader rewards when one account operates more than one pool. A zero leader
+/// reward is listed, as the ledger keeps one for every block-producing pool; a
+/// zero member reward is not.
 fn reward_entries(
     epoch: Epoch,
     stake: Option<&AccountEpochLog>,
@@ -52,9 +54,7 @@ fn reward_entries(
 
     if let Some(stake) = stake {
         for (pool, amount) in &stake.leader_rewards {
-            if *amount > 0 {
-                out.push(entry(epoch, pool, *amount, Type::Leader)?);
-            }
+            out.push(entry(epoch, pool, *amount, Type::Leader)?);
         }
 
         if let (Some(pool), Some(amount)) = (stake.pool_id.as_ref(), stake.member_reward) {
@@ -75,16 +75,78 @@ fn reward_entries(
     Ok(out)
 }
 
+/// Rewards the reward update has calculated and the next boundary has not yet
+/// applied, with the epoch they were earned in.
+struct PendingRewards {
+    earned_epoch: Epoch,
+    reward: PendingRewardState,
+}
+
+/// Read the account's pending rewards, if the active epoch has a complete
+/// reward update and no boundary pass is under way.
+///
+/// The rewards were earned in the epoch before the active one. While any of
+/// the sync cursors is set the pending set is partial, so nothing is read.
+fn pending_rewards<D>(
+    domain: &Facade<D>,
+    account: &AccountKey,
+) -> Result<Option<PendingRewards>, StatusCode>
+where
+    D: Domain + Clone + Send + Sync + 'static,
+{
+    let epoch = dolos_cardano::load_epoch::<D>(domain.state())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if epoch.rupd_progress.is_some() || epoch.ewrap_progress.is_some() || epoch.ewrap_finalized {
+        return Ok(None);
+    }
+
+    let Some(earned_epoch) = epoch.number.checked_sub(1) else {
+        return Ok(None);
+    };
+
+    let reward = domain.read_cardano_entity::<PendingRewardState>(account)?;
+
+    Ok(reward.map(|reward| PendingRewards {
+        earned_epoch,
+        reward,
+    }))
+}
+
+/// The stake row of `pending`'s epoch with the pending reward legs, unless the
+/// row already carries legs of its own. At most one member reward is taken,
+/// as the boundary does.
+fn merge_pending(stake: Option<AccountEpochLog>, pending: &PendingRewards) -> AccountEpochLog {
+    let mut row = stake.unwrap_or_default();
+
+    if !row.leader_rewards.is_empty() || row.member_reward.is_some() {
+        return row;
+    }
+
+    row.leader_rewards = pending.reward.as_leader.clone();
+
+    if let Some((pool, amount)) = pending.reward.as_delegator.first() {
+        row.pool_id = Some(*pool);
+        row.member_reward = Some(*amount);
+    }
+
+    row.sort();
+    row
+}
+
 /// Read the two archive rows behind one reward epoch and build its entries.
 ///
 /// Blockfrost reports the reward epoch as `earned_epoch`, as db-sync does.
 /// Row `e` holds the leader and member rewards for epoch `e`; row `e - 2`
-/// holds the refunds that become spendable in epoch `e`.
+/// holds the refunds that become spendable in epoch `e`. Row `e` gets its
+/// reward legs only at the boundary after they are calculated, so for the
+/// epoch of `pending` they come from state until then.
 fn epoch_reward_entries<D>(
     domain: &Facade<D>,
     summary: &ChainSummary,
     account: &AccountKey,
     reward_epoch: Epoch,
+    pending: Option<&PendingRewards>,
 ) -> Result<Vec<AccountRewardContentInner>, StatusCode>
 where
     D: Domain + Clone + Send + Sync + 'static,
@@ -113,6 +175,13 @@ where
             .read_log_typed::<AccountEpochLog>(stake_slot, account)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         (stake, None)
+    };
+
+    let stake = match pending {
+        Some(pending) if pending.earned_epoch == reward_epoch => {
+            Some(merge_pending(stake, pending))
+        }
+        _ => stake,
     };
 
     reward_entries(reward_epoch, stake.as_ref(), refund.as_ref())
@@ -144,6 +213,7 @@ where
     let (epoch, _) = summary.slot_epoch(tip);
 
     let account = &account_key.account;
+    let pending = pending_rewards(&domain, account)?;
     let mut items = Vec::new();
     let mut skipped = 0;
     let skip = pagination.skip();
@@ -154,7 +224,9 @@ where
             Order::Desc => epoch - i,
         };
 
-        for item in epoch_reward_entries(&domain, &summary, account, reward_epoch)? {
+        for item in
+            epoch_reward_entries(&domain, &summary, account, reward_epoch, pending.as_ref())?
+        {
             if skipped < skip {
                 skipped += 1;
                 continue;
@@ -392,6 +464,261 @@ mod tests {
                 "desc count={count}"
             );
         }
+    }
+
+    const MEMBER_POOL: [u8; 28] = [1u8; 28];
+    const LEADER_POOL: [u8; 28] = [2u8; 28];
+
+    fn fixture_account(app: &TestApp) -> AccountKey {
+        parse_account_key_param(&app.vectors().stake_address, Network::Testnet)
+            .expect("invalid fixture stake address")
+            .account
+    }
+
+    fn write_row(app: &TestApp, epoch: Epoch, log: &AccountEpochLog) {
+        let facade = app.facade();
+        let summary =
+            dolos_cardano::eras::load_era_summary::<dolos_testing::faults::FaultyToyDomain>(
+                facade.state(),
+            )
+            .expect("era summary");
+        let writer = facade.archive().start_writer().expect("archive writer");
+        writer
+            .write_log_typed(summary.epoch_start(epoch), &fixture_account(app), log)
+            .expect("reward log write failed");
+        writer.commit().expect("reward log commit failed");
+    }
+
+    /// Writes the account's pending reward, as the reward update does.
+    fn write_pending(
+        app: &TestApp,
+        as_leader: Vec<(PoolHash, u64)>,
+        as_delegator: Vec<(PoolHash, u64)>,
+    ) {
+        use dolos_core::StateWriter as _;
+
+        let facade = app.facade();
+        let account = fixture_account(app);
+        let credential = facade
+            .read_cardano_entity::<AccountState>(&account)
+            .expect("account read failed")
+            .expect("missing fixture account")
+            .credential;
+        let pending = PendingRewardState {
+            credential,
+            is_spendable: true,
+            as_leader,
+            as_delegator,
+        };
+
+        let writer = facade.state().start_writer().expect("state writer");
+        writer
+            .write_entity_typed(&account, &pending)
+            .expect("pending reward write failed");
+        writer.commit().expect("state commit");
+    }
+
+    fn pending_legs(app: &TestApp, leader: u64, member: u64) {
+        write_pending(
+            app,
+            vec![(PoolHash::from(LEADER_POOL), leader)],
+            vec![(PoolHash::from(MEMBER_POOL), member)],
+        );
+    }
+
+    /// A member reward in every epoch before `tip - 1`; rows `tip - 1` and
+    /// `tip` hold the stake leg alone, as they do before their boundaries.
+    fn pending_app() -> TestApp {
+        let cfg = SyntheticBlockConfig {
+            block_count: 5,
+            txs_per_block: 3,
+            ..Default::default()
+        };
+        let app = TestApp::new_with_cfg_and_setup(cfg, |_, _| {});
+
+        let tip_epoch = app.tip_epoch();
+        assert!(tip_epoch >= 2, "fixture tip before epoch 2");
+
+        // The synthetic chain runs no boundary: open the tip's epoch as ESTART
+        // would, with every sync cursor clear.
+        let mut state = crate::test_support::active_epoch(&app).without_sync_cursors();
+        state.number = tip_epoch;
+        crate::test_support::write_epoch(&app, &state);
+
+        for epoch in 0..=tip_epoch {
+            let log = AccountEpochLog {
+                active_stake: Some(10_000),
+                pool_id: Some(PoolHash::from(MEMBER_POOL)),
+                member_reward: (epoch + 1 < tip_epoch).then_some(1_000 + epoch),
+                ..Default::default()
+            };
+            write_row(&app, epoch, &log);
+        }
+
+        app
+    }
+
+    fn entries(items: &[serde_json::Value]) -> Vec<(u64, String, String)> {
+        items
+            .iter()
+            .map(|item| {
+                (
+                    item["epoch"].as_u64().expect("epoch"),
+                    item["type"].as_str().expect("type").to_string(),
+                    item["amount"].as_str().expect("amount").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn of_epoch(items: &[serde_json::Value], epoch: u64) -> Vec<(u64, String, String)> {
+        entries(items)
+            .into_iter()
+            .filter(|(e, _, _)| *e == epoch)
+            .collect()
+    }
+
+    fn entry_of(epoch: u64, r#type: &str, amount: &str) -> (u64, String, String) {
+        (epoch, r#type.to_string(), amount.to_string())
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_lists_pending_rewards_as_the_previous_epoch() {
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        pending_legs(&app, 3_000, 4_000);
+
+        let mut expected_asc: Vec<_> = (0..earned)
+            .map(|e| entry_of(e, "member", &(1_000 + e).to_string()))
+            .collect();
+        expected_asc.push(entry_of(earned, "leader", "3000"));
+        expected_asc.push(entry_of(earned, "member", "4000"));
+
+        let mut expected_desc = Vec::new();
+        for epoch in (0..=earned).rev() {
+            expected_desc.extend(expected_asc.iter().filter(|(e, _, _)| *e == epoch).cloned());
+        }
+
+        let asc = fetch_rewards(&app, "count=100").await;
+        assert_eq!(entries(&asc), expected_asc);
+
+        let desc = fetch_rewards(&app, "order=desc&count=100").await;
+        assert_eq!(entries(&desc), expected_desc);
+
+        let first = fetch_rewards(&app, "order=desc&count=3").await;
+        assert_eq!(entries(&first), expected_desc[..3]);
+
+        // Counts 1 and 3 split the pending epoch across a page boundary.
+        for count in 1..=3 {
+            assert_eq!(
+                fetch_paged(&app, "asc", count).await,
+                asc,
+                "asc count={count}"
+            );
+            assert_eq!(
+                fetch_paged(&app, "desc", count).await,
+                desc,
+                "desc count={count}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_lists_the_row_legs_once_after_the_boundary() {
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        pending_legs(&app, 3_000, 4_000);
+        write_row(
+            &app,
+            earned,
+            &AccountEpochLog {
+                active_stake: Some(10_000),
+                pool_id: Some(PoolHash::from(MEMBER_POOL)),
+                member_reward: Some(6_000),
+                leader_rewards: vec![(PoolHash::from(LEADER_POOL), 5_000)],
+                ..Default::default()
+            },
+        );
+
+        let items = fetch_rewards(&app, "count=100").await;
+        assert_eq!(
+            of_epoch(&items, earned),
+            vec![
+                entry_of(earned, "leader", "5000"),
+                entry_of(earned, "member", "6000"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_merges_nothing_while_a_boundary_pass_runs() {
+        use dolos_cardano::model::ShardProgress;
+
+        let progress = ShardProgress {
+            committed: 1,
+            total: 16,
+        };
+
+        for name in ["rupd_progress", "ewrap_progress", "ewrap_finalized"] {
+            let app = pending_app();
+            let earned = app.tip_epoch() - 1;
+            pending_legs(&app, 3_000, 4_000);
+            let mut state = crate::test_support::active_epoch(&app);
+            match name {
+                "rupd_progress" => state.rupd_progress = Some(progress.clone()),
+                "ewrap_progress" => state.ewrap_progress = Some(progress.clone()),
+                _ => state.ewrap_finalized = true,
+            }
+            crate::test_support::write_epoch(&app, &state);
+
+            let items = fetch_rewards(&app, "count=100").await;
+            assert_eq!(of_epoch(&items, earned), vec![], "{name}");
+            assert_eq!(items.len() as u64, earned, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_lists_zero_leader_rewards_only() {
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        write_row(
+            &app,
+            1,
+            &AccountEpochLog {
+                active_stake: Some(10_000),
+                pool_id: Some(PoolHash::from(MEMBER_POOL)),
+                member_reward: Some(0),
+                leader_rewards: vec![(PoolHash::from(LEADER_POOL), 0)],
+                ..Default::default()
+            },
+        );
+        pending_legs(&app, 0, 0);
+
+        let items = fetch_rewards(&app, "count=100").await;
+        assert_eq!(of_epoch(&items, 1), vec![entry_of(1, "leader", "0")]);
+        assert_eq!(
+            of_epoch(&items, earned),
+            vec![entry_of(earned, "leader", "0")]
+        );
+    }
+
+    async fn fetch_account(app: &TestApp) -> serde_json::Value {
+        let path = format!("/accounts/{}", app.vectors().stake_address);
+        let (status, bytes) = app.get_bytes(&path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        serde_json::from_slice(&bytes).expect("failed to parse account")
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_does_not_count_pending_rewards() {
+        let plain = pending_app();
+        let pending = pending_app();
+        pending_legs(&pending, 3_000, 4_000);
+
+        let before = fetch_account(&plain).await;
+        let after = fetch_account(&pending).await;
+        assert_eq!(after["rewards_sum"], before["rewards_sum"]);
+        assert_eq!(after["withdrawable_amount"], before["withdrawable_amount"]);
     }
 
     #[tokio::test]
