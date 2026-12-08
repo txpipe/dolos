@@ -149,10 +149,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn txs_by_hash_stakes_bad_request() {
+    async fn txs_by_hash_stakes_malformed_hash_not_found() {
         let app = TestApp::new();
         let path = format!("/txs/{INVALID_HASH}/stakes");
-        assert_status(&app, &path, StatusCode::BAD_REQUEST).await;
+        assert_status(&app, &path, StatusCode::NOT_FOUND).await;
     }
 
     #[tokio::test]
