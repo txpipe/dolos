@@ -22,8 +22,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::blocks::testing::assert_status;
-    use crate::test_support::{TestApp, TestFault};
+    use crate::test_support::{internal_error_body, TestApp, TestFault};
     use axum::http::StatusCode;
 
     #[tokio::test]
@@ -44,6 +43,10 @@ mod tests {
     #[tokio::test]
     async fn blocks_latest_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::ArchiveStoreError));
-        assert_status(&app, "/blocks/latest", StatusCode::INTERNAL_SERVER_ERROR).await;
+        let body = app
+            .get_error_body("/blocks/latest", StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+
+        assert_eq!(body, internal_error_body());
     }
 }

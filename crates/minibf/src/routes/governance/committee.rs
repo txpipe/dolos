@@ -103,7 +103,7 @@ mod tests {
     use crate::{
         mapping::{bech32_committee_cold, bech32_committee_hot},
         routes::governance::testing::*,
-        test_support::{TestApp, TestFault},
+        test_support::{internal_error_body, not_found_body, TestApp, TestFault},
     };
     use blockfrost_openapi::models::committee_members_inner::Status;
     use dolos_cardano::model::gov::CommitteeAuthorization;
@@ -490,17 +490,20 @@ mod tests {
                 seed_gov(domain, GovState::default());
             });
 
-        assert_status(&app, "/governance/committee", StatusCode::NOT_FOUND).await;
+        let body = app
+            .get_error_body("/governance/committee", StatusCode::NOT_FOUND)
+            .await;
+
+        assert_eq!(body, not_found_body());
     }
 
     #[tokio::test]
     async fn governance_committee_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
-        assert_status(
-            &app,
-            "/governance/committee",
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-        .await;
+        let body = app
+            .get_error_body("/governance/committee", StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+
+        assert_eq!(body, internal_error_body());
     }
 }

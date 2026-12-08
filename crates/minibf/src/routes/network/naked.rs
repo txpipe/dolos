@@ -63,8 +63,8 @@ mod tests {
     use crate::live_stake::{cache_key, CACHE};
     use crate::routes::network::testing::*;
     use crate::test_support::{
-        active_epoch, cross_into_next_epoch, replicate_accounts_and_pools, write_epoch, TestApp,
-        TestFault,
+        active_epoch, cross_into_next_epoch, internal_error_body, replicate_accounts_and_pools,
+        write_epoch, TestApp, TestFault,
     };
 
     /// The live stake of the registered accounts delegating to a pool that
@@ -124,7 +124,11 @@ mod tests {
     #[tokio::test]
     async fn network_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
-        assert_status(&app, "/network", StatusCode::INTERNAL_SERVER_ERROR).await;
+        let body = app
+            .get_error_body("/network", StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+
+        assert_eq!(body, internal_error_body());
     }
 
     async fn network_body(app: &TestApp) -> Vec<u8> {

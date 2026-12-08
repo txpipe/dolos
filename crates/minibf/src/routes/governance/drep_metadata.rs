@@ -73,7 +73,7 @@ mod tests {
     use super::*;
     use crate::{
         routes::governance::testing::*,
-        test_support::{TestApp, TestFault},
+        test_support::{internal_error_body, not_found_body, TestApp, TestFault},
     };
     use dolos_testing::synthetic::SyntheticBlockConfig;
     use pallas::{crypto::hash::Hasher, ledger::primitives::conway::Anchor};
@@ -208,7 +208,9 @@ mod tests {
         let app = TestApp::new();
         let drep = &app.vectors().drep_id;
         let path = format!("/governance/dreps/{drep}/metadata");
-        assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+
+        let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+        assert_eq!(body, not_found_body());
     }
 
     #[tokio::test]
@@ -223,7 +225,9 @@ mod tests {
         let app = TestApp::new();
         let missing = missing_drep();
         let path = format!("/governance/dreps/{missing}/metadata");
-        assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+
+        let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+        assert_eq!(body, not_found_body());
     }
 
     #[tokio::test]
@@ -231,6 +235,10 @@ mod tests {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
         let drep = &app.vectors().drep_id;
         let path = format!("/governance/dreps/{drep}/metadata");
-        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+
+        let body = app
+            .get_error_body(&path, StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+        assert_eq!(body, internal_error_body());
     }
 }

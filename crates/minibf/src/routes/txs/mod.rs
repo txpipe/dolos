@@ -83,10 +83,10 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
+    use axum::http::{header, StatusCode};
 
     use super::testing::MISSING_HASH;
-    use crate::test_support::{TestApp, TestFault};
+    use crate::test_support::{not_found_body, TestApp, TestFault};
 
     /// Every route under `/txs/{hash}`.
     const ROUTES: [&str; 13] = [
@@ -105,18 +105,6 @@ mod tests {
         "/required_signers",
     ];
 
-    async fn error_body(app: &TestApp, path: &str, expected: StatusCode) -> serde_json::Value {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(status, expected, "{path}");
-
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!(
-                "{path}: no JSON body: {:?}",
-                String::from_utf8_lossy(&bytes)
-            )
-        })
-    }
-
     /// A transaction the node does not hold is Blockfrost's 404, body
     /// included, on every route.
     #[tokio::test]
@@ -125,18 +113,26 @@ mod tests {
 
         for route in ROUTES {
             let path = format!("/txs/{MISSING_HASH}{route}");
-            let body = error_body(&app, &path, StatusCode::NOT_FOUND).await;
+            let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
 
-            assert_eq!(
-                body,
-                serde_json::json!({
-                    "status_code": 404,
-                    "error": "Not Found",
-                    "message": "The requested component has not been found.",
-                }),
-                "{path}"
-            );
+            assert_eq!(body, not_found_body(), "{path}");
         }
+    }
+
+    /// A client waiting for a transaction reads the 404 for an unknown hash
+    /// as Blockfrost's JSON error, content type included.
+    #[tokio::test]
+    async fn a_missing_transaction_answers_json() {
+        let app = TestApp::new();
+        let path = format!("/txs/{MISSING_HASH}");
+
+        let (status, headers, _) = app.get_with_headers(&path).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
     }
 
     /// A store that fails is Blockfrost's 500, body included, on every route.
@@ -147,7 +143,9 @@ mod tests {
 
         for route in ROUTES {
             let path = format!("/txs/{hash}{route}");
-            let body = error_body(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+            let body = app
+                .get_error_body(&path, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
 
             assert_eq!(body["status_code"], 500, "{path}");
             assert_eq!(body["error"], "Internal Server Error", "{path}");
