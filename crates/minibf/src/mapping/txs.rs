@@ -700,19 +700,15 @@ impl IntoModel<TxContentCbor> for TxModelBuilder<'_> {
 }
 
 /// Converts a top-level metadatum to the `json_metadata` of
-/// `/txs/{hash}/metadata`. An integer becomes a string and an array becomes
-/// `{"array": [..]}`.
+/// `/txs/{hash}/metadata`. An integer becomes a string; an array is written
+/// as the bare array, as Blockfrost does.
 fn tx_metadatum_to_json(metadatum: &alonzo::Metadatum) -> serde_json::Value {
     match metadatum {
         alonzo::Metadatum::Int(x) => serde_json::Value::String(x.to_string()),
-        // moves the array in; `json!` would copy it
-        alonzo::Metadatum::Array(_) => serde_json::Value::Object(serde_json::Map::from_iter([(
-            "array".to_string(),
-            metadatum_to_json(metadatum),
-        )])),
-        alonzo::Metadatum::Bytes(_) | alonzo::Metadatum::Text(_) | alonzo::Metadatum::Map(_) => {
-            metadatum_to_json(metadatum)
-        }
+        alonzo::Metadatum::Array(_)
+        | alonzo::Metadatum::Bytes(_)
+        | alonzo::Metadatum::Text(_)
+        | alonzo::Metadatum::Map(_) => metadatum_to_json(metadatum),
     }
 }
 
