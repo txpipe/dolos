@@ -680,7 +680,9 @@ mod tests {
 
     /// `has_nft_onchain_metadata` follows Blockfrost: it is true exactly when
     /// `/assets/{asset}` answers on-chain metadata for the unit, whatever its
-    /// quantity and whether the metadata validates.
+    /// quantity and whether the metadata validates. A CIP-68 unit walks only
+    /// its share of the request's budget (see `walks`), so it can miss
+    /// metadata `/assets/{asset}` finds.
     mod nft_flag {
         use std::collections::BTreeMap;
 
@@ -826,6 +828,21 @@ mod tests {
             let metadata = label(text(&hex::encode(token.0)), text("QA"), properties, None);
 
             assert!(flag(&app(&token, 1_000, metadata), &token).await);
+        }
+
+        /// A label 721 in the mint that names only another asset of the
+        /// policy gives the token no metadata, so it is not flagged.
+        #[tokio::test]
+        async fn a_label_naming_another_asset_is_not_flagged() {
+            let token: Token = ([0x3c; 28], b"QA".to_vec());
+            let metadata = label(
+                text(&hex::encode(token.0)),
+                text("QB"),
+                nft_properties(),
+                None,
+            );
+
+            assert!(!flag(&app(&token, 1, metadata), &token).await);
         }
     }
 
