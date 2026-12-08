@@ -38,7 +38,7 @@ pub async fn extended<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let parsed = parse_address(&address)?;
+    let parsed = parse_address(&address, domain.get_network_id()?)?;
     let refs = refs_for_parsed_address(&domain, &parsed).await?;
 
     if refs.is_empty() && !is_address_in_chain(&domain, &address).await? {
