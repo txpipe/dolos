@@ -489,9 +489,34 @@ mod tests {
         writer.commit().expect("reward log commit failed");
     }
 
+    /// Removes the account's row of `epoch`, as for an account with no stake
+    /// leg in that epoch.
+    fn delete_row(app: &TestApp, epoch: Epoch) {
+        let facade = app.facade();
+        let summary =
+            dolos_cardano::eras::load_era_summary::<dolos_testing::faults::FaultyToyDomain>(
+                facade.state(),
+            )
+            .expect("era summary");
+        let writer = facade.archive().start_writer().expect("archive writer");
+        writer
+            .delete_log_typed::<AccountEpochLog>(summary.epoch_start(epoch), &fixture_account(app))
+            .expect("reward log delete failed");
+        writer.commit().expect("reward log commit failed");
+    }
+
     /// Writes the account's pending reward, as the reward update does.
     fn write_pending(
         app: &TestApp,
+        as_leader: Vec<(PoolHash, u64)>,
+        as_delegator: Vec<(PoolHash, u64)>,
+    ) {
+        write_pending_with(app, true, as_leader, as_delegator);
+    }
+
+    fn write_pending_with(
+        app: &TestApp,
+        is_spendable: bool,
         as_leader: Vec<(PoolHash, u64)>,
         as_delegator: Vec<(PoolHash, u64)>,
     ) {
@@ -506,7 +531,7 @@ mod tests {
             .credential;
         let pending = PendingRewardState {
             credential,
-            is_spendable: true,
+            is_spendable,
             as_leader,
             as_delegator,
         };
@@ -608,7 +633,8 @@ mod tests {
         let first = fetch_rewards(&app, "order=desc&count=3").await;
         assert_eq!(entries(&first), expected_desc[..3]);
 
-        // Counts 1 and 3 split the pending epoch across a page boundary.
+        // Count 1 in both orders and asc count 2 split the pending epoch
+        // across a page boundary.
         for count in 1..=3 {
             assert_eq!(
                 fetch_paged(&app, "asc", count).await,
@@ -699,6 +725,89 @@ mod tests {
         assert_eq!(
             of_epoch(&items, earned),
             vec![entry_of(earned, "leader", "0")]
+        );
+    }
+
+    fn pooled_entries(items: &[serde_json::Value], epoch: u64) -> Vec<(String, String, String)> {
+        items
+            .iter()
+            .filter(|item| item["epoch"].as_u64() == Some(epoch))
+            .map(|item| {
+                (
+                    item["type"].as_str().expect("type").to_string(),
+                    item["amount"].as_str().expect("amount").to_string(),
+                    item["pool_id"].as_str().expect("pool_id").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn pooled(r#type: &str, amount: &str, pool: [u8; 28]) -> (String, String, String) {
+        (
+            r#type.to_string(),
+            amount.to_string(),
+            mapping::bech32_pool(&PoolHash::from(pool)).expect("pool bech32"),
+        )
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_merges_zero_pending_amounts_like_the_row() {
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        pending_legs(&app, 0, 0);
+
+        let items = fetch_rewards(&app, "count=100").await;
+        assert_eq!(
+            of_epoch(&items, earned),
+            vec![entry_of(earned, "leader", "0")]
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_merges_pending_rewards_without_a_stake_row() {
+        const SECOND_LEADER_POOL: [u8; 28] = [3u8; 28];
+
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        delete_row(&app, earned);
+        write_pending(
+            &app,
+            vec![
+                (PoolHash::from(SECOND_LEADER_POOL), 2_500),
+                (PoolHash::from(LEADER_POOL), 3_000),
+            ],
+            vec![(PoolHash::from(MEMBER_POOL), 4_000)],
+        );
+
+        let items = fetch_rewards(&app, "count=100").await;
+        assert_eq!(
+            pooled_entries(&items, earned),
+            vec![
+                pooled("leader", "3000", LEADER_POOL),
+                pooled("leader", "2500", SECOND_LEADER_POOL),
+                pooled("member", "4000", MEMBER_POOL),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_rewards_lists_unspendable_pending_rewards() {
+        let app = pending_app();
+        let earned = app.tip_epoch() - 1;
+        write_pending_with(
+            &app,
+            false,
+            vec![(PoolHash::from(LEADER_POOL), 3_000)],
+            vec![(PoolHash::from(MEMBER_POOL), 4_000)],
+        );
+
+        let items = fetch_rewards(&app, "count=100").await;
+        assert_eq!(
+            of_epoch(&items, earned),
+            vec![
+                entry_of(earned, "leader", "3000"),
+                entry_of(earned, "member", "4000"),
+            ]
         );
     }
 
