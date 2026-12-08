@@ -61,6 +61,14 @@ Every request series carries `surface`: `minibf`, `minikupo`, `grpc` or `trp`.
 - A **dropped** request is one whose client went away before the node answered it: it adds one to the dropped counter and records no duration.
 - Active requests count the requests the node is answering now; a request leaves the count once answered or dropped.
 
+MiniKupo also counts the matches it refuses:
+
+| series | meter | type, unit | labels | meaning |
+| ------ | ----- | ---------- | ------ | ------- |
+| `dolos.minikupo.match.refused`<br />`dolos_minikupo_match_refused_total` | `dolos-minikupo` | counter, `{request}` | `surface` | Matches answered `400` for finding more than `max_match_items` outputs ([heavy matches](../apis/minikupo#heavy-matches)) |
+
+Each refusal also logs one INFO line on the `dolos::minikupo` target, with the limit.
+
 ### gRPC
 
 | series | meter | type, unit | labels | meaning |

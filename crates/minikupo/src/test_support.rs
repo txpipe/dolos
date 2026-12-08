@@ -65,16 +65,19 @@ pub struct TestApp {
     metrics: MetricsRecorder,
 }
 
-/// The router over `facade`, recording its requests on `recorder`.
-fn router(
-    facade: Facade<dolos_testing::faults::FaultyToyDomain>,
-    recorder: &MetricsRecorder,
-) -> Router {
-    let requests = RequestMetrics::with_meter(
-        Family::Http,
-        &recorder.meter(metrics::METER),
-        metrics::SURFACE,
-    );
+/// The router over `inner` configured by `config`, recording its requests
+/// and match refusals on `recorder`.
+pub fn router<D>(inner: D, config: MinikupoConfig, recorder: &MetricsRecorder) -> Router
+where
+    D: Domain + Clone + Send + Sync + 'static,
+{
+    let meter = recorder.meter(metrics::METER);
+    let requests = RequestMetrics::with_meter(Family::Http, &meter, metrics::SURFACE);
+    let facade = Facade {
+        inner,
+        config,
+        metrics: metrics::MatchMetrics::with_meter(&meter),
+    };
 
     build_router_with_metrics(facade, requests)
 }
@@ -108,13 +111,7 @@ impl TestApp {
         };
 
         let metrics = MetricsRecorder::default();
-        let router = router(
-            Facade {
-                inner: domain.clone(),
-                config: test_config(),
-            },
-            &metrics,
-        );
+        let router = router(domain.clone(), test_config(), &metrics);
 
         Self {
             metrics,
@@ -144,10 +141,8 @@ impl TestApp {
 
         let metrics = MetricsRecorder::default();
         let router = router(
-            Facade {
-                inner: domain.clone(),
-                config: test_config().with_request_timeout_seconds(request_timeout_seconds),
-            },
+            domain.clone(),
+            test_config().with_request_timeout_seconds(request_timeout_seconds),
             &metrics,
         );
 

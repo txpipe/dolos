@@ -28,14 +28,14 @@ use pallas::{
 use serde_json::Value as Json;
 use tower::util::ServiceExt;
 
-use super::window::{refs_in_window, SlotWindow};
+use super::window::{refs_in_window, Budget, SlotWindow};
 
-struct Chain<B: ToyStores> {
-    domain: ToyDomain<B>,
-    router: Router,
-    vectors: SyntheticVectors,
+pub(super) struct Chain<B: ToyStores> {
+    pub domain: ToyDomain<B>,
+    pub router: Router,
+    pub vectors: SyntheticVectors,
     /// The ref of the UTxO with no creation position, when the chain has one.
-    positionless: Option<TxoRef>,
+    pub positionless: Option<TxoRef>,
 }
 
 /// The first slot the preview genesis lets a synthetic chain start at.
@@ -54,7 +54,7 @@ fn min_slot() -> u64 {
 /// Blocks ten slots apart, three txs each. Every tx also pays the vector
 /// address a second output, so one slot holds several outputs of each
 /// pattern, at one tx index and at several.
-fn config(block_count: usize, asset_names: Vec<String>) -> SyntheticBlockConfig {
+pub(super) fn config(block_count: usize, asset_names: Vec<String>) -> SyntheticBlockConfig {
     let mut cfg = SyntheticBlockConfig {
         block_count,
         txs_per_block: 3,
@@ -70,7 +70,11 @@ fn config(block_count: usize, asset_names: Vec<String>) -> SyntheticBlockConfig 
     cfg
 }
 
-fn chain<B: ToyStores>(stores: B, cfg: SyntheticBlockConfig, positionless: bool) -> Chain<B> {
+pub(super) fn chain<B: ToyStores>(
+    stores: B,
+    cfg: SyntheticBlockConfig,
+    positionless: bool,
+) -> Chain<B> {
     let (blocks, vectors, mut chain_config) = build_synthetic_blocks(cfg);
 
     let positionless = positionless.then(|| {
@@ -109,7 +113,7 @@ fn chain<B: ToyStores>(stores: B, cfg: SyntheticBlockConfig, positionless: bool)
     }
 }
 
-async fn get(router: &Router, path: &str) -> (StatusCode, Vec<u8>) {
+pub(super) async fn get(router: &Router, path: &str) -> (StatusCode, Vec<u8>) {
     let res = router
         .clone()
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
@@ -120,7 +124,7 @@ async fn get(router: &Router, path: &str) -> (StatusCode, Vec<u8>) {
     (status, bytes.to_vec())
 }
 
-async fn rows(router: &Router, path: &str) -> Vec<Json> {
+pub(super) async fn rows(router: &Router, path: &str) -> Vec<Json> {
     let (status, bytes) = get(router, path).await;
     assert_eq!(
         status,
@@ -136,7 +140,7 @@ fn slot_of(row: &Json) -> u64 {
 }
 
 /// The payment and stake key hashes of the vector address, hex.
-fn credentials(vectors: &SyntheticVectors) -> (String, String) {
+pub(super) fn credentials(vectors: &SyntheticVectors) -> (String, String) {
     let Address::Shelley(address) = Address::from_bech32(&vectors.address).unwrap() else {
         panic!("the vector address is a Shelley address");
     };
@@ -146,7 +150,7 @@ fn credentials(vectors: &SyntheticVectors) -> (String, String) {
 }
 
 /// One pattern of each tag-backed kind.
-fn patterns(vectors: &SyntheticVectors) -> Vec<String> {
+pub(super) fn patterns(vectors: &SyntheticVectors) -> Vec<String> {
     let (payment, stake) = credentials(vectors);
 
     vec![
@@ -181,7 +185,7 @@ fn windows(vectors: &SyntheticVectors) -> Vec<(Option<u64>, Option<u64>)> {
     ]
 }
 
-fn query(after: Option<u64>, before: Option<u64>) -> String {
+pub(super) fn query(after: Option<u64>, before: Option<u64>) -> String {
     let mut parts = vec![];
     if let Some(after) = after {
         parts.push(format!("created_after={after}"));
@@ -311,6 +315,7 @@ async fn a_window_keeps_the_entries_with_no_position() {
             utxo_dimensions::ADDRESS,
             &address,
             window,
+            &mut Budget::new(None),
         )
         .expect("windowed refs");
         assert!(refs.contains(&positionless), "{window:?}");
