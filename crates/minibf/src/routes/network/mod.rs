@@ -22,14 +22,4 @@ mod testing {
 
         serde_json::from_slice(&bytes).expect("failed to parse response")
     }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-    }
 }

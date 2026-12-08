@@ -80,3 +80,75 @@ mod testing {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{header, StatusCode};
+
+    use super::testing::MISSING_HASH;
+    use crate::test_support::{not_found_body, TestApp, TestFault};
+
+    /// Every route under `/txs/{hash}`.
+    const ROUTES: [&str; 13] = [
+        "",
+        "/utxos",
+        "/cbor",
+        "/stakes",
+        "/delegations",
+        "/withdrawals",
+        "/mirs",
+        "/pool_updates",
+        "/pool_retires",
+        "/metadata",
+        "/metadata/cbor",
+        "/redeemers",
+        "/required_signers",
+    ];
+
+    /// A transaction the node does not hold is Blockfrost's 404, body
+    /// included, on every route.
+    #[tokio::test]
+    async fn a_missing_transaction_answers_a_blockfrost_404() {
+        let app = TestApp::new();
+
+        for route in ROUTES {
+            let path = format!("/txs/{MISSING_HASH}{route}");
+            let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+
+            assert_eq!(body, not_found_body(), "{path}");
+        }
+    }
+
+    /// A client waiting for a transaction reads the 404 for an unknown hash
+    /// as Blockfrost's JSON error, content type included.
+    #[tokio::test]
+    async fn a_missing_transaction_answers_json() {
+        let app = TestApp::new();
+        let path = format!("/txs/{MISSING_HASH}");
+
+        let (status, headers, _) = app.get_with_headers(&path).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+    }
+
+    /// A store that fails is Blockfrost's 500, body included, on every route.
+    #[tokio::test]
+    async fn a_failing_store_answers_a_blockfrost_500() {
+        let app = TestApp::new_with_fault(Some(TestFault::ArchiveStoreError));
+        let hash = app.vectors().tx_hash.clone();
+
+        for route in ROUTES {
+            let path = format!("/txs/{hash}{route}");
+            let body = app
+                .get_error_body(&path, StatusCode::INTERNAL_SERVER_ERROR)
+                .await;
+
+            assert_eq!(body["status_code"], 500, "{path}");
+            assert_eq!(body["error"], "Internal Server Error", "{path}");
+        }
+    }
+}

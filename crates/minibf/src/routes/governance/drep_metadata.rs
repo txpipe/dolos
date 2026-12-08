@@ -10,6 +10,7 @@ use dolos_core::Domain;
 use crate::{mapping::governance::dreps::parse_drep_id, offchain::fetch_drep_metadata, Facade};
 
 use super::drep_key;
+use crate::error::Error;
 
 /// `GET /governance/dreps/{drep_id}/metadata`: the newest anchor a
 /// registration or update of the DRep carried, and the off-chain metadata
@@ -30,12 +31,12 @@ use super::drep_key;
 pub async fn drep_metadata<D: Domain>(
     Path(drep): Path<String>,
     State(domain): State<Facade<D>>,
-) -> Result<Json<DrepMetadata>, StatusCode> {
+) -> Result<Json<DrepMetadata>, Error> {
     let parsed = parse_drep_id(&drep)?;
 
     // The special DReps have no registration, so they have no anchor.
     if parsed.is_special {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND.into());
     }
 
     let observation = domain
@@ -72,7 +73,7 @@ mod tests {
     use super::*;
     use crate::{
         routes::governance::testing::*,
-        test_support::{TestApp, TestFault},
+        test_support::{internal_error_body, not_found_body, TestApp, TestFault},
     };
     use dolos_testing::synthetic::SyntheticBlockConfig;
     use pallas::{crypto::hash::Hasher, ledger::primitives::conway::Anchor};
@@ -207,7 +208,9 @@ mod tests {
         let app = TestApp::new();
         let drep = &app.vectors().drep_id;
         let path = format!("/governance/dreps/{drep}/metadata");
-        assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+
+        let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+        assert_eq!(body, not_found_body());
     }
 
     #[tokio::test]
@@ -222,7 +225,27 @@ mod tests {
         let app = TestApp::new();
         let missing = missing_drep();
         let path = format!("/governance/dreps/{missing}/metadata");
-        assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+
+        let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+        assert_eq!(body, not_found_body());
+    }
+
+    /// The special DReps have no registration, so no anchor: Blockfrost's 404,
+    /// answered before the store is read, so a failing store does not turn it
+    /// into a 500.
+    #[tokio::test]
+    async fn governance_drep_metadata_special_drep_returns_404() {
+        for app in [
+            TestApp::new(),
+            TestApp::new_with_fault(Some(TestFault::StateStoreError)),
+        ] {
+            for drep in ["drep_always_abstain", "drep_always_no_confidence"] {
+                let path = format!("/governance/dreps/{drep}/metadata");
+
+                let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+                assert_eq!(body, not_found_body(), "{path}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -230,6 +253,10 @@ mod tests {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
         let drep = &app.vectors().drep_id;
         let path = format!("/governance/dreps/{drep}/metadata");
-        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+
+        let body = app
+            .get_error_body(&path, StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+        assert_eq!(body, internal_error_body());
     }
 }

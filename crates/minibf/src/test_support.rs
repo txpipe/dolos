@@ -724,6 +724,21 @@ impl TestApp {
         (status, bytes)
     }
 
+    /// Requests `path`, checks it answers `expected`, and returns its body
+    /// parsed as JSON. An empty or non-JSON body fails, as a handler that
+    /// returns a bare status answers.
+    pub async fn get_error_body(&self, path: &str, expected: StatusCode) -> serde_json::Value {
+        let (status, bytes) = self.get_bytes(path).await;
+        assert_eq!(status, expected, "{path}");
+
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            panic!(
+                "{path}: no JSON body: {:?}",
+                String::from_utf8_lossy(&bytes)
+            )
+        })
+    }
+
     pub async fn get_with_headers(&self, path: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
         let req = Request::builder()
             .method(Method::GET)
@@ -1859,4 +1874,22 @@ pub mod spending_chain {
             unreachable!()
         }
     }
+}
+
+/// Blockfrost's `404` body, for a route that gives no message of its own.
+pub fn not_found_body() -> serde_json::Value {
+    serde_json::json!({
+        "status_code": 404,
+        "error": "Not Found",
+        "message": "The requested component has not been found.",
+    })
+}
+
+/// Blockfrost's `500` body, for a route that gives no message of its own.
+pub fn internal_error_body() -> serde_json::Value {
+    serde_json::json!({
+        "status_code": 500,
+        "error": "Internal Server Error",
+        "message": "An unexpected response was received from the backend.",
+    })
 }

@@ -15,11 +15,12 @@ use crate::{
 };
 
 use super::{drep_distribution, drep_key, point_read_drep_row, scan_drep_row, DRepReads};
+use crate::error::Error;
 
 pub async fn drep_by_id<D>(
     Path(drep): Path<String>,
     State(domain): State<Facade<D>>,
-) -> Result<Json<blockfrost_openapi::models::drep::Drep>, StatusCode>
+) -> Result<Json<blockfrost_openapi::models::drep::Drep>, Error>
 where
     D: Domain + Clone + Send + Sync + 'static,
     Option<DRepState>: From<D::Entity>,
@@ -41,7 +42,7 @@ where
             .await?;
 
         if drep_state.is_none() {
-            return Err(StatusCode::NOT_FOUND);
+            return Err(StatusCode::NOT_FOUND.into());
         }
     }
 
@@ -62,7 +63,7 @@ where
         tip,
     };
 
-    model.into_response()
+    Ok(model.into_response()?)
 }
 
 #[cfg(test)]
@@ -70,7 +71,7 @@ mod tests {
     use super::*;
     use crate::{
         routes::governance::testing::*,
-        test_support::{TestApp, TestFault},
+        test_support::{internal_error_body, not_found_body, TestApp, TestFault},
     };
     use blockfrost_openapi::models::drep::Drep as DrepModel;
     use dolos_cardano::pallas_extras;
@@ -96,7 +97,8 @@ mod tests {
         let missing = missing_drep();
         let path = format!("/governance/dreps/{missing}");
 
-        assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+        let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+        assert_eq!(body, not_found_body());
     }
 
     /// The row is read before the tip, so a DRep with no row answers 404
@@ -115,7 +117,10 @@ mod tests {
         let drep = &app.vectors().drep_id;
         let path = format!("/governance/dreps/{drep}");
 
-        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let body = app
+            .get_error_body(&path, StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+        assert_eq!(body, internal_error_body());
     }
 
     #[tokio::test]

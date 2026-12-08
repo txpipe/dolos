@@ -4,6 +4,7 @@ use dolos_cardano::model::gov::GovState;
 use dolos_core::Domain;
 use pallas::ledger::primitives::RationalNumber;
 
+use crate::error::Error;
 use crate::{
     mapping::{bech32_gov_action, governance::committee::committee_members, i32_or_500},
     Facade,
@@ -41,7 +42,7 @@ use crate::{
 /// state as a dissolution. A fresh sync recovers the true state. If governance
 /// is not active (`active_since` unset), no committee exists. The endpoint then
 /// returns 404 instead of an empty committee.
-pub async fn committee<D>(State(domain): State<Facade<D>>) -> Result<Json<Committee>, StatusCode>
+pub async fn committee<D>(State(domain): State<Facade<D>>) -> Result<Json<Committee>, Error>
 where
     D: Domain + Clone + Send + Sync + 'static,
     Option<GovState>: From<D::Entity>,
@@ -102,7 +103,7 @@ mod tests {
     use crate::{
         mapping::{bech32_committee_cold, bech32_committee_hot},
         routes::governance::testing::*,
-        test_support::{TestApp, TestFault},
+        test_support::{internal_error_body, not_found_body, TestApp, TestFault},
     };
     use blockfrost_openapi::models::committee_members_inner::Status;
     use dolos_cardano::model::gov::CommitteeAuthorization;
@@ -489,17 +490,20 @@ mod tests {
                 seed_gov(domain, GovState::default());
             });
 
-        assert_status(&app, "/governance/committee", StatusCode::NOT_FOUND).await;
+        let body = app
+            .get_error_body("/governance/committee", StatusCode::NOT_FOUND)
+            .await;
+
+        assert_eq!(body, not_found_body());
     }
 
     #[tokio::test]
     async fn governance_committee_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
-        assert_status(
-            &app,
-            "/governance/committee",
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-        .await;
+        let body = app
+            .get_error_body("/governance/committee", StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+
+        assert_eq!(body, internal_error_body());
     }
 }

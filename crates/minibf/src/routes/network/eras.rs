@@ -3,6 +3,7 @@ use blockfrost_openapi::models::network_eras_inner::NetworkErasInner;
 use dolos_cardano::EraState;
 use dolos_core::{Domain, StateStore};
 
+use crate::error::Error;
 use crate::{
     mapping::{network::ChainModelBuilder, IntoModel},
     Facade,
@@ -10,7 +11,7 @@ use crate::{
 
 pub async fn eras<D: Domain>(
     State(domain): State<Facade<D>>,
-) -> Result<Json<Vec<NetworkErasInner>>, StatusCode> {
+) -> Result<Json<Vec<NetworkErasInner>>, Error> {
     let genesis = domain.genesis();
     let tip = domain
         .get_tip_slot()
@@ -40,7 +41,7 @@ pub async fn eras<D: Domain>(
 mod tests {
     use super::*;
     use crate::routes::network::testing::*;
-    use crate::test_support::{TestApp, TestFault};
+    use crate::test_support::{internal_error_body, TestApp, TestFault};
 
     #[tokio::test]
     async fn network_eras_happy_path() {
@@ -51,6 +52,10 @@ mod tests {
     #[tokio::test]
     async fn network_eras_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::StateStoreError));
-        assert_status(&app, "/network/eras", StatusCode::INTERNAL_SERVER_ERROR).await;
+        let body = app
+            .get_error_body("/network/eras", StatusCode::INTERNAL_SERVER_ERROR)
+            .await;
+
+        assert_eq!(body, internal_error_body());
     }
 }
