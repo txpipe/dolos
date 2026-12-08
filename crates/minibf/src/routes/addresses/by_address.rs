@@ -23,7 +23,7 @@ pub async fn by_address<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let parsed = parse_address(&address)?;
+    let parsed = parse_address(&address, domain.get_network_id()?)?;
     let refs = refs_for_parsed_address(&domain, &parsed).await?;
 
     if refs.is_empty() && !is_address_in_chain(&domain, &address).await? {
@@ -156,7 +156,11 @@ mod tests {
             ..Default::default()
         });
         let domain = app.facade();
-        let parsed = parse_address(&app.vectors().address).unwrap();
+        let parsed = parse_address(
+            &app.vectors().address,
+            app.facade().get_network_id().unwrap(),
+        )
+        .unwrap();
         let refs = refs_for_parsed_address(&domain, &parsed).await.unwrap();
         assert!(refs.len() > 1, "the fixture needs several UTxOs");
 
