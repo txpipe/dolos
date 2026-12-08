@@ -19,7 +19,7 @@ use crate::{
     error::Error,
     live_stake, log_and_500,
     mapping::{
-        bech32_calidus, bech32_pool, rational_to_f64_unrounded, stake_cred_to_address,
+        bech32_calidus, bech32_pool, pools::margin_f64, stake_cred_to_address,
         vkey_to_stake_address, IntegralJson,
     },
     Facade,
@@ -124,7 +124,7 @@ where
         active_size: safe_ratio(active_stake, total_active_stake),
         declared_pledge: params.pledge.to_string(),
         live_pledge: live_pledge.to_string(),
-        margin_cost: rational_to_f64_unrounded(&params.margin),
+        margin_cost: margin_f64(params.margin.numerator, params.margin.denominator),
         fixed_cost: params.cost.to_string(),
         reward_account,
         owners,
@@ -597,14 +597,19 @@ mod tests {
         })
     }
 
-    /// The margin goes out as the registered ratio's quotient, unrounded, on
-    /// `/pools/{pool_id}` and `/pools/extended` alike; a whole margin stays a
-    /// float there.
+    /// The margin goes out as the registered ratio's nearest double, unrounded,
+    /// on `/pools/{pool_id}` and `/pools/extended` alike, also when an operand
+    /// is above 2^53; a whole margin stays a float there.
     #[tokio::test]
     async fn pool_routes_write_the_margin_unrounded() {
         for (numerator, denominator, token) in [
             (1, 10_000_000, r#""margin_cost":1e-7,"#),
             (1, 40, r#""margin_cost":0.025,"#),
+            (
+                12_300_000_339_746_475,
+                100_000_000_000_000_000,
+                r#""margin_cost":0.12300000339746475,"#,
+            ),
             (1, 1, r#""margin_cost":1.0,"#),
         ] {
             let app = margin_app(numerator, denominator);
