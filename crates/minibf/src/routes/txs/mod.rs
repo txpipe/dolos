@@ -28,10 +28,13 @@ pub use stakes::by_hash_stakes;
 pub use utxos::by_hash_utxos;
 pub use withdrawals::by_hash_withdrawals;
 
-/// The tx hash of a `/txs/{hash}` path, or Blockfrost's `400` when it is not
-/// hex.
+/// The tx hash of a `/txs/{hash}` path. A hash that is not 32 bytes of hex
+/// names no transaction, so it is Blockfrost's `404`, as an unknown one is.
 fn parse_tx_hash(tx_hash: &str) -> Result<Vec<u8>, StatusCode> {
-    hex::decode(tx_hash).map_err(|_| StatusCode::BAD_REQUEST)
+    match hex::decode(tx_hash) {
+        Ok(hash) if hash.len() == 32 => Ok(hash),
+        _ => Err(StatusCode::NOT_FOUND),
+    }
 }
 
 #[cfg(test)]
@@ -86,6 +89,10 @@ mod tests {
     use axum::http::{header, StatusCode};
 
     use super::testing::MISSING_HASH;
+
+    /// Valid hex one byte short of a tx hash.
+    const MALFORMED_LENGTH_HASH: &str =
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
     use crate::test_support::{not_found_body, TestApp, TestFault};
 
     /// Every route under `/txs/{hash}`.
@@ -104,6 +111,29 @@ mod tests {
         "/redeemers",
         "/required_signers",
     ];
+
+    /// A hash that is not 64 hex characters is Blockfrost's 404, body and
+    /// content type included, on every route.
+    #[tokio::test]
+    async fn a_malformed_hash_answers_a_blockfrost_404() {
+        let app = TestApp::new();
+
+        for hash in ["ab2g", "ab", MALFORMED_LENGTH_HASH] {
+            for route in ROUTES {
+                let path = format!("/txs/{hash}{route}");
+                let (status, headers, _) = app.get_with_headers(&path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+                assert_eq!(
+                    headers.get(header::CONTENT_TYPE).unwrap(),
+                    "application/json; charset=utf-8",
+                    "{path}"
+                );
+
+                let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+                assert_eq!(body, not_found_body(), "{path}");
+            }
+        }
+    }
 
     /// A transaction the node does not hold is Blockfrost's 404, body
     /// included, on every route.
