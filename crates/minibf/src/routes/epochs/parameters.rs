@@ -106,6 +106,19 @@ mod tests {
         }
     }
 
+    /// On a chain still in Byron, the current epoch has no parameters.
+    #[tokio::test]
+    async fn epochs_by_number_parameters_of_a_byron_epoch_are_not_found() {
+        let app = TestApp::new_with_archived_blocks(dolos_cardano::include::mainnet::load(), &[]);
+        let body = app
+            .get_error_body("/epochs/0/parameters", StatusCode::NOT_FOUND)
+            .await;
+        assert_eq!(
+            body["message"],
+            "The requested component has not been found."
+        );
+    }
+
     #[tokio::test]
     async fn epochs_by_number_parameters_bad_request() {
         let app = TestApp::new();
