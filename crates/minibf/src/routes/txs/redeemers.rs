@@ -58,6 +58,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn txs_by_hash_redeemers_byron_tx_is_empty() {
+        use crate::test_support::{byron_app, byron_block, byron_tx};
+        use dolos_core::TxoRef;
+        use pallas::ledger::traverse::MultiEraBlock;
+
+        let raw = byron_block(
+            11,
+            vec![byron_tx(&[TxoRef([0x77; 32].into(), 0)], &[1_000_000])],
+        );
+        let tx_hash = MultiEraBlock::decode(&raw).unwrap().txs()[0].hash();
+        let app = byron_app(vec![raw]);
+
+        let parsed: Vec<TxContentRedeemersInner> =
+            get_ok(&app, &format!("/txs/{tx_hash}/redeemers")).await;
+        assert!(parsed.is_empty());
+    }
+
+    #[tokio::test]
     async fn txs_by_hash_redeemers_malformed_hash_not_found() {
         let app = TestApp::new();
         let path = format!("/txs/{INVALID_HASH}/redeemers");

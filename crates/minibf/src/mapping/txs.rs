@@ -888,11 +888,17 @@ impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
         let tx = self.tx()?;
         let redeemers = tx.redeemers();
 
+        // eras before Alonzo carry no redeemers and no execution prices
+        if redeemers.is_empty() {
+            return Ok(vec![]);
+        }
+
         let pparms = self.pparams_or_500()?;
 
-        let prices = pparms
-            .execution_costs()
-            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        let prices = pparms.execution_costs().ok_or_else(|| {
+            tracing::error!(tx = %tx.hash(), "no execution prices in effective pparams");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
         let items = redeemers
             .into_iter()
@@ -1436,5 +1442,26 @@ impl IntoModel<Vec<TxContentStakeAddrInner>> for TxModelBuilder<'_> {
             .try_collect()?;
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{byron_block, byron_tx};
+    use dolos_core::TxoRef;
+
+    #[test]
+    fn redeemers_of_a_tx_without_prices_in_its_pparams_are_empty() {
+        let raw = byron_block(
+            11,
+            vec![byron_tx(&[TxoRef([0x77; 32].into(), 0)], &[1_000_000])],
+        );
+        let builder = TxModelBuilder::new(&raw, 0)
+            .unwrap()
+            .with_pparams(PParamsSet::default());
+
+        let items: Vec<TxContentRedeemersInner> = builder.into_model().unwrap();
+        assert!(items.is_empty());
     }
 }
