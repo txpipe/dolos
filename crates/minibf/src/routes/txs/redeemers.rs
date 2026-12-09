@@ -58,6 +58,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn txs_by_hash_redeemers_lists_the_redeemers_of_a_tx() {
+        use blockfrost_openapi::models::tx_content_redeemers_inner::Purpose;
+        use dolos_testing::synthetic::{MintRedeemerConfig, SyntheticBlockConfig};
+
+        let app = TestApp::new_with_cfg(SyntheticBlockConfig {
+            mint_redeemer: Some(MintRedeemerConfig::default()),
+            ..Default::default()
+        });
+        let vectors = app.vectors().redeemers.clone().unwrap();
+        let tx_hash = &vectors.tx_hashes[0];
+
+        let parsed: Vec<TxContentRedeemersInner> =
+            get_ok(&app, &format!("/txs/{tx_hash}/redeemers")).await;
+
+        // preview prices: mem 577/10000, steps 721/10000000, so the fee is
+        // ceil(1000000 * 577/10000 + 500000000 * 721/10000000) = 93750.
+        let expected = TxContentRedeemersInner {
+            tx_index: vectors.redeemer_index as i32,
+            purpose: Purpose::Mint,
+            script_hash: vectors.script_hash.clone(),
+            redeemer_data_hash: vectors.data_hash.clone(),
+            datum_hash: vectors.data_hash.clone(),
+            unit_mem: vectors.unit_mem.to_string(),
+            unit_steps: vectors.unit_steps.to_string(),
+            fee: "93750".to_string(),
+        };
+        assert_eq!(parsed, vec![expected]);
+    }
+
+    #[tokio::test]
     async fn txs_by_hash_redeemers_byron_tx_is_empty() {
         use crate::test_support::{byron_app, byron_block, byron_tx};
         use dolos_core::TxoRef;
