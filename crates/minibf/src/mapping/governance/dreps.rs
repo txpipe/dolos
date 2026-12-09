@@ -1,4 +1,7 @@
-use crate::mapping::{bech32, bech32_drep, stake_cred_to_address, IntoModel, DREP_HRP};
+use crate::{
+    error::Error,
+    mapping::{bech32, bech32_drep, stake_cred_to_address, IntoModel, DREP_HRP},
+};
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
@@ -53,16 +56,16 @@ impl ParsedDRep {
     }
 }
 
-pub fn parse_drep_id(drep_id: &str) -> Result<ParsedDRep, StatusCode> {
+pub fn parse_drep_id(drep_id: &str) -> Result<ParsedDRep, Error> {
     match drep_id {
         DREP_ALWAYS_ABSTAIN => Ok(ParsedDRep::special(drep_id, 0)),
         DREP_ALWAYS_NO_CONFIDENCE => Ok(ParsedDRep::special(drep_id, 1)),
         drep_id => {
-            let (hrp, payload) = bech32::decode(drep_id).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let (hrp, payload) = bech32::decode(drep_id).map_err(|_| Error::InvalidDRepId)?;
 
             match (hrp.as_str(), payload.len()) {
                 ("drep", 29) => {
-                    let header_byte = payload.first().ok_or(StatusCode::BAD_REQUEST)?;
+                    let header_byte = payload.first().ok_or(Error::InvalidDRepId)?;
 
                     // CIP-129 defines exactly two DRep headers: 0x22 (key
                     // hash) and 0x23 (script hash); credential values 0 and 1
@@ -73,7 +76,7 @@ pub fn parse_drep_id(drep_id: &str) -> Result<ParsedDRep, StatusCode> {
                     ];
 
                     if !valid_headers.contains(header_byte) {
-                        return Err(StatusCode::BAD_REQUEST);
+                        return Err(Error::InvalidDRepId);
                     }
 
                     Ok(ParsedDRep::cip129(drep_id, payload))
@@ -86,11 +89,11 @@ pub fn parse_drep_id(drep_id: &str) -> Result<ParsedDRep, StatusCode> {
                 // Blockfrost accepts only the `drep` and `drep_script`
                 // prefixes; `drep_vkh` gets 400 there, so it gets 400 here.
                 ("drep_script", 28) => Ok(ParsedDRep::legacy(
-                    bech32(DREP_HRP, &payload).map_err(|_| StatusCode::BAD_REQUEST)?,
+                    bech32(DREP_HRP, &payload).map_err(|_| Error::InvalidDRepId)?,
                     payload,
                     pallas_extras::DREP_SCRIPT_PREFIX,
                 )),
-                _ => Err(StatusCode::BAD_REQUEST),
+                _ => Err(Error::InvalidDRepId),
             }
         }
     }
@@ -416,13 +419,13 @@ mod tests {
     #[test]
     fn parse_drep_id_special_cases() {
         assert_eq!(
-            parse_drep_id(DREP_ALWAYS_ABSTAIN),
-            Ok(ParsedDRep::special(DREP_ALWAYS_ABSTAIN, 0))
+            parse_drep_id(DREP_ALWAYS_ABSTAIN).ok(),
+            Some(ParsedDRep::special(DREP_ALWAYS_ABSTAIN, 0))
         );
 
         assert_eq!(
-            parse_drep_id(DREP_ALWAYS_NO_CONFIDENCE),
-            Ok(ParsedDRep::special(DREP_ALWAYS_NO_CONFIDENCE, 1))
+            parse_drep_id(DREP_ALWAYS_NO_CONFIDENCE).ok(),
+            Some(ParsedDRep::special(DREP_ALWAYS_NO_CONFIDENCE, 1))
         );
     }
 
@@ -432,8 +435,8 @@ mod tests {
         let drep_id = encode_id("drep", &hash);
 
         assert_eq!(
-            parse_drep_id(&drep_id),
-            Ok(ParsedDRep::legacy(
+            parse_drep_id(&drep_id).ok(),
+            Some(ParsedDRep::legacy(
                 drep_id.clone(),
                 hash,
                 pallas_extras::DREP_KEY_PREFIX,
@@ -447,8 +450,8 @@ mod tests {
         let cip105 = encode_id("drep", &hash);
 
         assert_eq!(
-            parse_drep_id(&encode_id("drep_script", &hash)),
-            Ok(ParsedDRep::legacy(
+            parse_drep_id(&encode_id("drep_script", &hash)).ok(),
+            Some(ParsedDRep::legacy(
                 cip105,
                 hash,
                 pallas_extras::DREP_SCRIPT_PREFIX,
@@ -471,10 +474,10 @@ mod tests {
         // upper nibble matches, credential nibble is reserved or invalid
         for header in [0x20u8, 0x21, 0x24, 0x2f] {
             let payload = [vec![header], hash.clone()].concat();
-            assert_eq!(
+            assert!(matches!(
                 parse_drep_id(&encode_id("drep", &payload)),
-                Err(StatusCode::BAD_REQUEST)
-            );
+                Err(Error::InvalidDRepId)
+            ));
         }
     }
 
@@ -498,14 +501,14 @@ mod tests {
         // As a result, both the CIP-129 and the legacy hex forms are a 400,
         // never a lookup.
         let cip129 = [vec![pallas_extras::DREP_KEY_PREFIX], vec![7u8; 28]].concat();
-        assert_eq!(
+        assert!(matches!(
             parse_drep_id(&hex::encode(&cip129)),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        assert_eq!(
+            Err(Error::InvalidDRepId)
+        ));
+        assert!(matches!(
             parse_drep_id(&hex::encode([7u8; 28])),
-            Err(StatusCode::BAD_REQUEST)
-        );
+            Err(Error::InvalidDRepId)
+        ));
     }
 
     #[test]
@@ -517,6 +520,9 @@ mod tests {
         let bech32_id = bech32(bech32::Hrp::parse("drep").unwrap(), &payload)
             .expect("failed to encode drep id");
 
-        assert_eq!(parse_drep_id(&bech32_id), Err(StatusCode::BAD_REQUEST));
+        assert!(matches!(
+            parse_drep_id(&bech32_id),
+            Err(Error::InvalidDRepId)
+        ));
     }
 }

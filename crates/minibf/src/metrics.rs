@@ -159,14 +159,14 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
 
-            assert_eq!(app.send(request).await, StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(app.send(request).await, StatusCode::BAD_REQUEST);
         }
 
         assert_eq!(
             app.metric_points(DURATION),
             [
-                duration("POST", "/network", 405),
-                duration("_OTHER", "/network", 405),
+                duration("POST", "/network", 400),
+                duration("_OTHER", "/network", 400),
             ]
         );
     }

@@ -1,9 +1,11 @@
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
     Json,
 };
-use dolos_cardano::model::EpochState;
+use dolos_cardano::{model::EpochState, ChainSummary, SHELLEY_PROTOCOL};
 use dolos_core::Domain;
+use pallas::ledger::primitives::Epoch;
 
 use crate::{
     error::Error,
@@ -16,6 +18,12 @@ use crate::{
 
 use super::{current_epoch, load_epoch_state, parse_epoch};
 
+/// Whether `epoch` falls in an era before Shelley. Blockfrost keeps no
+/// protocol parameters for those epochs.
+fn is_byron_epoch(chain: &ChainSummary, epoch: Epoch) -> bool {
+    !chain.is_empty() && *chain.protocol_and_era_for_epoch(epoch).0 < SHELLEY_PROTOCOL
+}
+
 pub async fn by_number_parameters<D: Domain>(
     State(domain): State<Facade<D>>,
     Path(number): Path<String>,
@@ -26,6 +34,11 @@ where
     let epoch = parse_epoch(&number)?;
 
     let (chain, current) = current_epoch(&domain)?;
+
+    if is_byron_epoch(&chain, epoch) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+
     let state = load_epoch_state(&domain, &chain, current, epoch)?;
 
     // Like `build_epoch_content`: the live state of the current epoch can
@@ -45,7 +58,6 @@ mod tests {
     use super::*;
     use crate::routes::epochs::testing::*;
     use crate::test_support::{TestApp, TestFault};
-    use axum::http::StatusCode;
     use blockfrost_openapi::models::epoch_param_content::EpochParamContent;
 
     #[tokio::test]
@@ -53,6 +65,45 @@ mod tests {
         let app = TestApp::new();
         let path = "/epochs/0/parameters";
         let _: EpochParamContent = get_ok(&app, path).await;
+    }
+
+    #[test]
+    fn an_epoch_before_shelley_is_byron() {
+        use dolos_cardano::{EraBoundary, EraState};
+
+        let era = |protocol, epoch| EraState {
+            start: EraBoundary {
+                epoch,
+                slot: epoch * 100,
+                timestamp: epoch * 100,
+            },
+            end: None,
+            epoch_length: 100,
+            slot_length: 1,
+            protocol,
+        };
+        let close = |mut era: EraState, epoch| {
+            era.end = Some(EraBoundary {
+                epoch,
+                slot: epoch * 100,
+                timestamp: epoch * 100,
+            });
+            era
+        };
+
+        let mut chain = ChainSummary::default();
+        assert!(!is_byron_epoch(&chain, 0));
+
+        chain.append_era(0, close(era(0, 0), 1));
+        chain.append_era(1, close(era(1, 1), 208));
+        chain.append_era(2, era(2, 208));
+
+        for epoch in [0, 1, 207] {
+            assert!(is_byron_epoch(&chain, epoch), "{epoch}");
+        }
+        for epoch in [208, 209, 999_999] {
+            assert!(!is_byron_epoch(&chain, epoch), "{epoch}");
+        }
     }
 
     #[tokio::test]
