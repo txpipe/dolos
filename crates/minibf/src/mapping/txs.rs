@@ -915,11 +915,18 @@ impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
         let tx = self.tx()?;
         let redeemers = tx.redeemers();
 
+        // a tx without redeemers needs no execution prices, which the
+        // protocol parameters before Alonzo do not carry
+        if redeemers.is_empty() {
+            return Ok(vec![]);
+        }
+
         let pparms = self.pparams_or_500()?;
 
-        let prices = pparms
-            .execution_costs()
-            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        let prices = pparms.execution_costs().ok_or_else(|| {
+            tracing::error!(tx = %tx.hash(), "no execution prices in effective pparams");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
         let items = redeemers
             .into_iter()
@@ -1463,6 +1470,59 @@ impl IntoModel<Vec<TxContentStakeAddrInner>> for TxModelBuilder<'_> {
             .try_collect()?;
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{byron_block, byron_tx};
+    use dolos_core::TxoRef;
+
+    #[test]
+    fn redeemers_of_a_tx_without_prices_in_its_pparams_are_empty() {
+        let raw = byron_block(
+            11,
+            vec![byron_tx(&[TxoRef([0x77; 32].into(), 0)], &[1_000_000])],
+        );
+        let builder = TxModelBuilder::new(&raw, 0)
+            .unwrap()
+            .with_pparams(PParamsSet::default());
+
+        let items: Vec<TxContentRedeemersInner> = builder.into_model().unwrap();
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn redeemers_of_a_tx_with_redeemers_and_no_prices_are_an_error() {
+        use dolos_testing::synthetic::{
+            build_synthetic_blocks, MintRedeemerConfig, SyntheticBlockConfig,
+        };
+
+        let (blocks, vectors, _) = build_synthetic_blocks(SyntheticBlockConfig {
+            mint_redeemer: Some(MintRedeemerConfig::default()),
+            ..Default::default()
+        });
+        let tx_hash = &vectors.redeemers.unwrap().tx_hashes[0];
+
+        let (raw, order) = blocks
+            .iter()
+            .find_map(|raw| {
+                let block = MultiEraBlock::decode(raw).unwrap();
+                let order = block
+                    .txs()
+                    .iter()
+                    .position(|tx| tx.hash().to_string() == *tx_hash)?;
+                Some((raw, order))
+            })
+            .unwrap();
+
+        let builder = TxModelBuilder::new(raw, order)
+            .unwrap()
+            .with_pparams(PParamsSet::default());
+
+        let result: Result<Vec<TxContentRedeemersInner>, _> = builder.into_model();
+        assert_eq!(result.unwrap_err(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
 
