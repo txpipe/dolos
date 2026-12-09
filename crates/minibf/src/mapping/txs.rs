@@ -2,7 +2,10 @@ use axum::http::StatusCode;
 use futures::future::join_all;
 use itertools::Itertools;
 use pallas::{
-    codec::{minicbor, utils::Bytes},
+    codec::{
+        minicbor,
+        utils::{Bytes, Nullable},
+    },
     crypto::hash::Hash,
     ledger::{
         addresses::{Address, Network},
@@ -690,12 +693,36 @@ impl IntoModel<TxContentCbor> for TxModelBuilder<'_> {
     fn into_model(self) -> Result<TxContentCbor, StatusCode> {
         let tx = self.tx()?;
 
-        let cbor = tx.encode();
-        let cbor = hex::encode(&cbor);
+        let cbor = hex::encode(tx_cbor(&tx));
 
         let tx = TxContentCbor { cbor };
 
         Ok(tx)
+    }
+}
+
+/// The transaction's CBOR as it is on chain, from its original bytes.
+/// A Byron transaction is the tx alone, without the witnesses a block pairs
+/// it with. Shelley, Allegra and Mary transactions have no validity flag:
+/// they are the three elements body, witness set and auxiliary data. Later
+/// eras keep the four element form, whose parts are written from their
+/// original bytes too.
+pub(crate) fn tx_cbor(tx: &MultiEraTx) -> Vec<u8> {
+    match tx {
+        MultiEraTx::Byron(x) => x.transaction.raw_cbor().to_vec(),
+        MultiEraTx::AlonzoCompatible(x, era) if *era < Era::Alonzo => {
+            let mut cbor = vec![0x83];
+            cbor.extend_from_slice(x.transaction_body.raw_cbor());
+            cbor.extend_from_slice(x.transaction_witness_set.raw_cbor());
+
+            match &x.auxiliary_data {
+                Nullable::Some(aux) => cbor.extend_from_slice(aux.raw_cbor()),
+                _ => cbor.push(0xf6),
+            }
+
+            cbor
+        }
+        _ => tx.encode(),
     }
 }
 
@@ -1496,5 +1523,248 @@ mod tests {
 
         let result: Result<Vec<TxContentRedeemersInner>, _> = builder.into_model();
         assert_eq!(result.unwrap_err(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tx_cbor_tests {
+    use super::*;
+    use pallas::codec::minicbor::data::Type;
+    use pallas::ledger::traverse::MultiEraBlock;
+
+    /// The mainnet Byron, Shelley, Allegra and Mary blocks of `testdata/`.
+    pub(crate) fn pre_alonzo_blocks() -> Vec<(&'static str, Vec<u8>)> {
+        include_str!("../../testdata/mainnet-pre-alonzo-blocks.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let (era, cbor) = line.split_once(' ').unwrap();
+                (era, hex::decode(cbor.trim()).unwrap())
+            })
+            .collect()
+    }
+
+    /// Skips the next item, an indefinite array's break included.
+    fn skip(d: &mut minicbor::Decoder) {
+        d.skip().unwrap();
+    }
+
+    /// Calls `each` on every element of the array at the decoder.
+    fn each_element<'a>(
+        d: &mut minicbor::Decoder<'a>,
+        mut each: impl FnMut(&mut minicbor::Decoder<'a>),
+    ) {
+        match d.array().unwrap() {
+            Some(len) => (0..len).for_each(|_| each(d)),
+            None => {
+                while d.datatype().unwrap() != Type::Break {
+                    each(d);
+                }
+                d.set_position(d.position() + 1);
+            }
+        }
+    }
+
+    /// The bytes of the next item.
+    fn item<'a>(d: &mut minicbor::Decoder<'a>) -> &'a [u8] {
+        let start = d.position();
+        skip(d);
+        &d.input()[start..d.position()]
+    }
+
+    /// Each transaction of a Byron, Shelley, Allegra or Mary block as it is
+    /// on chain, cut from the block's bytes without decoding it: the tx of
+    /// each Byron pair, or `[body, witness set, auxiliary data]`.
+    pub(crate) fn on_chain_txs(raw: &[u8]) -> Vec<Vec<u8>> {
+        let mut d = minicbor::Decoder::new(raw);
+        d.array().unwrap();
+        let era = d.u8().unwrap();
+        d.array().unwrap();
+        skip(&mut d); // header
+
+        let mut txs = vec![];
+
+        if era == 1 {
+            d.array().unwrap();
+            each_element(&mut d, |d| {
+                d.array().unwrap();
+                txs.push(item(d).to_vec());
+                skip(d); // witnesses
+            });
+
+            return txs;
+        }
+
+        let mut bodies = vec![];
+        each_element(&mut d, |d| bodies.push(item(d)));
+
+        let mut witnesses = vec![];
+        each_element(&mut d, |d| witnesses.push(item(d)));
+
+        let mut aux = HashMap::new();
+        let len = d.map().unwrap().unwrap();
+        for _ in 0..len {
+            let index = d.u32().unwrap() as usize;
+            aux.insert(index, item(&mut d));
+        }
+
+        for (index, (body, witness)) in bodies.iter().zip(witnesses).enumerate() {
+            let mut tx = vec![0x83];
+            tx.extend_from_slice(body);
+            tx.extend_from_slice(witness);
+            tx.extend_from_slice(aux.get(&index).copied().unwrap_or(&[0xf6]));
+            txs.push(tx);
+        }
+
+        txs
+    }
+
+    #[test]
+    fn pre_alonzo_txs_answer_their_on_chain_bytes() {
+        let mut with_aux = 0;
+
+        for (era, raw) in pre_alonzo_blocks() {
+            let block = MultiEraBlock::decode(&raw).unwrap();
+            let expected = on_chain_txs(&raw);
+            let txs = block.txs();
+
+            assert!(!txs.is_empty(), "{era} block has no txs");
+            assert_eq!(txs.len(), expected.len(), "{era}");
+
+            for (tx, expected) in txs.iter().zip(expected) {
+                let cbor = tx_cbor(tx);
+
+                assert_eq!(cbor, expected, "{era} tx {}", tx.hash());
+                assert_eq!(cbor.len(), tx.size(), "{era} tx {}", tx.hash());
+
+                if era != "byron" {
+                    assert_eq!(cbor[0], 0x83, "{era} tx {}", tx.hash());
+                    with_aux += usize::from(matches!(
+                        tx,
+                        MultiEraTx::AlonzoCompatible(x, _)
+                            if matches!(x.auxiliary_data, Nullable::Some(_))
+                    ));
+                }
+            }
+        }
+
+        assert!(with_aux > 0, "no pre-Alonzo tx with auxiliary data");
+    }
+
+    /// Blockfrost answers a Byron tx without its witnesses: the 821 bytes of
+    /// its `size`, starting `839f82`.
+    #[test]
+    fn a_byron_tx_answers_the_tx_without_its_witnesses() {
+        let pair = include_str!("../../testdata/mainnet-byron-tx.txt")
+            .lines()
+            .find(|line| !line.starts_with('#'))
+            .unwrap();
+        let pair = hex::decode(pair.trim()).unwrap();
+        let tx = MultiEraTx::decode_for_era(Era::Byron, &pair).unwrap();
+
+        let cbor = tx_cbor(&tx);
+
+        let mut d = minicbor::Decoder::new(&pair);
+        d.array().unwrap();
+        assert_eq!(cbor, item(&mut d));
+        assert_eq!(cbor.len(), 821);
+        assert_eq!(cbor.len(), tx.size());
+        assert_eq!(hex::encode(&cbor[..3]), "839f82");
+    }
+
+    fn shelley_tx_bytes() -> Vec<u8> {
+        let hex = include_str!("../../testdata/mainnet-shelley-tx.txt")
+            .lines()
+            .find(|line| !line.starts_with('#'))
+            .unwrap();
+
+        hex::decode(hex.trim()).unwrap()
+    }
+
+    /// Builds the transaction from its three parts, as a block of its era
+    /// does, since the three element form does not decode on its own.
+    fn shelley_tx(bytes: &[u8], era: Era) -> MultiEraTx<'_> {
+        let mut d = minicbor::Decoder::new(bytes);
+        assert_eq!(d.array().unwrap(), Some(3));
+
+        let tx = alonzo::Tx {
+            transaction_body: d.decode().unwrap(),
+            transaction_witness_set: d.decode().unwrap(),
+            success: true,
+            auxiliary_data: d.decode().unwrap(),
+        };
+
+        MultiEraTx::AlonzoCompatible(Box::new(std::borrow::Cow::Owned(tx)), era)
+    }
+
+    #[test]
+    fn a_shelley_tx_answers_its_three_elements_as_on_chain() {
+        let bytes = shelley_tx_bytes();
+        let tx = shelley_tx(&bytes, Era::Shelley);
+
+        let cbor = tx_cbor(&tx);
+
+        assert_eq!(cbor[0], 0x83);
+        assert_eq!(cbor, bytes);
+        assert_eq!(cbor.len(), tx.size());
+    }
+
+    /// Each part of the fixture tx written with its first map key in two bytes
+    /// (`1800` for `00`), and auxiliary data `{1: 1}` likewise, which decode
+    /// alike but re-encode a byte shorter: an answer re-encoding any part
+    /// differs from the bytes on chain.
+    #[test]
+    fn no_part_of_a_pre_alonzo_tx_is_re_encoded() {
+        let on_chain = shelley_tx_bytes();
+        let original = shelley_tx(&on_chain, Era::Shelley);
+
+        let (body, witness_set) = match &original {
+            MultiEraTx::AlonzoCompatible(x, _) => (
+                x.transaction_body.raw_cbor(),
+                x.transaction_witness_set.raw_cbor(),
+            ),
+            _ => unreachable!(),
+        };
+
+        let widen_first_key = |part: &[u8]| {
+            assert!(part[1] < 0x18, "a one byte key");
+            [&part[..1], &[0x18, part[1]], &part[2..]].concat()
+        };
+
+        let mut bytes = vec![0x83];
+        bytes.extend(widen_first_key(body));
+        bytes.extend(widen_first_key(witness_set));
+        bytes.extend([0xa1, 0x18, 0x01, 0x18, 0x01]);
+
+        let tx = shelley_tx(&bytes, Era::Mary);
+
+        let MultiEraTx::AlonzoCompatible(x, _) = &tx else {
+            unreachable!()
+        };
+        let Nullable::Some(aux) = &x.auxiliary_data else {
+            panic!("aux data decodes")
+        };
+        assert_ne!(
+            minicbor::to_vec(&*x.transaction_body).unwrap(),
+            widen_first_key(body)
+        );
+        assert_ne!(
+            minicbor::to_vec(&*x.transaction_witness_set).unwrap(),
+            widen_first_key(witness_set)
+        );
+        assert_ne!(minicbor::to_vec(&**aux).unwrap(), aux.raw_cbor());
+
+        assert_eq!(tx_cbor(&tx), bytes);
+    }
+
+    #[test]
+    fn an_alonzo_tx_keeps_its_validity_flag() {
+        let bytes = shelley_tx_bytes();
+        let tx = shelley_tx(&bytes, Era::Alonzo);
+
+        let cbor = tx_cbor(&tx);
+
+        assert_eq!(cbor[0], 0x84);
+        assert_eq!(cbor, tx.encode());
     }
 }

@@ -35,6 +35,8 @@ pub enum Error {
     InvalidCertIndex,
     InvalidGovActionId,
     InvalidCommitteeId,
+    InvalidDRepId,
+    InvalidLabel,
     /// The path matched no route. Blockfrost answers those with a global
     /// `400`, not a `404`.
     InvalidPath,
@@ -257,6 +259,24 @@ impl IntoResponse for Error {
                     400,
                     "Bad Request",
                     "Invalid or malformed cc credential id.",
+                )),
+            )
+                .into_response(),
+            Error::InvalidDRepId => (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody::new(
+                    400,
+                    "Bad Request",
+                    "Invalid or malformed drep id.",
+                )),
+            )
+                .into_response(),
+            Error::InvalidLabel => (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody::new(
+                    400,
+                    "Bad Request",
+                    "Missing, out of range or malformed label.",
                 )),
             )
                 .into_response(),

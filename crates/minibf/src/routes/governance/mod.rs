@@ -846,6 +846,21 @@ mod tests {
     use bech32::{Bech32, Hrp};
     use pallas::crypto::hash::Hash;
 
+    /// A DRep id that does not parse answers Blockfrost's DRep id body on
+    /// every route that takes one.
+    #[tokio::test]
+    async fn a_malformed_drep_id_answers_its_own_bad_request() {
+        let app = crate::test_support::TestApp::new();
+
+        for id in ["xyz", "drep1xyz"] {
+            for suffix in ["", "/delegators", "/metadata", "/updates", "/votes"] {
+                let path = format!("/governance/dreps/{id}{suffix}");
+                let body = app.get_error_body(&path, StatusCode::BAD_REQUEST).await;
+                assert_eq!(body["message"], "Invalid or malformed drep id.", "{path}");
+            }
+        }
+    }
+
     #[test]
     fn governance_action_id_rejects_bech32m() {
         let tx = Hash::<32>::from([0x11u8; 32]);

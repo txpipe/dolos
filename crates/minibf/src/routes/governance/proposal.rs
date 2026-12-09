@@ -13,7 +13,10 @@ use pallas::{
 
 use crate::{
     error::Error,
-    mapping::{governance::proposals::ProposalModelBuilder, parse_gov_action_id, IntoModel},
+    mapping::{
+        governance::proposals::ProposalModelBuilder, has_uppercase_hex, parse_gov_action_id,
+        IntoModel,
+    },
     Facade,
 };
 
@@ -114,6 +117,9 @@ where
     // Blockfrost matches the hash as text against db-sync, so a malformed
     // one is a lookup that finds nothing rather than a bad request.
     let tx: Hash<32> = tx_hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    if has_uppercase_hex(&tx_hash) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
 
     Ok(read_proposal(&domain, tx, idx).await?)
 }

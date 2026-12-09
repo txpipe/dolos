@@ -184,6 +184,13 @@ const GOV_ACTION_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("gov_action");
 const CC_COLD_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("cc_cold");
 const CC_HOT_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("cc_hot");
 
+/// Whether a hex id from a request path has an uppercase digit. Blockfrost
+/// matches hashes and hex ids as lowercase text, so such an id names nothing
+/// and answers 404, even when its lowercase spelling names a record.
+pub fn has_uppercase_hex(id: &str) -> bool {
+    id.bytes().any(|c| c.is_ascii_uppercase())
+}
+
 #[inline]
 pub fn bech32(hrp: bech32::Hrp, key: impl AsRef<[u8]>) -> Result<String, StatusCode> {
     bech32::encode::<bech32::Bech32>(hrp, key.as_ref())

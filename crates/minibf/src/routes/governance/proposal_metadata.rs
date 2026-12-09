@@ -13,7 +13,7 @@ use pallas::{crypto::hash::Hash, ledger::primitives::conway::Anchor};
 
 use crate::{
     error::Error,
-    mapping::{bech32_gov_action, parse_gov_action_id},
+    mapping::{bech32_gov_action, has_uppercase_hex, parse_gov_action_id},
     offchain::fetch_proposal_metadata,
     Facade,
 };
@@ -68,6 +68,9 @@ where
 {
     let cert_index: u32 = cert_index.parse().map_err(|_| Error::InvalidCertIndex)?;
     let tx: Hash<32> = tx_hash.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if has_uppercase_hex(&tx_hash) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
 
     let anchor = proposal_anchor(&domain, tx, cert_index)?;
 
@@ -181,6 +184,13 @@ mod tests {
             );
             assert_eq!(metadata.bytes, Some(format!("\\x{}", hex::encode(body))));
             assert!(metadata.error.is_none());
+        }
+
+        // A tx hash with an uppercase digit is an unknown proposal, even with
+        // its metadata cached.
+        for hash in crate::routes::assets::testing::uppercase_spellings(&tx) {
+            let path = format!("/governance/proposals/{hash}/0/metadata");
+            assert_status(&app, &path, StatusCode::NOT_FOUND).await;
         }
     }
 

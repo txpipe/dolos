@@ -4,6 +4,8 @@
 use pallas::crypto::hash::Hash;
 use reqwest::StatusCode;
 
+use crate::mapping::has_uppercase_hex;
+
 mod all;
 mod by_datum_hash;
 mod by_datum_hash_cbor;
@@ -22,8 +24,10 @@ pub use by_hash_json::by_hash_json;
 pub use by_hash_redeemers::by_hash_redeemers;
 pub use by_hash_utxos::by_hash_utxos;
 
+/// A script or datum hash that is not lowercase hex of its length names
+/// nothing, so it is Blockfrost's `404`.
 fn parse_script_hash(script_hash: &str) -> Result<Hash<28>, StatusCode> {
-    if script_hash.len() != 56 {
+    if script_hash.len() != 56 || has_uppercase_hex(script_hash) {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(Hash::<28>::from(
@@ -34,7 +38,7 @@ fn parse_script_hash(script_hash: &str) -> Result<Hash<28>, StatusCode> {
 }
 
 fn parse_datum_hash(datum_hash: &str) -> Result<Hash<32>, StatusCode> {
-    if datum_hash.len() != 64 {
+    if datum_hash.len() != 64 || has_uppercase_hex(datum_hash) {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(Hash::<32>::from(

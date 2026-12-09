@@ -74,6 +74,23 @@ mod tests {
         assert_status(&app, &path, StatusCode::NOT_FOUND).await;
     }
 
+    /// Blockfrost finds a datum from its lowercase hex alone: a hash with an
+    /// uppercase digit is a 404, whatever it names.
+    #[tokio::test]
+    async fn scripts_by_datum_hash_uppercase_hex_not_found() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = fixture_app();
+        let datum_hash = app.vectors().datum_hash.clone();
+
+        for hash in uppercase_spellings(&datum_hash) {
+            for route in ["", "/cbor"] {
+                let path = format!("/scripts/datum/{hash}{route}");
+                assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn scripts_by_datum_hash_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::ArchiveStoreError));

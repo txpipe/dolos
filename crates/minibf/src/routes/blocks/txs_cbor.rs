@@ -43,6 +43,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Byron, Shelley, Allegra and Mary blocks answer each tx as on chain.
+    #[tokio::test]
+    async fn blocks_by_hash_or_number_txs_cbor_pre_alonzo_answers_on_chain_bytes() {
+        use crate::mapping::txs::tx_cbor_tests::{on_chain_txs, pre_alonzo_blocks};
+        use pallas::ledger::traverse::MultiEraBlock;
+
+        let blocks = pre_alonzo_blocks();
+        let raws: Vec<_> = blocks
+            .iter()
+            .map(|(_, raw)| std::sync::Arc::new(raw.clone()))
+            .collect();
+        let app = TestApp::new_with_archived_blocks(dolos_cardano::include::mainnet::load(), &raws);
+
+        for (era, raw) in &blocks {
+            let block = MultiEraBlock::decode(raw).unwrap();
+            let path = format!("/blocks/{}/txs/cbor", block.hash());
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(status, StatusCode::OK, "{era} {path}");
+
+            let txs: Vec<BlockContentTxsCborInner> = serde_json::from_slice(&bytes).unwrap();
+            let expected: Vec<_> = block
+                .txs()
+                .iter()
+                .zip(on_chain_txs(raw))
+                .map(|(tx, cbor)| (tx.hash().to_string(), hex::encode(cbor)))
+                .collect();
+            let answered: Vec<_> = txs.into_iter().map(|tx| (tx.tx_hash, tx.cbor)).collect();
+            assert_eq!(answered, expected, "{era} {path}");
+        }
+    }
     use crate::routes::blocks::testing::{assert_status, invalid_block, missing_block};
     use crate::test_support::{TestApp, TestFault};
     use axum::http::StatusCode;
