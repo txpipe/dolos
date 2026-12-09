@@ -1,5 +1,7 @@
 use axum::http::StatusCode;
 
+use crate::mapping::has_uppercase_hex;
+
 mod by_hash;
 mod cbor;
 mod delegations;
@@ -28,11 +30,12 @@ pub use stakes::by_hash_stakes;
 pub use utxos::by_hash_utxos;
 pub use withdrawals::by_hash_withdrawals;
 
-/// The tx hash of a `/txs/{hash}` path. A hash that is not 32 bytes of hex
-/// names no transaction, so it is Blockfrost's `404`, as an unknown one is.
+/// The tx hash of a `/txs/{hash}` path. A hash that is not 32 bytes of
+/// lowercase hex names no transaction, so it is Blockfrost's `404`, as an
+/// unknown one is.
 fn parse_tx_hash(tx_hash: &str) -> Result<Vec<u8>, StatusCode> {
     match hex::decode(tx_hash) {
-        Ok(hash) if hash.len() == 32 => Ok(hash),
+        Ok(hash) if hash.len() == 32 && !has_uppercase_hex(tx_hash) => Ok(hash),
         _ => Err(StatusCode::NOT_FOUND),
     }
 }

@@ -868,7 +868,7 @@ pub(crate) fn decode_policy_id(policy: &str) -> Result<Hash<28>, Error> {
 fn decode_lowercase_id(id: &str, malformed: Error) -> Result<Vec<u8>, Error> {
     let bytes = hex::decode(id).map_err(|_| malformed)?;
 
-    if id.bytes().any(|c| c.is_ascii_uppercase()) {
+    if super::has_uppercase_hex(id) {
         return Err(StatusCode::NOT_FOUND.into());
     }
 

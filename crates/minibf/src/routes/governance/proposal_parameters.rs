@@ -11,8 +11,8 @@ use pallas::crypto::hash::Hash;
 use crate::{
     error::Error,
     mapping::{
-        governance::proposals::ProposalParametersBuilder, integral_json, parse_gov_action_id,
-        IntoModel,
+        governance::proposals::ProposalParametersBuilder, has_uppercase_hex, integral_json,
+        parse_gov_action_id, IntoModel,
     },
     Facade,
 };
@@ -67,6 +67,9 @@ where
     let tx = tx_hash
         .parse::<Hash<32>>()
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    if has_uppercase_hex(&tx_hash) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
 
     Ok(integral_json(read_parameters(&domain, tx, cert_index)?)?)
 }

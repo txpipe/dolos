@@ -16,7 +16,7 @@ use pallas::{
 
 use crate::{
     error::Error,
-    mapping::{parse_gov_action_id, stake_cred_to_address},
+    mapping::{has_uppercase_hex, parse_gov_action_id, stake_cred_to_address},
     pagination::{Order, Pagination, PaginationParameters},
     Facade,
 };
@@ -107,6 +107,9 @@ where
     let Ok(tx) = tx_hash.parse::<Hash<32>>() else {
         return Ok(Json(vec![]));
     };
+    if has_uppercase_hex(&tx_hash) {
+        return Ok(Json(vec![]));
+    }
 
     let page = read_withdrawals(&domain, tx, cert_index, &pagination)?;
 
