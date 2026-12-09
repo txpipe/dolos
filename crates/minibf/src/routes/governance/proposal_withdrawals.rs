@@ -16,7 +16,7 @@ use pallas::{
 
 use crate::{
     error::Error,
-    mapping::{parse_gov_action_id, stake_cred_to_address},
+    mapping::{has_uppercase_hex, parse_gov_action_id, stake_cred_to_address},
     pagination::{Order, Pagination, PaginationParameters},
     Facade,
 };
@@ -107,6 +107,9 @@ where
     let Ok(tx) = tx_hash.parse::<Hash<32>>() else {
         return Ok(Json(vec![]));
     };
+    if has_uppercase_hex(&tx_hash) {
+        return Ok(Json(vec![]));
+    }
 
     let page = read_withdrawals(&domain, tx, cert_index, &pagination)?;
 
@@ -219,6 +222,25 @@ mod tests {
         let path = format!("/governance/proposals/{tx}/0/withdrawals");
 
         assert_eq!(get_withdrawals(&app, &path).await, expected_withdrawals());
+    }
+
+    /// A tx hash with an uppercase digit is an unknown proposal, so a
+    /// proposal that lists withdrawals in lowercase lists none.
+    #[tokio::test]
+    async fn governance_proposal_withdrawals_uppercase_tx_hash_lists_nothing() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = withdrawal_app();
+        let tx = tx_hash_of_block(&app, 0);
+        let path = format!("/governance/proposals/{tx}/0/withdrawals");
+        assert!(!get_withdrawals(&app, &path).await.is_empty());
+
+        for hash in uppercase_spellings(&tx) {
+            let path = format!("/governance/proposals/{hash}/0/withdrawals");
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(status, StatusCode::OK, "unexpected status for {path}");
+            assert_eq!(bytes, b"[]", "unexpected body for {path}");
+        }
     }
 
     #[tokio::test]

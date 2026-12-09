@@ -39,7 +39,7 @@ pub use txs::by_hash_or_number_txs;
 pub use txs_cbor::by_hash_or_number_txs_cbor;
 
 use crate::hacks::genesis_block as genesis;
-use crate::mapping::blocks::BlockModelBuilder;
+use crate::mapping::{blocks::BlockModelBuilder, has_uppercase_hex};
 
 type HashOrNumber = Either<Vec<u8>, u64>;
 
@@ -60,6 +60,10 @@ fn parse_hash_or_number(hash_or_number: &str) -> Result<HashOrNumber, Error> {
         // a hex string of any other length is malformed, not a missing block
         if hash.len() != 32 {
             return Err(Error::InvalidBlockHash);
+        }
+
+        if has_uppercase_hex(hash_or_number) {
+            return Err(StatusCode::NOT_FOUND.into());
         }
 
         Ok(Either::Left(hash))

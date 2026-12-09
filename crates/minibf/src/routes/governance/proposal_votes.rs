@@ -29,7 +29,8 @@ use crate::{
     error::Error,
     mapping::{
         bech32_committee_hot, bech32_drep, bech32_pool,
-        governance::proposals::proposal_closed_epoch, i32_or_500, parse_gov_action_id, IntoModel,
+        governance::proposals::proposal_closed_epoch, has_uppercase_hex, i32_or_500,
+        parse_gov_action_id, IntoModel,
     },
     pagination::{Order, Pagination, PaginationParameters},
     Facade,
@@ -694,6 +695,9 @@ where
     let Ok(tx) = tx_hash.parse::<Hash<32>>() else {
         return Ok(Json(vec![]));
     };
+    if has_uppercase_hex(&tx_hash) {
+        return Ok(Json(vec![]));
+    }
 
     let budget = domain.config.max_scan_items() as usize;
 
@@ -919,6 +923,34 @@ mod tests {
                 counted: true,
             }]
         );
+    }
+
+    /// Blockfrost finds a proposal from the lowercase hex of its tx alone: a
+    /// tx hash with an uppercase digit is an unknown proposal, a 404 on the
+    /// proposal routes and an empty listing of its votes and withdrawals.
+    #[tokio::test]
+    async fn governance_proposal_uppercase_tx_hash_finds_nothing() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = vote_app();
+        let proposal_tx = tx_hash_of_block(&app, 0);
+
+        let path = format!("/governance/proposals/{proposal_tx}/0/votes");
+        assert!(!get_votes(&app, &path).await.is_empty());
+
+        for hash in uppercase_spellings(&proposal_tx) {
+            for route in ["", "/metadata", "/parameters"] {
+                let path = format!("/governance/proposals/{hash}/0{route}");
+                assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+            }
+
+            for route in ["/votes", "/withdrawals"] {
+                let path = format!("/governance/proposals/{hash}/0{route}");
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::OK, "unexpected status for {path}");
+                assert_eq!(bytes, b"[]", "unexpected body for {path}");
+            }
+        }
     }
 
     #[tokio::test]

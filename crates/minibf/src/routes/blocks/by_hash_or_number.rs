@@ -90,6 +90,23 @@ mod tests {
         }
     }
 
+    /// Blockfrost finds a block from its lowercase hex alone: a hash with an
+    /// uppercase digit is a 404 on every block route, whatever it names.
+    #[tokio::test]
+    async fn blocks_by_hash_or_number_uppercase_hex_not_found() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = TestApp::new();
+        let block_hash = app.vectors().block_hash.clone();
+
+        for hash in uppercase_spellings(&block_hash) {
+            for route in ["", "/next", "/previous", "/txs", "/txs/cbor", "/addresses"] {
+                let path = format!("/blocks/{hash}{route}");
+                assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn blocks_by_hash_or_number_not_found() {
         let app = TestApp::new();

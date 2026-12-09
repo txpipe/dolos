@@ -245,6 +245,23 @@ mod tests {
         assert_status(&app, &path, StatusCode::NOT_FOUND).await;
     }
 
+    /// Blockfrost finds a tx from its lowercase hex alone: a hash with an
+    /// uppercase digit is a 404, whatever it names.
+    #[tokio::test]
+    async fn txs_by_hash_uppercase_hex_not_found() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = TestApp::new();
+        let tx_hash = app.vectors().tx_hash.clone();
+
+        for hash in uppercase_spellings(&tx_hash) {
+            for route in ["", "/utxos", "/metadata", "/cbor"] {
+                let path = format!("/txs/{hash}{route}");
+                assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn txs_by_hash_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::ArchiveStoreError));

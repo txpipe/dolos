@@ -11,8 +11,8 @@ use pallas::crypto::hash::Hash;
 use crate::{
     error::Error,
     mapping::{
-        governance::proposals::ProposalParametersBuilder, integral_json, parse_gov_action_id,
-        IntoModel,
+        governance::proposals::ProposalParametersBuilder, has_uppercase_hex, integral_json,
+        parse_gov_action_id, IntoModel,
     },
     Facade,
 };
@@ -67,6 +67,9 @@ where
     let tx = tx_hash
         .parse::<Hash<32>>()
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    if has_uppercase_hex(&tx_hash) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
 
     Ok(integral_json(read_parameters(&domain, tx, cert_index)?)?)
 }
@@ -267,6 +270,23 @@ mod tests {
             .filter(|(_, v)| !v.is_null())
             .sorted_by(|a, b| a.0.cmp(&b.0))
             .collect()
+    }
+
+    /// A tx hash with an uppercase digit is an unknown proposal, so the
+    /// parameters of a parameter change found in lowercase are a 404.
+    #[tokio::test]
+    async fn governance_proposal_parameters_uppercase_tx_hash_not_found() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = parameters_app();
+        let tx = tx_hash_of_block(&app, 0);
+        let path = format!("/governance/proposals/{tx}/0/parameters");
+        assert_status(&app, &path, StatusCode::OK).await;
+
+        for hash in uppercase_spellings(&tx) {
+            let path = format!("/governance/proposals/{hash}/0/parameters");
+            assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+        }
     }
 
     #[tokio::test]
