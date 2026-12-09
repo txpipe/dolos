@@ -29,6 +29,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Byron, Shelley, Allegra or Mary tip answers each tx as on chain.
+    #[tokio::test]
+    async fn blocks_latest_txs_cbor_pre_alonzo_answers_on_chain_bytes() {
+        use crate::mapping::txs::tx_cbor_tests::{on_chain_txs, pre_alonzo_blocks};
+
+        for (era, raw) in pre_alonzo_blocks() {
+            let expected: Vec<_> = on_chain_txs(&raw).into_iter().map(hex::encode).collect();
+            let app = TestApp::new_with_archived_blocks(
+                dolos_cardano::include::mainnet::load(),
+                &[std::sync::Arc::new(raw)],
+            );
+
+            let (status, bytes) = app.get_bytes("/blocks/latest/txs/cbor").await;
+            assert_eq!(status, StatusCode::OK, "{era}");
+
+            let txs: Vec<BlockContentTxsCborInner> = serde_json::from_slice(&bytes).unwrap();
+            let answered: Vec<_> = txs.into_iter().map(|tx| tx.cbor).collect();
+            assert_eq!(answered, expected, "{era}");
+        }
+    }
     use crate::routes::blocks::testing::assert_status;
     use crate::test_support::{TestApp, TestFault};
     use axum::http::StatusCode;
