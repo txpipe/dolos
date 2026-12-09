@@ -272,6 +272,23 @@ mod tests {
             .collect()
     }
 
+    /// A tx hash with an uppercase digit is an unknown proposal, so the
+    /// parameters of a parameter change found in lowercase are a 404.
+    #[tokio::test]
+    async fn governance_proposal_parameters_uppercase_tx_hash_not_found() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = parameters_app();
+        let tx = tx_hash_of_block(&app, 0);
+        let path = format!("/governance/proposals/{tx}/0/parameters");
+        assert_status(&app, &path, StatusCode::OK).await;
+
+        for hash in uppercase_spellings(&tx) {
+            let path = format!("/governance/proposals/{hash}/0/parameters");
+            assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+        }
+    }
+
     #[tokio::test]
     async fn governance_proposal_parameters_happy_path() {
         let app = parameters_app();

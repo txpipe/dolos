@@ -224,6 +224,25 @@ mod tests {
         assert_eq!(get_withdrawals(&app, &path).await, expected_withdrawals());
     }
 
+    /// A tx hash with an uppercase digit is an unknown proposal, so a
+    /// proposal that lists withdrawals in lowercase lists none.
+    #[tokio::test]
+    async fn governance_proposal_withdrawals_uppercase_tx_hash_lists_nothing() {
+        use crate::routes::assets::testing::uppercase_spellings;
+
+        let app = withdrawal_app();
+        let tx = tx_hash_of_block(&app, 0);
+        let path = format!("/governance/proposals/{tx}/0/withdrawals");
+        assert!(!get_withdrawals(&app, &path).await.is_empty());
+
+        for hash in uppercase_spellings(&tx) {
+            let path = format!("/governance/proposals/{hash}/0/withdrawals");
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(status, StatusCode::OK, "unexpected status for {path}");
+            assert_eq!(bytes, b"[]", "unexpected body for {path}");
+        }
+    }
+
     #[tokio::test]
     async fn governance_proposal_withdrawals_orders_and_paginates() {
         let app = withdrawal_app();

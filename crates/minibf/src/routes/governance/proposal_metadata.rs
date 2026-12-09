@@ -185,6 +185,13 @@ mod tests {
             assert_eq!(metadata.bytes, Some(format!("\\x{}", hex::encode(body))));
             assert!(metadata.error.is_none());
         }
+
+        // A tx hash with an uppercase digit is an unknown proposal, even with
+        // its metadata cached.
+        for hash in crate::routes::assets::testing::uppercase_spellings(&tx) {
+            let path = format!("/governance/proposals/{hash}/0/metadata");
+            assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+        }
     }
 
     #[tokio::test]
