@@ -2,7 +2,10 @@ use axum::http::StatusCode;
 use futures::future::join_all;
 use itertools::Itertools;
 use pallas::{
-    codec::{minicbor, utils::Bytes},
+    codec::{
+        minicbor,
+        utils::{Bytes, Nullable},
+    },
     crypto::hash::Hash,
     ledger::{
         addresses::{Address, Network},
@@ -690,12 +693,33 @@ impl IntoModel<TxContentCbor> for TxModelBuilder<'_> {
     fn into_model(self) -> Result<TxContentCbor, StatusCode> {
         let tx = self.tx()?;
 
-        let cbor = tx.encode();
-        let cbor = hex::encode(&cbor);
+        let cbor = hex::encode(tx_cbor(&tx));
 
         let tx = TxContentCbor { cbor };
 
         Ok(tx)
+    }
+}
+
+/// The transaction's CBOR as it is on chain, from its original bytes.
+/// Shelley, Allegra and Mary transactions have no validity flag: they are the
+/// three elements body, witness set and auxiliary data. Later eras keep the
+/// four element form, whose parts are written from their original bytes too.
+pub(crate) fn tx_cbor(tx: &MultiEraTx) -> Vec<u8> {
+    match tx {
+        MultiEraTx::AlonzoCompatible(x, era) if *era < Era::Alonzo => {
+            let mut cbor = vec![0x83];
+            cbor.extend_from_slice(x.transaction_body.raw_cbor());
+            cbor.extend_from_slice(x.transaction_witness_set.raw_cbor());
+
+            match &x.auxiliary_data {
+                Nullable::Some(aux) => cbor.extend_from_slice(aux.raw_cbor()),
+                _ => cbor.push(0xf6),
+            }
+
+            cbor
+        }
+        _ => tx.encode(),
     }
 }
 
@@ -1436,5 +1460,58 @@ impl IntoModel<Vec<TxContentStakeAddrInner>> for TxModelBuilder<'_> {
             .try_collect()?;
 
         Ok(items)
+    }
+}
+
+#[cfg(test)]
+mod tx_cbor_tests {
+    use super::*;
+
+    fn shelley_tx_bytes() -> Vec<u8> {
+        let hex = include_str!("../../testdata/mainnet-shelley-tx.txt")
+            .lines()
+            .find(|line| !line.starts_with('#'))
+            .unwrap();
+
+        hex::decode(hex.trim()).unwrap()
+    }
+
+    /// Builds the transaction from its three parts, as a block of its era
+    /// does, since the three element form does not decode on its own.
+    fn shelley_tx(bytes: &[u8], era: Era) -> MultiEraTx<'_> {
+        let mut d = minicbor::Decoder::new(bytes);
+        assert_eq!(d.array().unwrap(), Some(3));
+
+        let tx = alonzo::Tx {
+            transaction_body: d.decode().unwrap(),
+            transaction_witness_set: d.decode().unwrap(),
+            success: true,
+            auxiliary_data: d.decode().unwrap(),
+        };
+
+        MultiEraTx::AlonzoCompatible(Box::new(std::borrow::Cow::Owned(tx)), era)
+    }
+
+    #[test]
+    fn a_shelley_tx_answers_its_three_elements_as_on_chain() {
+        let bytes = shelley_tx_bytes();
+        let tx = shelley_tx(&bytes, Era::Shelley);
+
+        let cbor = tx_cbor(&tx);
+
+        assert_eq!(cbor[0], 0x83);
+        assert_eq!(cbor, bytes);
+        assert_eq!(cbor.len(), tx.size());
+    }
+
+    #[test]
+    fn an_alonzo_tx_keeps_its_validity_flag() {
+        let bytes = shelley_tx_bytes();
+        let tx = shelley_tx(&bytes, Era::Alonzo);
+
+        let cbor = tx_cbor(&tx);
+
+        assert_eq!(cbor[0], 0x84);
+        assert_eq!(cbor, tx.encode());
     }
 }

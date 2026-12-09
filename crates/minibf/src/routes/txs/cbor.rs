@@ -41,7 +41,11 @@ mod tests {
         let app = TestApp::new();
         let tx_hash = app.vectors().tx_hash.as_str();
         let path = format!("/txs/{tx_hash}/cbor");
-        let _: TxContentCbor = get_ok(&app, &path).await;
+        let body: TxContentCbor = get_ok(&app, &path).await;
+        let cbor = hex::decode(&body.cbor).unwrap();
+        assert_eq!(cbor[0], 0x84);
+        let tx = pallas::ledger::traverse::MultiEraTx::decode(&cbor).unwrap();
+        assert_eq!(tx.hash().to_string(), tx_hash);
     }
 
     #[tokio::test]

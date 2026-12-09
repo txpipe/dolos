@@ -353,7 +353,7 @@ impl<'a> IntoModel<Vec<BlockContentTxsCborInner>> for BlockModelBuilder<'a> {
             .iter()
             .map(|tx| BlockContentTxsCborInner {
                 tx_hash: tx.hash().to_string(),
-                cbor: hex::encode(tx.encode()),
+                cbor: hex::encode(super::txs::tx_cbor(tx)),
             })
             .collect();
 
