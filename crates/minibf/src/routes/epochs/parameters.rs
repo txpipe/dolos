@@ -1,8 +1,9 @@
+use axum::http::StatusCode;
 use axum::{
     extract::{Path, State},
     Json,
 };
-use dolos_cardano::model::EpochState;
+use dolos_cardano::model::{EpochState, SHELLEY_PROTOCOL};
 use dolos_core::Domain;
 
 use crate::{
@@ -26,6 +27,13 @@ where
     let epoch = parse_epoch(&number)?;
 
     let (chain, current) = current_epoch(&domain)?;
+
+    // Blockfrost keeps no protocol parameters for a Byron epoch.
+    let (protocol, _) = chain.protocol_and_era_for_epoch(epoch);
+    if *protocol < SHELLEY_PROTOCOL {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
+
     let state = load_epoch_state(&domain, &chain, current, epoch)?;
 
     // Like `build_epoch_content`: the live state of the current epoch can

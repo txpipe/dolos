@@ -357,6 +357,35 @@ mod tests {
         }
     }
 
+    /// Preprod opens in Byron, so its epoch 0 has no parameters to answer.
+    /// Preview opens past Byron, so its epoch 0 has them.
+    #[tokio::test]
+    async fn parameters_of_a_byron_epoch_are_not_found() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse as _;
+
+        async fn status_for(genesis: dolos_core::Genesis) -> StatusCode {
+            let facade = facade_for(genesis);
+            match by_number_parameters(State(facade), Path("0".to_string())).await {
+                Ok(_) => StatusCode::OK,
+                Err(err) => err.into_response().status(),
+            }
+        }
+
+        assert_eq!(
+            status_for(dolos_cardano::include::preprod::load()).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(dolos_cardano::include::mainnet::load()).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status_for(dolos_cardano::include::preview::load()).await,
+            StatusCode::OK
+        );
+    }
+
     #[test]
     fn build_epoch_content_block_times_include_slot_zero() {
         use dolos_cardano::model::RollingStats;
