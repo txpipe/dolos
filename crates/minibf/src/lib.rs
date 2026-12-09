@@ -789,7 +789,10 @@ where
         .route(
             "/governance/proposals/{gov_action_id}/votes",
             get(routes::governance::proposal_votes_by_gov_action::<D>),
-        );
+        )
+        // Blockfrost answers a route asked with a method it does not serve as
+        // a path it does not serve, not with a `405`.
+        .method_not_allowed_fallback(routes::invalid_path);
 
     // The fallback and layers go on the outer router, so a path outside the
     // prefix answers like any unmatched path, and the trace span sees the
@@ -1269,18 +1272,60 @@ mod content_type_tests {
         }
     }
 
+    /// A route asked with a method it does not serve answers what an unknown
+    /// path answers, under a route prefix too. The POST route keeps its method.
+    #[tokio::test]
+    async fn a_wrong_method_answers_invalid_path() {
+        for (app, prefix) in [
+            (TestApp::new(), ""),
+            (TestApp::new_with_route_prefix("/api/v0"), "/api/v0"),
+        ] {
+            for (method, path) in [
+                (Method::POST, "/health"),
+                (Method::POST, "/network"),
+                (Method::POST, "/blocks/latest"),
+                (Method::POST, "/epochs/latest"),
+                (Method::POST, "/governance/dreps"),
+                (Method::POST, &format!("/txs/{}", "0".repeat(64))),
+                (Method::DELETE, "/health"),
+                (Method::GET, "/tx/submit"),
+            ] {
+                let path = format!("{prefix}{path}");
+                let request = Request::builder()
+                    .method(method.clone())
+                    .uri(&path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap();
+                let (status, headers, bytes) = app.respond(request).await;
+
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
+                assert_eq!(content_type(&headers), Some(JSON), "{method} {path}");
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body["message"],
+                    "Invalid path. Please check https://docs.txpipe.io/dolos/apis/minibf",
+                    "{method} {path}"
+                );
+            }
+
+            // `/tx/submit` still takes a POST, and refuses a body not declared as CBOR
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("{prefix}/tx/submit"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let (status, _, _) = app.respond(request).await;
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+    }
+
     /// A response that is not JSON keeps its own content type, or none.
     #[tokio::test]
     async fn other_bodies_keep_their_content_type() {
-        let app = TestApp::new();
-        let request = Request::builder()
-            .method(Method::DELETE)
-            .uri("/health")
-            .body(Body::empty())
-            .unwrap();
-        let (status, headers, _) = app.respond(request).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-        assert_eq!(content_type(&headers), None);
+        let response = super::json_charset(StatusCode::NO_CONTENT.into_response()).await;
+        assert_eq!(content_type(response.headers()), None);
 
         for media_type in [
             "application/cbor",
