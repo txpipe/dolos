@@ -70,6 +70,25 @@ fn drep_distribution<D: Domain>(domain: &Facade<D>) -> Result<BTreeMap<DRep, u64
     Ok(distribution)
 }
 
+/// The `cert_index` of a `/governance/proposals/{tx_hash}/{cert_index}` path.
+///
+/// Blockfrost reads any integer here and looks the proposal up by it, so an
+/// index no action can have, a negative one or one past `u32`, is `None`: a
+/// proposal that is not found, not a bad request. Anything that is not an
+/// integer is [`Error::InvalidCertIndex`].
+pub(crate) fn parse_cert_index(raw: &str) -> Result<Option<u32>, Error> {
+    if let Ok(index) = raw.parse::<i128>() {
+        return Ok(u32::try_from(index).ok());
+    }
+
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    if !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        return Ok(None);
+    }
+
+    Err(Error::InvalidCertIndex)
+}
+
 /// Whether the row is a Conway governance action rather than a pre-Conway
 /// protocol update.
 ///
@@ -859,6 +878,62 @@ mod tests {
                 assert_eq!(body["message"], "Invalid or malformed drep id.", "{path}");
             }
         }
+    }
+
+    /// Blockfrost reads any integer as the index and finds no proposal under
+    /// one no action can have; only a value that is not an integer is a bad
+    /// request.
+    #[test]
+    fn cert_index_reads_any_integer() {
+        for (raw, index) in [("0", 0), ("+0", 0), ("-0", 0), ("00", 0), ("7", 7)] {
+            assert!(
+                matches!(parse_cert_index(raw), Ok(Some(read)) if read == index),
+                "{raw}"
+            );
+        }
+
+        for raw in [
+            "-1",
+            "-2147483648",
+            "-2147483649",
+            "4294967296",
+            "99999999999999999999999999999999999999999999",
+        ] {
+            assert!(matches!(parse_cert_index(raw), Ok(None)), "{raw}");
+        }
+
+        for raw in ["abc", "1.5", "", "-", "+", "1-", "--1"] {
+            assert!(
+                matches!(parse_cert_index(raw), Err(Error::InvalidCertIndex)),
+                "{raw}"
+            );
+        }
+    }
+
+    /// A negative index names no proposal, of a transaction that has one
+    /// too: the proposal, its metadata and its parameters are not found, and
+    /// its votes and withdrawals are empty lists.
+    #[tokio::test]
+    async fn a_negative_cert_index_names_no_proposal() {
+        let app = proposal_app();
+        let tx = tx_hash_of_block(&app, 0);
+        let base = format!("/governance/proposals/{tx}");
+
+        for suffix in ["", "/metadata", "/parameters"] {
+            let path = format!("{base}/-1{suffix}");
+            let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+            assert_eq!(body, crate::test_support::not_found_body(), "{path}");
+        }
+
+        for suffix in ["/votes", "/withdrawals"] {
+            let path = format!("{base}/-1{suffix}");
+            let (status, bytes) = app.get_bytes(&path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(bytes, b"[]", "{path}");
+        }
+
+        let (status, _) = app.get_bytes(&format!("{base}/0")).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[test]

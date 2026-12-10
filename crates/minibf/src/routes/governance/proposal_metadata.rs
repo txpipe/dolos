@@ -18,7 +18,7 @@ use crate::{
     Facade,
 };
 
-use super::read_proposal_row;
+use super::{parse_cert_index, read_proposal_row};
 
 /// This function builds the common fields for a proposal metadata response.
 ///
@@ -66,7 +66,7 @@ pub async fn proposal_metadata<D: Domain>(
 where
     Option<ProposalState>: From<D::Entity>,
 {
-    let cert_index: u32 = cert_index.parse().map_err(|_| Error::InvalidCertIndex)?;
+    let cert_index = parse_cert_index(&cert_index)?.ok_or(StatusCode::NOT_FOUND)?;
     let tx: Hash<32> = tx_hash.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
     if has_uppercase_hex(&tx_hash) {
         return Err(StatusCode::NOT_FOUND.into());

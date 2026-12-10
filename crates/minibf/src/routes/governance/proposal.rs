@@ -20,7 +20,7 @@ use crate::{
     Facade,
 };
 
-use super::{is_gov_action, read_proposal_row};
+use super::{is_gov_action, parse_cert_index, read_proposal_row};
 
 /// Recover the submitted `GovAction` from the archived proposal tx. Returns
 /// `None` when the tx is absent (pruned archive), pre-Conway, or carries no
@@ -112,7 +112,7 @@ where
     D: Domain + Clone + Send + Sync + 'static,
     Option<ProposalState>: From<D::Entity>,
 {
-    let idx: u32 = cert_index.parse().map_err(|_| Error::InvalidCertIndex)?;
+    let idx = parse_cert_index(&cert_index)?.ok_or(StatusCode::NOT_FOUND)?;
 
     // Blockfrost matches the hash as text against db-sync, so a malformed
     // one is a lookup that finds nothing rather than a bad request.
