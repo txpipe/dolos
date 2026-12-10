@@ -66,27 +66,40 @@ pub struct PaginationNumberAndIndex {
     pub index: Option<usize>,
 }
 
+/// The highest block height and the highest index Blockfrost reads in a
+/// `from` or `to`: it keeps both as 32-bit signed integers.
+const MAX_FROM_TO_PART: u64 = i32::MAX as u64;
+
 impl TryFrom<String> for PaginationNumberAndIndex {
     type Error = PaginationError;
 
+    /// Reads `height` or `height:index`. Blockfrost refuses a third part,
+    /// and a height or an index past [`MAX_FROM_TO_PART`].
     fn try_from(value: String) -> Result<Self, Self::Error> {
         let mut parts = value.split(':');
         let Some(number) = parts.next() else {
             return Err(PaginationError::InvalidFromTo);
         };
-        let Ok(number) = number.parse() else {
-            return Err(PaginationError::InvalidFromTo);
-        };
+        let number = number
+            .parse::<u64>()
+            .ok()
+            .filter(|number| *number <= MAX_FROM_TO_PART)
+            .ok_or(PaginationError::InvalidFromTo)?;
 
-        let index = if let Some(index) = parts.next() {
-            Some(
+        let index = match parts.next() {
+            Some(index) => Some(
                 index
                     .parse::<usize>()
-                    .map_err(|_| PaginationError::InvalidFromTo)?,
-            )
-        } else {
-            None
+                    .ok()
+                    .filter(|index| *index as u64 <= MAX_FROM_TO_PART)
+                    .ok_or(PaginationError::InvalidFromTo)?,
+            ),
+            None => None,
         };
+
+        if parts.next().is_some() {
+            return Err(PaginationError::InvalidFromTo);
+        }
 
         Ok(Self { number, index })
     }
@@ -542,6 +555,42 @@ mod tests {
         assert!(!pagination.should_skip(124, 1));
         assert!(!pagination.should_skip(124, 3));
         assert!(pagination.should_skip(124, 4));
+    }
+
+    /// The spellings of `from` and `to` live Blockfrost refuses with a 400,
+    /// and the ones next to them it reads.
+    #[test]
+    fn from_and_to_read_a_height_and_an_index_within_blockfrost_range() {
+        let read = |value: &str| PaginationNumberAndIndex::try_from(value.to_string());
+
+        for refused in [
+            "1:2:3",
+            "4000000:1:",
+            "1::",
+            "2147483648",
+            "1:2147483648",
+            "99999999999999999999",
+            "1:",
+            ":1",
+            "1:-1",
+            "1.0",
+        ] {
+            assert!(
+                matches!(read(refused), Err(PaginationError::InvalidFromTo)),
+                "{refused}"
+            );
+        }
+
+        for (value, number, index) in [
+            ("0", 0, None),
+            ("2147483647", 2_147_483_647, None),
+            ("1:2147483647", 1, Some(2_147_483_647)),
+            ("0:0", 0, Some(0)),
+            ("01:02", 1, Some(2)),
+        ] {
+            let parsed = read(value).unwrap_or_else(|_| panic!("{value} is read"));
+            assert_eq!((parsed.number, parsed.index), (number, index), "{value}");
+        }
     }
 
     #[tokio::test]
