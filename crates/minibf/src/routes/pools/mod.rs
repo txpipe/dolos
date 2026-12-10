@@ -53,22 +53,115 @@ pub use updates::by_id_updates;
 pub use votes::by_id_votes;
 
 /// A pool's live stake against the saturation point: `stake` over
-/// `supply / optimal`, as an `f64`.
+/// `supply / optimal`, as Blockfrost answers it.
 ///
-/// The quotient is taken exactly and rounded once. The supply is past 2^53,
-/// so turning it into an `f64` before dividing rounds twice and moves the
-/// last digit of the result away from the one Blockfrost answers.
+/// Blockfrost takes both divisions in PostgreSQL `numeric` and casts the
+/// result to a float. Each division is rounded there, so the last digit can
+/// differ from the exact quotient's, and from a division in `f64`, which
+/// also rounds the supply, past 2^53, before it divides. [`Numeric`]
+/// repeats what PostgreSQL does.
 fn live_saturation(stake: u64, optimal: u64, supply: u64) -> f64 {
-    use num_traits::ToPrimitive as _;
-
-    if supply == 0 {
+    if optimal == 0 || supply == 0 {
         return 0.0;
     }
 
-    let numerator = num_bigint::BigInt::from(u128::from(stake) * u128::from(optimal));
-    num_rational::BigRational::new(numerator, supply.into())
-        .to_f64()
-        .unwrap_or_default()
+    let saturation_point = Numeric::from(supply).div(&Numeric::from(optimal));
+
+    Numeric::from(stake).div(&saturation_point).to_f64()
+}
+
+/// A decimal as PostgreSQL's `numeric` holds one that is not negative:
+/// `digits / 10^scale`.
+struct Numeric {
+    digits: num_bigint::BigUint,
+    scale: u32,
+}
+
+impl From<u64> for Numeric {
+    fn from(value: u64) -> Self {
+        Self {
+            digits: value.into(),
+            scale: 0,
+        }
+    }
+}
+
+impl Numeric {
+    /// The fewest significant digits a PostgreSQL quotient carries
+    /// (`NUMERIC_MIN_SIG_DIGITS`).
+    const MIN_SIG_DIGITS: i64 = 16;
+
+    /// The decimal digits in one of the base-10000 digits PostgreSQL counts
+    /// in (`DEC_DIGITS`).
+    const DEC_DIGITS: i64 = 4;
+
+    /// The largest scale PostgreSQL gives a quotient
+    /// (`NUMERIC_MAX_DISPLAY_SCALE`).
+    const MAX_SCALE: i64 = 1000;
+
+    /// The position of the first base-10000 digit, counted from the one
+    /// before the decimal point, and that digit: PostgreSQL's weight and
+    /// first digit. Both are zero for zero.
+    fn first_digit(&self) -> (i64, u32) {
+        use num_traits::Zero as _;
+
+        if self.digits.is_zero() {
+            return (0, 0);
+        }
+
+        let decimal = self.digits.to_string();
+        // the power of ten of the first decimal digit
+        let exponent = decimal.len() as i64 - 1 - i64::from(self.scale);
+        // how many decimal digits of the first base-10000 digit are there
+        let width = exponent.rem_euclid(Self::DEC_DIGITS) as usize + 1;
+        let digit = decimal
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .take(width)
+            .fold(0, |digit, byte| digit * 10 + u32::from(byte - b'0'));
+
+        (exponent.div_euclid(Self::DEC_DIGITS), digit)
+    }
+
+    /// `self / divisor` as PostgreSQL divides two `numeric`s: at the scale
+    /// its `select_div_scale` picks, rounded half away from zero. The
+    /// divisor is not zero.
+    fn div(&self, divisor: &Self) -> Self {
+        let (weight, first) = self.first_digit();
+        let (divisor_weight, divisor_first) = divisor.first_digit();
+
+        let mut quotient_weight = weight - divisor_weight;
+        if first <= divisor_first {
+            quotient_weight -= 1;
+        }
+
+        let scale = (Self::MIN_SIG_DIGITS - quotient_weight * Self::DEC_DIGITS)
+            .max(self.scale.into())
+            .max(divisor.scale.into())
+            .clamp(0, Self::MAX_SCALE) as u32;
+
+        let ten = num_bigint::BigUint::from(10u8);
+        let numerator = &self.digits * ten.pow(divisor.scale + scale);
+        let denominator = &divisor.digits * ten.pow(self.scale);
+
+        let mut digits = &numerator / &denominator;
+        let remainder = numerator - &digits * &denominator;
+        if remainder * 2u8 >= denominator {
+            digits += 1u8;
+        }
+
+        Self { digits, scale }
+    }
+
+    /// The float PostgreSQL casts this to: the one nearest the decimal it
+    /// prints.
+    fn to_f64(&self) -> f64 {
+        let scale = self.scale as usize;
+        let digits = format!("{:0>width$}", self.digits.to_string(), width = scale + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - scale);
+
+        format!("{whole}.{fraction}").parse().unwrap_or_default()
+    }
 }
 
 fn compute_live_pledge<D: Domain>(
@@ -888,7 +981,7 @@ mod tests {
     /// answered for them, at a supply of 37732711702378086 and 500 pools.
     /// Dividing in `f64` gives another last digit for the first.
     #[test]
-    fn live_saturation_rounds_the_exact_quotient_once() {
+    fn live_saturation_is_the_one_blockfrost_answers() {
         const SUPPLY: u64 = 37_732_711_702_378_086;
 
         for (stake, saturation) in [
@@ -906,8 +999,58 @@ mod tests {
 
         assert_eq!(live_saturation(1, 500, 0), 0.0);
         assert_eq!(live_saturation(1, 0, SUPPLY), 0.0);
-        assert_eq!(live_saturation(u64::MAX, u64::MAX, 1), 3.402823669209385e38);
     }
+
+    /// What PostgreSQL 17 answers for
+    /// `(stake::numeric / (supply::numeric / optimal))::float`. The first
+    /// three differ in the last digit from the exact quotient rounded once.
+    #[test]
+    fn live_saturation_rounds_as_postgresql_numeric_does() {
+        use num_traits::ToPrimitive as _;
+
+        const SUPPLY: u64 = 37_732_711_702_378_086;
+
+        let rounded_once = |stake: u64| {
+            let numerator = num_bigint::BigInt::from(u128::from(stake) * 500);
+            num_rational::BigRational::new(numerator, SUPPLY.into())
+                .to_f64()
+                .unwrap()
+        };
+
+        for (stake, saturation) in [
+            (1_993_322_936_310, 0.026413724940213767),
+            (76_774_292_337_052, 1.0173439553274053),
+            (19_640_430_755, 0.0002602573452700216),
+        ] {
+            assert_eq!(live_saturation(stake, 500, SUPPLY), saturation, "{stake}");
+            assert_ne!(rounded_once(stake), saturation, "{stake}");
+        }
+
+        for (stake, optimal, supply, saturation) in [
+            (1, 1, 45_000_000_000_000_000, 2.2222222222222222e-17),
+            (
+                5_000_000_000_000,
+                150,
+                31_000_000_000_000_000,
+                0.024193548387096774,
+            ),
+            (3, 2_147_483_647, 7, 920350134.4285715),
+            (
+                123_456_789_012_345,
+                10_001,
+                45_000_000_000_000_000,
+                27.437585486943608,
+            ),
+            (u64::MAX, u64::MAX, 1, 3.402823669209385e38),
+        ] {
+            assert_eq!(
+                live_saturation(stake, optimal, supply),
+                saturation,
+                "{stake} {optimal} {supply}"
+            );
+        }
+    }
+
     use crate::{
         routes::pools::testing::{error_mismatch, registered_pool_app, NOT_FOUND_MESSAGE},
         test_support::{

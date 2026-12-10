@@ -751,6 +751,63 @@ mod tests {
         }
     }
 
+    /// At a supply past 2^53 the saturation is what PostgreSQL answers for
+    /// Blockfrost's expression at this stake, supply and pool count, on both
+    /// routes. A division in `f64` gives `0.00792411748206413`.
+    #[tokio::test]
+    async fn the_saturation_at_a_real_supply_is_the_one_blockfrost_answers() {
+        const SUPPLY: u64 = 37_732_711_702_378_086;
+        const STAKE: u64 = 1_993_322_936_310;
+        const SATURATION: f64 = 0.007924117482064131;
+
+        let app = TestApp::new();
+        let facade = app.facade();
+        let operator = crate::routes::pools::testing::vector_pool(&app);
+
+        let k = facade
+            .get_current_effective_pparams()
+            .unwrap()
+            .ensure_k()
+            .unwrap();
+        assert_eq!(k, 150);
+        assert_ne!(STAKE as f64 * k as f64 / SUPPLY as f64, SATURATION);
+
+        let mut epoch = active_epoch(&app);
+        let moved = SUPPLY - epoch.initial_pots.circulating();
+        epoch.initial_pots.reserves -= moved;
+        epoch.initial_pots.utxos += moved;
+        assert_eq!(epoch.initial_pots.circulating(), SUPPLY);
+        write_epoch(&app, &epoch);
+
+        let (live, _, _) = scanned(&app);
+        let added = account(
+            0xee,
+            STAKE - live[&operator].stake,
+            PoolDelegation::Pool(operator),
+            Some(1),
+            None,
+        );
+
+        let writer = facade.state().start_writer().expect("state writer");
+        writer
+            .write_entity_typed(&AccountKey::from(&added.credential), &added)
+            .unwrap();
+        writer.commit().unwrap();
+
+        let id = crate::mapping::bech32_pool(operator).unwrap();
+        let served: Pool = get(&app, &format!("/pools/{id}")).await;
+        assert_eq!(served.live_stake, STAKE.to_string());
+        assert_eq!(served.live_saturation, SATURATION);
+
+        let listed: Vec<PoolListExtendedInner> = get(&app, "/pools/extended?count=100").await;
+        let row = listed
+            .into_iter()
+            .find(|row| row.pool_id == id)
+            .expect("the vector pool is listed");
+        assert_eq!(row.live_stake, STAKE.to_string());
+        assert_eq!(row.live_saturation, SATURATION);
+    }
+
     /// `live_pledge` is still read from the owners' accounts, beside the
     /// cached live stake: an owner delegating to its own pool counts in both.
     #[tokio::test]
