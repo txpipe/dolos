@@ -7,7 +7,10 @@ use dolos_core::Domain;
 use ed25519_bip32::{DerivationScheme, XPub};
 use pallas::{
     crypto::hash::{Hash, Hasher},
-    ledger::addresses::{Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart},
+    ledger::addresses::{
+        Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart, StakeAddress,
+        StakePayload,
+    },
 };
 
 use crate::{error::Error, Facade};
@@ -17,8 +20,8 @@ use crate::{error::Error, Facade};
 const HARDENED_OFFSET: u32 = 0x8000_0000;
 
 /// These values identify the CIP-1852 staking role and index. Each derived
-/// address uses the stake credential from the `2/0` child of the account key.
-/// The payment role and index do not change this credential.
+/// base address uses the stake credential from the `2/0` child of the account
+/// key. The payment role and index do not change this credential.
 const STAKING_ROLE: u32 = 2;
 const STAKING_INDEX: u32 = 0;
 
@@ -61,6 +64,28 @@ fn derive_base_address(
     ))
 }
 
+/// This function derives the address Blockfrost answers for `role` and
+/// `index`. The staking role names a stake key, so its address is the stake
+/// address of the `2/index` child. Every other role gives a base address.
+fn derive_address(
+    account_xpub: &XPub,
+    role: u32,
+    index: u32,
+    network: Network,
+) -> Result<String, Error> {
+    if role == STAKING_ROLE {
+        let stake = credential(account_xpub, role, index)?;
+
+        return StakeAddress::new(network, StakePayload::Stake(stake))
+            .to_bech32()
+            .map_err(|_| Error::InvalidXpub);
+    }
+
+    derive_base_address(account_xpub, role, index, network)?
+        .to_bech32()
+        .map_err(|_| Error::InvalidXpub)
+}
+
 pub async fn xpub_address<D>(
     Path((xpub, role, index)): Path<(String, String, String)>,
     State(domain): State<Facade<D>>,
@@ -82,9 +107,7 @@ where
 
     let network = domain.get_network_id()?;
 
-    let address = derive_base_address(&account_xpub, role, index, network)?
-        .to_bech32()
-        .map_err(|_| Error::InvalidXpub)?;
+    let address = derive_address(&account_xpub, role, index, network)?;
 
     Ok(Json(UtilsAddressesXpub::new(
         xpub,
@@ -103,10 +126,8 @@ mod tests {
     /// Thus, the test does not require a domain.
     fn derive(xpub: &str, role: u32, index: u32, network: Network) -> String {
         let account_xpub = parse_account_xpub(xpub).expect("The xpub must be valid.");
-        derive_base_address(&account_xpub, role, index, network)
+        derive_address(&account_xpub, role, index, network)
             .expect("The function cannot derive the address.")
-            .to_bech32()
-            .expect("The function cannot encode the address.")
     }
 
     // The upstream Blockfrost fixtures contain the account xpub and the
@@ -143,6 +164,51 @@ mod tests {
 
         assert!(mainnet.starts_with("addr1"));
         assert!(testnet.starts_with("addr_test1"));
+    }
+
+    // Live Blockfrost answers these addresses for the staking role, on mainnet
+    // and on preview.
+    #[test]
+    fn staking_role_gives_the_stake_address_of_its_index() {
+        assert_eq!(
+            derive(XPUB, 2, 0, Network::Mainnet),
+            "stake1uy2j7vfx54j2q6q0h2qv4rkzmznnc955u9y8mn9rrraw4xspqg6tp",
+        );
+        assert_eq!(
+            derive(XPUB, 2, 1, Network::Mainnet),
+            "stake1uy8peju6cs3k03s8qgmuxvs7za456jnpflk08epc4x5m3ugjw86mu",
+        );
+        assert_eq!(
+            derive(XPUB, 2, 5, Network::Testnet),
+            "stake_test1urz0lmjzr2q00qrfl6er3cea235c2gmh7zse5h49gn0h8kgs37jav",
+        );
+    }
+
+    #[test]
+    fn a_role_past_the_staking_role_gives_a_base_address() {
+        assert_eq!(
+            derive(XPUB, 3, 0, Network::Mainnet),
+            "addr1qyrcar08l9wky822llax3gmn6jfuh6xawu0wrrz3wpjudys49ucjdfty5p5qlw5qe28v9k988stffc2g0hx2xx86a2dqghpa0r",
+        );
+    }
+
+    #[tokio::test]
+    async fn the_route_answers_a_stake_address_for_the_staking_role() {
+        let app = TestApp::new();
+        let path = format!("/utils/addresses/xpub/{XPUB}/2/0");
+        let (status, bytes) = app.get_bytes(&path).await;
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("The response body must contain valid JSON.");
+
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["role"], 2);
+        assert_eq!(body["index"], 0);
+        assert!(
+            body["address"]
+                .as_str()
+                .is_some_and(|address| address.starts_with("stake")),
+            "{body}"
+        );
     }
 
     #[test]
