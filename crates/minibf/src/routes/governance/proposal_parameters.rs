@@ -17,7 +17,7 @@ use crate::{
     Facade,
 };
 
-use super::{is_gov_action, read_proposal_row};
+use super::{is_gov_action, parse_cert_index, read_proposal_row};
 
 /// The parameter change proposed by `tx` at action index `idx`.
 ///
@@ -58,9 +58,7 @@ pub async fn proposal_parameters<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let cert_index = cert_index
-        .parse::<u32>()
-        .map_err(|_| Error::InvalidCertIndex)?;
+    let cert_index = parse_cert_index(&cert_index)?.ok_or(StatusCode::NOT_FOUND)?;
 
     // Blockfrost matches the hash as text against db-sync, so a malformed one
     // finds nothing rather than failing the request.

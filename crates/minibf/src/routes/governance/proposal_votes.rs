@@ -36,7 +36,9 @@ use crate::{
     Facade,
 };
 
-use super::{collect_block_rows, read_drep_row, read_proposal_row, DRepReads, ProposalRow};
+use super::{
+    collect_block_rows, parse_cert_index, read_drep_row, read_proposal_row, DRepReads, ProposalRow,
+};
 
 struct ProposalVoteRow {
     tx: Hash<32>,
@@ -686,9 +688,10 @@ where
     let pagination = Pagination::try_from(params)?;
     pagination.enforce_max_scan_limit(domain.config.max_scan_items())?;
 
-    let cert_index = cert_index
-        .parse::<u32>()
-        .map_err(|_| Error::InvalidCertIndex)?;
+    // an index no action can have is a listing that matches nothing
+    let Some(cert_index) = parse_cert_index(&cert_index)? else {
+        return Ok(Json(vec![]));
+    };
 
     // Blockfrost matches the hash as text against db-sync, so a malformed one
     // is a listing that matches nothing rather than a bad request.
