@@ -26,7 +26,7 @@ where
     D: Domain + Clone + Send + Sync + 'static,
     Option<PoolState>: From<D::Entity>,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
 
     let pools: Vec<PoolHash> = load_listed_pools(&domain, ENTITY_CHUNK)
         .await?

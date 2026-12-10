@@ -32,7 +32,7 @@ where
     Option<PoolState>: From<D::Entity>,
 {
     let hash = parse_pool_id_unbounded(&id)?;
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
     let Some(hash) = hash else {
         return Err(StatusCode::NOT_FOUND.into());
     };

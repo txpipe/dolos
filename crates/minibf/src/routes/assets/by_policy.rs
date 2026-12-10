@@ -24,7 +24,7 @@ pub async fn by_policy<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
 
     let policy = decode_policy_id(&policy_hex)?;
 

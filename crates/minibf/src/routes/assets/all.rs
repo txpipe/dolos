@@ -28,7 +28,7 @@ pub async fn all<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
 
     // Native assets exist since Mary, so nothing before that era can appear.
     let chain = domain.get_chain_summary()?;
