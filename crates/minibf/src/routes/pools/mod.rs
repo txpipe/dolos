@@ -52,6 +52,25 @@ pub use retiring::all_retiring;
 pub use updates::by_id_updates;
 pub use votes::by_id_votes;
 
+/// A pool's live stake against the saturation point: `stake` over
+/// `supply / optimal`, as an `f64`.
+///
+/// The quotient is taken exactly and rounded once. The supply is past 2^53,
+/// so turning it into an `f64` before dividing rounds twice and moves the
+/// last digit of the result away from the one Blockfrost answers.
+fn live_saturation(stake: u64, optimal: u64, supply: u64) -> f64 {
+    use num_traits::ToPrimitive as _;
+
+    if supply == 0 {
+        return 0.0;
+    }
+
+    let numerator = num_bigint::BigInt::from(u128::from(stake) * u128::from(optimal));
+    num_rational::BigRational::new(numerator, supply.into())
+        .to_f64()
+        .unwrap_or_default()
+}
+
 fn compute_live_pledge<D: Domain>(
     domain: &Facade<D>,
     target_pool: PoolHash,
@@ -864,6 +883,31 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live stakes of preview pools with the saturation live Blockfrost
+    /// answered for them, at a supply of 37732711702378086 and 500 pools.
+    /// Dividing in `f64` gives another last digit for the first.
+    #[test]
+    fn live_saturation_rounds_the_exact_quotient_once() {
+        const SUPPLY: u64 = 37_732_711_702_378_086;
+
+        for (stake, saturation) in [
+            (8_391_610_967_178, 0.1111980903117695),
+            (75_528_471_195_649, 1.0008354526887722),
+            (11_694_825_957, 0.00015496932806267062),
+            (466_355_233_213, 0.006179720621346281),
+            (0, 0.0),
+        ] {
+            assert_eq!(live_saturation(stake, 500, SUPPLY), saturation, "{stake}");
+        }
+
+        let in_f64 = 8_391_610_967_178_f64 * 500.0 / SUPPLY as f64;
+        assert_ne!(in_f64, 0.1111980903117695);
+
+        assert_eq!(live_saturation(1, 500, 0), 0.0);
+        assert_eq!(live_saturation(1, 0, SUPPLY), 0.0);
+        assert_eq!(live_saturation(u64::MAX, u64::MAX, 1), 3.402823669209385e38);
+    }
     use crate::{
         routes::pools::testing::{error_mismatch, registered_pool_app, NOT_FOUND_MESSAGE},
         test_support::{
