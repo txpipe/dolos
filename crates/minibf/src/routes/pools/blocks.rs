@@ -618,6 +618,22 @@ mod tests {
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
     }
 
+    /// A failed read of the oldest slot fails the page. Every other archive
+    /// read still answers here, so taking the failure for an empty archive
+    /// would answer 200 with no block for a pool that minted.
+    #[tokio::test]
+    async fn pools_blocks_fails_when_the_oldest_slot_does_not_read() {
+        let path = format!("/pools/{}/blocks", toy_issuer_pool());
+
+        let (status, bytes) = TestApp::new().get_bytes(&path).await;
+        assert_eq!(status, StatusCode::OK);
+        let hashes: Vec<String> = serde_json::from_slice(&bytes).unwrap();
+        assert!(!hashes.is_empty(), "the pool minted no block");
+
+        let app = TestApp::new_with_fault(Some(TestFault::ArchiveOldestSlotError));
+        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
     #[tokio::test]
     async fn chunked_pool_block_pages_match_unchunked() {
         let app = TestApp::new();
