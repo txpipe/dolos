@@ -1977,6 +1977,29 @@ impl serde_json::ser::Formatter for IntegralFormatter {
     }
 }
 
+/// The native tokens `value` holds, as `(unit, quantity)` in the order the
+/// value lists them.
+///
+/// An output before Conway may name a token with a quantity of zero. It
+/// holds none of it, and Blockfrost lists no such token, so these are left
+/// out.
+pub fn held_tokens(value: &MultiEraValue<'_>) -> Vec<(String, u64)> {
+    let mut tokens = vec![];
+
+    for ma in value.assets() {
+        for asset in ma.assets() {
+            let quantity = asset.output_coin().unwrap_or_default();
+
+            if quantity != 0 {
+                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
+                tokens.push((unit, quantity));
+            }
+        }
+    }
+
+    tokens
+}
+
 #[derive(Default)]
 pub struct AssetTotals {
     lovelace: u128,
@@ -1991,12 +2014,8 @@ impl AssetTotals {
         self.lovelace += value.coin() as u128;
 
         // Add other assets
-        for ma in value.assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let amount = asset.output_coin().unwrap_or_default() as u128;
-                *self.by_asset.entry(unit).or_insert(0) += amount;
-            }
+        for (unit, quantity) in held_tokens(&value) {
+            *self.by_asset.entry(unit).or_insert(0) += quantity as u128;
         }
     }
 
@@ -2034,15 +2053,11 @@ pub fn list_assets<'a>(
         lovelace += value.coin();
 
         // Add other assets
-        for ma in value.assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let amount = asset.output_coin().unwrap_or_default();
-                assets.push(TxContentOutputAmountInner {
-                    unit,
-                    quantity: amount.to_string(),
-                });
-            }
+        for (unit, quantity) in held_tokens(&value) {
+            assets.push(TxContentOutputAmountInner {
+                unit,
+                quantity: quantity.to_string(),
+            });
         }
     }
 
@@ -2080,23 +2095,18 @@ pub fn add_account_assets(
             .position()
             .map(|at| (at.slot, usize::from(at.tx_index), txo_ref.1));
 
-        for ma in output.value().assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let quantity = asset.output_coin().unwrap_or_default() as u128;
+        for (unit, quantity) in held_tokens(&output.value()) {
+            let agg = by_unit.entry(unit).or_insert(AssetAggregate {
+                quantity: 0,
+                oldest: None,
+                newest: None,
+            });
 
-                let agg = by_unit.entry(unit).or_insert(AssetAggregate {
-                    quantity: 0,
-                    oldest: None,
-                    newest: None,
-                });
+            agg.quantity += quantity as u128;
 
-                agg.quantity += quantity;
-
-                if let Some(position) = position {
-                    agg.oldest = Some(agg.oldest.map_or(position, |x| x.min(position)));
-                    agg.newest = Some(agg.newest.map_or(position, |x| x.max(position)));
-                }
+            if let Some(position) = position {
+                agg.oldest = Some(agg.oldest.map_or(position, |x| x.min(position)));
+                agg.newest = Some(agg.newest.map_or(position, |x| x.max(position)));
             }
         }
     }
@@ -2198,16 +2208,11 @@ impl IntoModel<Vec<TxContentOutputAmountInner>> for MultiEraValue<'_> {
             quantity: self.coin().to_string(),
         });
 
-        for ma in self.assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let amount = asset.output_coin().unwrap_or_default();
-
-                out.push(TxContentOutputAmountInner {
-                    unit,
-                    quantity: amount.to_string(),
-                });
-            }
+        for (unit, quantity) in held_tokens(&self) {
+            out.push(TxContentOutputAmountInner {
+                unit,
+                quantity: quantity.to_string(),
+            });
         }
 
         Ok(out)
@@ -2772,6 +2777,67 @@ impl IntoModel<HashMap<String, serde_json::Value>> for PlutusDataWrapper {
 mod tests {
     use super::*;
     use crate::test_support::{mixed_metadatum, nested_metadatum};
+
+    /// An Alonzo output that names `quantities` of the tokens `a`, `b`, ...
+    /// of one policy, zeroes included.
+    fn alonzo_output(quantities: &[u64]) -> Vec<u8> {
+        use pallas::ledger::primitives::alonzo;
+
+        let names = quantities
+            .iter()
+            .enumerate()
+            .map(|(i, quantity)| (vec![b'a' + i as u8].into(), *quantity))
+            .collect();
+        let output = alonzo::TransactionOutput {
+            address: vec![0x60; 29].into(),
+            amount: alonzo::Value::Multiasset(
+                2_000_000,
+                std::collections::BTreeMap::from_iter([(
+                    pallas::crypto::hash::Hash::from([0xab; 28]),
+                    names,
+                )]),
+            ),
+            datum_hash: None,
+        };
+
+        pallas::codec::minicbor::to_vec(&output).expect("encode output")
+    }
+
+    /// A token an output names with a quantity of zero is in no amount
+    /// list: Blockfrost lists none on a UTxO, a transaction or an address.
+    #[test]
+    fn a_token_of_quantity_zero_is_in_no_amount_list() {
+        use pallas::ledger::traverse::Era;
+
+        let policy = "ab".repeat(28);
+        let cbor = alonzo_output(&[0, 7, 0]);
+        let output = MultiEraOutput::decode(Era::Alonzo, &cbor).expect("decode output");
+
+        assert_eq!(held_tokens(&output.value()), [(format!("{policy}62"), 7)]);
+
+        let expected = [
+            ("lovelace".to_string(), "2000000".to_string()),
+            (format!("{policy}62"), "7".to_string()),
+        ];
+        let pairs = |amounts: Vec<TxContentOutputAmountInner>| {
+            amounts
+                .into_iter()
+                .map(|x| (x.unit, x.quantity))
+                .collect::<Vec<_>>()
+        };
+
+        let of_value: Vec<TxContentOutputAmountInner> = output.value().into_model().unwrap();
+        assert_eq!(pairs(of_value), expected);
+        assert_eq!(pairs(list_assets(std::iter::once(&output))), expected);
+
+        let mut totals = AssetTotals::default();
+        totals.add_output(&output);
+        assert_eq!(pairs(totals.into_amounts()), expected);
+
+        let only_zero = alonzo_output(&[0]);
+        let output = MultiEraOutput::decode(Era::Alonzo, &only_zero).expect("decode output");
+        assert!(held_tokens(&output.value()).is_empty());
+    }
 
     /// Integral floats lose their fraction; fractional floats, integers, huge
     /// floats and the rest of the tree stay as they were.
