@@ -344,7 +344,7 @@ async fn narrowed<D: Domain>(
     let mut refs = match transaction_filter(filters)? {
         Some((tx_hash, Some(index))) => Some(UtxoSet::from([TxoRef(tx_hash, index)])),
         // A transaction the archive no longer holds cannot list its outputs.
-        Some((tx_hash, None)) => tx_output_refs(facade, tx_hash).await?,
+        Some((tx_hash, None)) => tx_output_refs(facade, tx_hash, TxOutputs::Produced).await?,
         None => None,
     };
 
@@ -409,11 +409,22 @@ fn asset_filter_tag(filters: &MatchesFilters) -> Result<Option<Tag>, MatchError>
     Ok(Some(tag))
 }
 
-/// The refs of every output of a transaction, `None` when the archive does
-/// not hold it.
+/// Which outputs of an archived transaction [`tx_output_refs`] lists.
+#[derive(Clone, Copy)]
+enum TxOutputs {
+    /// Its body's outputs, as an `*@tx` pattern lists them.
+    Body,
+    /// The outputs it created: its body's, or only its collateral return when
+    /// it failed its scripts.
+    Produced,
+}
+
+/// The refs of a transaction's `outputs`, `None` when the archive does not
+/// hold it.
 async fn tx_output_refs<D: Domain>(
     facade: &Facade<D>,
     tx_hash: Hash<32>,
+    outputs: TxOutputs,
 ) -> Result<Option<UtxoSet>, MatchError> {
     let Some(EraCbor(era, cbor)) = facade
         .query()
@@ -426,7 +437,12 @@ async fn tx_output_refs<D: Domain>(
 
     let era = Era::try_from(era).map_err(|_| MatchError::Internal)?;
     let tx = MultiEraTx::decode_for_era(era, &cbor).map_err(|_| MatchError::Internal)?;
-    let refs = (0..tx.outputs().len())
+    let indexes: Vec<usize> = match outputs {
+        TxOutputs::Body => (0..tx.outputs().len()).collect(),
+        TxOutputs::Produced => tx.produces().into_iter().map(|(index, _)| index).collect(),
+    };
+    let refs = indexes
+        .into_iter()
         .map(|index| TxoRef(tx_hash, index as u32))
         .collect();
 
@@ -680,9 +696,9 @@ async fn refs_for_output_ref_pattern<D: Domain>(
 
     let refs = match pattern.index() {
         patterns::OutputIndexPattern::Exact(index) => UtxoSet::from([TxoRef(tx_hash, *index)]),
-        patterns::OutputIndexPattern::Any => {
-            tx_output_refs(facade, tx_hash).await?.unwrap_or_default()
-        }
+        patterns::OutputIndexPattern::Any => tx_output_refs(facade, tx_hash, TxOutputs::Body)
+            .await?
+            .unwrap_or_default(),
     };
 
     Ok((refs, OutputFilter::None))

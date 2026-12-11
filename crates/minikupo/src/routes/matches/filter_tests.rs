@@ -11,7 +11,7 @@ use pallas::{
 };
 
 use super::limit_tests::{assert_unread, capped, hint, measured, Measured, REFUSED};
-use super::window_tests::{chain, config, credentials, get, patterns, query, rows};
+use super::window_tests::{chain, config, credentials, get, patterns, query, rows, Chain};
 
 /// The address patterns of the vector address: full, stake, payment,
 /// delegation and the pair.
@@ -258,4 +258,118 @@ async fn a_bounded_match_is_not_counted_as_refused() {
         recorder.points_of(REFUSED),
         [format!("{REFUSED}{{surface=minikupo}} 1")]
     );
+}
+
+/// A transaction that failed its scripts created only its collateral return,
+/// numbered after its regular outputs: its `transaction_id` bounds the match
+/// by that output.
+#[tokio::test]
+async fn a_transaction_filter_reaches_a_failed_transaction_collateral_return() {
+    let mut cfg = config(6, vec![]);
+    cfg.invalid_txs_by_block = vec![vec![], vec![], vec![1]];
+    cfg.collateral_return_address = Some(Address::from_bech32(&cfg.address).unwrap().to_vec());
+    let chain = chain(Measured::open(), cfg, false);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let router = capped(&chain, 1, &recorder);
+    let tx = &chain.vectors.blocks[2].tx_hashes[1];
+
+    for pattern in address_patterns(&chain.vectors) {
+        assert_eq!(
+            get(&router, &format!("/matches/{pattern}")).await.0,
+            StatusCode::BAD_REQUEST,
+            "{pattern}"
+        );
+
+        let path = format!("/matches/{pattern}?transaction_id={tx}");
+        let expected = rows(&uncapped, &path).await;
+        let indexes: Vec<_> = expected.iter().map(|row| &row["output_index"]).collect();
+        assert_eq!(indexes, [&serde_json::json!(2)], "{path}");
+        assert_eq!(rows(&router, &path).await, expected, "{path}");
+    }
+}
+
+/// A chain whose blocks each mint their own asset name under one policy, so
+/// the asset's tag is narrower than the policy's.
+fn named_assets_chain(blocks: usize) -> (Chain<Measured>, Vec<String>) {
+    let names: Vec<String> = (0..blocks).map(|block| format!("ASSET{block}")).collect();
+    let chain = chain(Measured::open(), config(blocks, names.clone()), false);
+    let names = names.iter().map(hex::encode).collect();
+    (chain, names)
+}
+
+/// An `asset_name` filter walks the asset's tag, not its policy's: with the
+/// policy over the limit and the asset within it, the match answers.
+#[tokio::test]
+async fn an_asset_name_filter_walks_the_asset_tag_not_the_policy_tag() {
+    let (chain, names) = named_assets_chain(6);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let policy = &chain.vectors.policy_id;
+    let name = &names[2];
+
+    let policy_size = rows(&uncapped, &format!("/matches/{policy}.*")).await.len() as u64;
+    let asset_size = rows(&uncapped, &format!("/matches/{policy}.{name}"))
+        .await
+        .len() as u64;
+    assert!(
+        0 < asset_size && asset_size < policy_size,
+        "asset {asset_size}, policy {policy_size}"
+    );
+    let router = capped(&chain, asset_size, &recorder);
+
+    let mut patterns = address_patterns(&chain.vectors);
+    patterns.push(format!("{policy}.*"));
+
+    for pattern in patterns {
+        let path = format!("/matches/{pattern}?policy_id={policy}");
+        assert_eq!(
+            get(&router, &path).await.0,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+
+        let path = format!("{path}&asset_name={name}");
+        let expected = rows(&uncapped, &path).await;
+        assert!(!expected.is_empty(), "{path}: no rows");
+
+        let (status, body, work) = measured(&chain, &router, &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body, serde_json::Value::Array(expected), "{path}");
+        assert_eq!(work.utxo_reads, asset_size, "{path}: UTxOs read");
+    }
+}
+
+/// An asset pattern over the limit is bounded by its `transaction_id`
+/// filter, and keeps only the outputs that hold its policy or asset.
+#[tokio::test]
+async fn a_transaction_filter_bounds_an_asset_pattern_over_the_limit() {
+    let (chain, names) = named_assets_chain(6);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let router = capped(&chain, 1, &recorder);
+    let policy = &chain.vectors.policy_id;
+    let tx = &chain.vectors.blocks[2].tx_hashes[0];
+
+    for (pattern, answers) in [
+        (format!("{policy}.*"), true),
+        (format!("{policy}.{}", names[2]), true),
+        (format!("{policy}.{}", names[3]), false),
+    ] {
+        assert_eq!(
+            get(&router, &format!("/matches/{pattern}")).await.0,
+            StatusCode::BAD_REQUEST,
+            "{pattern}"
+        );
+
+        for filter in [
+            format!("transaction_id={tx}"),
+            format!("transaction_id={tx}&output_index=0"),
+        ] {
+            let path = format!("/matches/{pattern}?{filter}");
+            let expected = rows(&uncapped, &path).await;
+            assert_eq!(!expected.is_empty(), answers, "{path}: {expected:?}");
+            assert_eq!(rows(&router, &path).await, expected, "{path}");
+        }
+    }
 }

@@ -78,6 +78,10 @@ pub struct SyntheticBlockConfig {
     /// Indices of the phase-2-invalid txs in each block. Each outer entry
     /// represents one block; an empty list leaves every tx valid.
     pub invalid_txs_by_block: Vec<Vec<u32>>,
+    /// When set, each tx in `invalid_txs_by_block` puts its own input up as
+    /// collateral and returns part of it to this address (raw bytes), so it
+    /// produces only that collateral return, after its regular outputs.
+    pub collateral_return_address: Option<Vec<u8>>,
     /// Blocks whose txs mint nothing and pay lovelace only. Each entry
     /// represents one block; a missing entry keeps the asset.
     pub ada_only_by_block: Vec<bool>,
@@ -201,6 +205,7 @@ impl Default for SyntheticBlockConfig {
             spend_previous_outputs: false,
             spend_within_block: false,
             invalid_txs_by_block: vec![],
+            collateral_return_address: None,
             ada_only_by_block: vec![],
             mint_redeemer: None,
             slot_step: 1,
@@ -665,6 +670,18 @@ pub fn build_synthetic_blocks(
             let mr = cfg.mint_redeemer.as_ref().expect("mint redeemer config");
             tx_specs.push(phase2_invalid_redeemer_tx_spec(mr));
             withdrawal_amounts.push(None);
+        }
+
+        if let (Some(address), Some(invalid)) = (
+            cfg.collateral_return_address.as_ref(),
+            cfg.invalid_txs_by_block.get(offset),
+        ) {
+            for &index in invalid {
+                let spec = tx_specs
+                    .get_mut(index as usize)
+                    .expect("invalid_txs_by_block names a tx of its block");
+                add_collateral_return(&mut spec.body, address, cfg.seed_amount / 2);
+            }
         }
 
         let (mut block, hashes) = sample_block(
@@ -1583,6 +1600,21 @@ fn build_submit_tx_cbor(
     };
 
     minicbor::to_vec(tx).expect("failed to encode submit tx")
+}
+
+/// Put `body`'s own inputs up as its collateral, returning `amount` to
+/// `address`.
+fn add_collateral_return(body: &mut TransactionBody<'static>, address: &[u8], amount: u64) {
+    let inputs: Vec<_> = body.inputs.iter().cloned().collect();
+    body.collateral = Some(NonEmptySet::try_from(inputs).expect("a tx spends an input"));
+    body.collateral_return = Some(TransactionOutput::PostAlonzo(KeepRaw::from(
+        PostAlonzoTransactionOutput {
+            address: Bytes::from(address.to_vec()),
+            value: Value::Coin(amount),
+            datum_option: None,
+            script_ref: None,
+        },
+    )));
 }
 
 /// A phase-2-invalid (`success: false`) Conway tx. It has no regular outputs;
