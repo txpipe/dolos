@@ -107,17 +107,40 @@ const MAX_FROM_TO_PART: u64 = i32::MAX as u64;
 
 impl PaginationParameters {
     /// Refuses a `from` or `to` hosted Blockfrost answers 400 for: anything
-    /// but `height` or `height:index`, each in decimal digits and no more
-    /// than [`MAX_FROM_TO_PART`].
+    /// but `height` or `height:index`, each in decimal digits after an
+    /// optional `+` and no more than [`MAX_FROM_TO_PART`]. A `count`, `page`
+    /// or `order` it refuses is answered first, as there.
     ///
     /// Blockfrost checks the two on more routes than read a bound from them,
     /// `/pools` among them, and takes no notice of them on the rest, so only
     /// the routes it checks them on call this.
+    ///
+    /// Its public code reads otherwise, so these are the answers of
+    /// `cardano-preview.blockfrost.io` on 2026-12-11:
+    ///
+    /// ```text
+    /// /addresses/{address}/transactions?from=1:2:3       400 Invalid (malformed or out of range) from/to parameter(s).
+    /// /addresses/{address}/transactions?from=2147483648  400 (the same message)
+    /// /addresses/{address}/transactions?from=%2B1        200
+    /// /addresses/{address}/transactions?from=1:%2B2      200
+    /// /addresses/{address}/utxos?from=2147483648         400 (the same message)
+    /// /pools?to=1:2:3                                    400 (the same message)
+    /// /pools?count=0&from=abc                            400 querystring/count must be >= 1
+    /// /pools/{pool_id}/delegators?from=1:2:3             200
+    /// ```
     pub fn checked_from_to(self) -> Result<Self, PaginationError> {
+        Pagination::try_from(Self {
+            from: None,
+            to: None,
+            ..self.clone()
+        })?;
+
         let in_range = |part: &str| {
-            !part.is_empty()
-                && part.bytes().all(|byte| byte.is_ascii_digit())
-                && part
+            let digits = part.strip_prefix('+').unwrap_or(part);
+
+            !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits
                     .parse::<u64>()
                     .is_ok_and(|part| part <= MAX_FROM_TO_PART)
         };
@@ -609,7 +632,10 @@ mod tests {
             "",
             "-1",
             "1:-1",
-            "+1",
+            "+",
+            "++1",
+            " 1",
+            "+2147483648",
             "1.0",
             "abc",
         ] {
@@ -621,7 +647,16 @@ mod tests {
             }
         }
 
-        for taken in ["0", "2147483647", "1:2147483647", "0:0", "01:02"] {
+        for taken in [
+            "0",
+            "2147483647",
+            "1:2147483647",
+            "0:0",
+            "01:02",
+            "+1",
+            "1:+2",
+            "+2147483647",
+        ] {
             assert!(check(Some(taken), Some(taken)).is_ok(), "{taken}");
         }
 
@@ -682,10 +717,24 @@ mod tests {
                 );
             }
 
-            let (status, _) = app
-                .get_bytes(&format!("{route}?from=1:2&to=2147483647"))
-                .await;
-            assert_ne!(status, StatusCode::BAD_REQUEST, "{route}");
+            for bounds in ["from=1:2&to=2147483647", "from=%2B1&to=1:%2B2"] {
+                let (status, _) = app.get_bytes(&format!("{route}?{bounds}")).await;
+                assert_ne!(status, StatusCode::BAD_REQUEST, "{route}?{bounds}");
+            }
+
+            // a count, page or order Blockfrost refuses is answered first
+            for (query, message) in [
+                ("count=0&from=abc", "querystring/count must be >= 1"),
+                ("page=0&from=abc", "querystring/page must be >= 1"),
+                (
+                    "order=x&to=abc",
+                    "querystring/order must be equal to one of the allowed values",
+                ),
+            ] {
+                let path = format!("{route}?{query}");
+                let body = app.get_error_body(&path, StatusCode::BAD_REQUEST).await;
+                assert_eq!(body["message"], message, "{path}");
+            }
         }
     }
 
