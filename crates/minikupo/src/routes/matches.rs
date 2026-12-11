@@ -4,11 +4,14 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use dolos_cardano::{indexes::utxo_dimensions, network_from_genesis, pallas_extras};
+use dolos_cardano::{
+    indexes::{utxo_dimensions, utxo_tags},
+    network_from_genesis, pallas_extras,
+};
 use dolos_core::async_query::BlockMetaResolver;
 use dolos_core::{
-    ArchiveStore as _, AsyncQueryFacade, Domain, EraCbor, StateStore as _, TagDimension, TxoRef,
-    UtxoSet,
+    ArchiveStore as _, AsyncQueryFacade, Domain, EraCbor, StateStore as _, Tag, TagDimension,
+    TxoRef, UtxoSet,
 };
 use pallas::codec::minicbor;
 use pallas::crypto::hash::Hash;
@@ -26,6 +29,8 @@ use window::{Budget, SlotWindow};
 
 mod window;
 
+#[cfg(test)]
+mod filter_tests;
 #[cfg(test)]
 mod limit_tests;
 #[cfg(test)]
@@ -75,6 +80,7 @@ async fn respond<D: Domain>(
     let query = facade.query();
     let window = SlotWindow::new(filters.created_after, filters.created_before);
     let limit = facade.config.max_match_items();
+    let pattern = parsed.clone();
     let refs = match parsed {
         patterns::Pattern::Address(pattern) => {
             blocking(&query, move |domain| {
@@ -96,7 +102,13 @@ async fn respond<D: Domain>(
 
     let (refs, filter) = match refs {
         Ok(result) => result,
-        Err(MatchError::OverLimit(limit)) => return over_limit(facade, limit),
+        Err(MatchError::OverLimit(over)) => {
+            match narrowed(facade, pattern, &filters, window, limit).await {
+                Ok(Some(result)) => result,
+                Ok(None) => return over_limit(facade, over),
+                Err(err) => return err.into_response(),
+            }
+        }
         Err(err) => return err.into_response(),
     };
 
@@ -310,6 +322,192 @@ enum OutputFilter {
     None,
     Address(patterns::AddressPattern),
     Asset(AssetFilter),
+    /// An output read from another tag than its pattern's: it must hold, in
+    /// each group, one of the tags its pattern walks, and pass `then`.
+    Tagged {
+        tags: Vec<Vec<Tag>>,
+        then: Box<OutputFilter>,
+    },
+}
+
+/// The refs of a heavy match whose pattern's tags are over the limit, bounded
+/// instead by a query filter: the outputs of its `transaction_id`, else the
+/// `policy_id` (or asset) tag in the window under its own budget. Each output
+/// is checked against the pattern's tags; `None` when no filter bounds it.
+async fn narrowed<D: Domain>(
+    facade: &Facade<D>,
+    pattern: patterns::Pattern,
+    filters: &MatchesFilters,
+    window: Option<SlotWindow>,
+    limit: Option<u64>,
+) -> Result<Option<(UtxoSet, OutputFilter)>, MatchError> {
+    let mut refs = match transaction_filter(filters)? {
+        Some((tx_hash, Some(index))) => Some(UtxoSet::from([TxoRef(tx_hash, index)])),
+        // A transaction the archive no longer holds cannot list its outputs.
+        Some((tx_hash, None)) => tx_output_refs(facade, tx_hash).await?,
+        None => None,
+    };
+
+    if refs.is_none() {
+        if let Some(asset) = asset_filter_tag(filters)? {
+            refs = blocking(&facade.query(), move |domain| {
+                within(tag_refs(
+                    &domain,
+                    asset.dimension,
+                    &asset.key,
+                    window,
+                    &mut Budget::new(limit),
+                ))
+            })
+            .await?;
+        }
+    }
+
+    let Some(refs) = refs else {
+        return Ok(None);
+    };
+
+    let filter = blocking(&facade.query(), move |domain| {
+        pattern_filter(&domain, &pattern)
+    })
+    .await?;
+
+    Ok(Some((refs, filter)))
+}
+
+/// The `transaction_id` filter, and its `output_index` when given.
+fn transaction_filter(
+    filters: &MatchesFilters,
+) -> Result<Option<(Hash<32>, Option<u32>)>, MatchError> {
+    let Some(tx_id) = filters.transaction_id.as_deref() else {
+        return Ok(None);
+    };
+    let bytes: [u8; 32] = hex::decode(tx_id)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| MatchError::BadRequest(tx_output_hint()))?;
+
+    Ok(Some((Hash::new(bytes), filters.output_index)))
+}
+
+/// The tag of the `policy_id` filter: the asset's with `asset_name`, else the
+/// policy's.
+fn asset_filter_tag(filters: &MatchesFilters) -> Result<Option<Tag>, MatchError> {
+    let Some(policy) = filters.policy_id.as_deref() else {
+        return Ok(None);
+    };
+    let mut key = hex::decode(policy).map_err(|_| MatchError::BadRequest(policy_asset_hint()))?;
+
+    let tag = match filters.asset_name.as_deref() {
+        None => Tag::new(utxo_dimensions::POLICY, key),
+        Some(name) => {
+            key.extend(hex::decode(name).map_err(|_| MatchError::BadRequest(policy_asset_hint()))?);
+            Tag::new(utxo_dimensions::ASSET, key)
+        }
+    };
+
+    Ok(Some(tag))
+}
+
+/// The refs of every output of a transaction, `None` when the archive does
+/// not hold it.
+async fn tx_output_refs<D: Domain>(
+    facade: &Facade<D>,
+    tx_hash: Hash<32>,
+) -> Result<Option<UtxoSet>, MatchError> {
+    let Some(EraCbor(era, cbor)) = facade
+        .query()
+        .tx_cbor(tx_hash.to_vec())
+        .await
+        .map_err(|_| MatchError::Internal)?
+    else {
+        return Ok(None);
+    };
+
+    let era = Era::try_from(era).map_err(|_| MatchError::Internal)?;
+    let tx = MultiEraTx::decode_for_era(era, &cbor).map_err(|_| MatchError::Internal)?;
+    let refs = (0..tx.outputs().len())
+        .map(|index| TxoRef(tx_hash, index as u32))
+        .collect();
+
+    Ok(Some(refs))
+}
+
+/// What an output read from any tag must pass to be in `pattern`'s answer:
+/// hold the tags the pattern walks, and pass the filter its walk applies.
+fn pattern_filter<D: Domain>(
+    domain: &D,
+    pattern: &patterns::Pattern,
+) -> Result<OutputFilter, MatchError> {
+    let (tags, then) = match pattern {
+        patterns::Pattern::Address(patterns::AddressPattern::Full(bytes)) => {
+            match Address::from_bytes(bytes)
+                .map_err(|_| MatchError::BadRequest("invalid address".to_string()))?
+            {
+                Address::Stake(stake) => (
+                    vec![vec![Tag::new(utxo_dimensions::STAKE, stake.to_vec())]],
+                    OutputFilter::Address(patterns::AddressPattern::Credentials {
+                        payment: patterns::CredentialPattern::Any,
+                        delegation: stake_credential_pattern(&stake),
+                    }),
+                ),
+                _ => (
+                    vec![vec![Tag::new(utxo_dimensions::ADDRESS, bytes.clone())]],
+                    OutputFilter::None,
+                ),
+            }
+        }
+        patterns::Pattern::Address(
+            credentials @ patterns::AddressPattern::Credentials {
+                payment,
+                delegation,
+            },
+        ) => {
+            let mut tags = vec![];
+            if let Some(key) = credential_hash(payment) {
+                tags.push(vec![Tag::new(utxo_dimensions::PAYMENT, key)]);
+            }
+            if let Some(keys) = stake_keys_for_credential(domain, delegation)? {
+                tags.push(
+                    keys.into_iter()
+                        .map(|key| Tag::new(utxo_dimensions::STAKE, key))
+                        .collect(),
+                );
+            }
+            (tags, OutputFilter::Address(credentials.clone()))
+        }
+        patterns::Pattern::Asset(asset) => {
+            let tag = match asset.name() {
+                patterns::AssetNamePattern::Any => {
+                    Tag::new(utxo_dimensions::POLICY, asset.policy().to_vec())
+                }
+                patterns::AssetNamePattern::Exact(name) => {
+                    let mut subject = asset.policy().to_vec();
+                    subject.extend_from_slice(name);
+                    Tag::new(utxo_dimensions::ASSET, subject)
+                }
+            };
+            (vec![vec![tag]], asset_pattern_filter(asset))
+        }
+        patterns::Pattern::OutputRef(_) | patterns::Pattern::Any => {
+            return Err(MatchError::Internal)
+        }
+    };
+
+    Ok(OutputFilter::Tagged {
+        tags,
+        then: Box::new(then),
+    })
+}
+
+fn asset_pattern_filter(pattern: &patterns::AssetPattern) -> OutputFilter {
+    OutputFilter::Asset(AssetFilter {
+        policy: pattern.policy().to_vec(),
+        name: match pattern.name() {
+            patterns::AssetNamePattern::Any => None,
+            patterns::AssetNamePattern::Exact(name) => Some(name.clone()),
+        },
+    })
 }
 
 /// The live refs of the tag `(dimension, key)`: the whole tag, or with a
@@ -448,16 +646,7 @@ fn refs_for_asset_pattern<D: Domain>(
     limit: Option<u64>,
 ) -> Result<(UtxoSet, OutputFilter), MatchError> {
     let mut budget = Budget::new(limit);
-    let filter = match pattern.name() {
-        patterns::AssetNamePattern::Any => OutputFilter::Asset(AssetFilter {
-            policy: pattern.policy().to_vec(),
-            name: None,
-        }),
-        patterns::AssetNamePattern::Exact(name) => OutputFilter::Asset(AssetFilter {
-            policy: pattern.policy().to_vec(),
-            name: Some(name.clone()),
-        }),
-    };
+    let filter = asset_pattern_filter(pattern);
 
     let refs = match pattern.name() {
         patterns::AssetNamePattern::Any => tag_refs(
@@ -487,32 +676,12 @@ async fn refs_for_output_ref_pattern<D: Domain>(
     facade: &Facade<D>,
     pattern: &patterns::OutputRefPattern,
 ) -> Result<(UtxoSet, OutputFilter), MatchError> {
-    let tx_id = pattern.tx_id();
-    let tx_hash = pallas::crypto::hash::Hash::<32>::from(tx_id);
+    let tx_hash = pallas::crypto::hash::Hash::<32>::from(pattern.tx_id());
 
     let refs = match pattern.index() {
-        patterns::OutputIndexPattern::Exact(index) => {
-            let mut refs = UtxoSet::new();
-            refs.insert(TxoRef(tx_hash, *index));
-            refs
-        }
+        patterns::OutputIndexPattern::Exact(index) => UtxoSet::from([TxoRef(tx_hash, *index)]),
         patterns::OutputIndexPattern::Any => {
-            let Some(EraCbor(era, cbor)) = facade
-                .query()
-                .tx_cbor(tx_id.to_vec())
-                .await
-                .map_err(|_| MatchError::Internal)?
-            else {
-                return Ok((UtxoSet::new(), OutputFilter::None));
-            };
-
-            let era = Era::try_from(era).map_err(|_| MatchError::Internal)?;
-            let tx = MultiEraTx::decode_for_era(era, &cbor).map_err(|_| MatchError::Internal)?;
-            let mut refs = UtxoSet::new();
-            for (index, _) in tx.outputs().iter().enumerate() {
-                refs.insert(TxoRef(tx_hash, index as u32));
-            }
-            refs
+            tx_output_refs(facade, tx_hash).await?.unwrap_or_default()
         }
     };
 
@@ -743,6 +912,12 @@ fn matches_output_filter(
             pattern.matches_address(address)
         }
         OutputFilter::Asset(asset_filter) => output_has_asset(output, asset_filter),
+        OutputFilter::Tagged { tags, then } => {
+            let held = utxo_tags(output);
+            tags.iter()
+                .all(|group| group.iter().any(|tag| held.contains(tag)))
+                && matches_output_filter(output, address, then)
+        }
     }
 }
 
