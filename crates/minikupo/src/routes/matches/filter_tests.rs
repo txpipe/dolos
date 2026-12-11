@@ -362,6 +362,54 @@ async fn a_match_with_the_cap_off_reads_its_broad_side_only_as_far_as_the_narrow
     }
 }
 
+/// A narrow side past the first probe finishes in a later round of the race,
+/// and the broad side is still walked only about as far as the narrow one.
+#[tokio::test]
+async fn a_narrow_side_past_the_first_probe_still_bounds_the_broad_side() {
+    let mut cfg = config(100, vec![]);
+    let Address::Shelley(vector) = Address::from_bech32(&cfg.address).unwrap() else {
+        panic!("the vector address is a Shelley address");
+    };
+    let wallet = ShelleyAddress::new(
+        vector.network(),
+        ShelleyPaymentPart::Key(Hash::new([0x96; 28])),
+        ShelleyDelegationPart::Key(Hash::new([0x95; 28])),
+    );
+    // Each tx of the first three blocks pays the wallet three outputs with no
+    // asset.
+    for txs in cfg.extra_outputs_by_block.iter_mut().take(3) {
+        for outputs in txs {
+            outputs.extend(vec![wallet.to_vec(); 3]);
+        }
+    }
+
+    let chain = chain(Measured::open(), cfg, false);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let roomy = capped(&chain, 1_000_000, &recorder);
+    let policy = &chain.vectors.policy_id;
+    let pattern = Address::Shelley(wallet).to_bech32().unwrap();
+
+    let narrow = rows(&uncapped, &format!("/matches/{pattern}")).await.len() as u64;
+    let broad = rows(&uncapped, &format!("/matches/{policy}.*")).await.len() as u64;
+    assert!(narrow > FIRST_PROBE, "wallet {narrow}");
+    assert!(broad > 8 * narrow, "policy {broad}, wallet {narrow}");
+
+    let path = format!("/matches/{pattern}?policy_id={policy}");
+    let expected = rows(&uncapped, &path).await;
+    for router in [&uncapped, &roomy] {
+        let (status, body, work) = measured(&chain, router, &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body, Json::Array(expected.clone()), "{path}");
+        assert_eq!(work.utxo_reads, narrow, "{path}: UTxOs read");
+        assert!(
+            work.utxo_refs <= 2 * 4 * narrow,
+            "{path}: {} tag entries read",
+            work.utxo_refs
+        );
+    }
+}
+
 /// With the filter's side over the limit, a pattern side within it bounds the
 /// match.
 #[tokio::test]
