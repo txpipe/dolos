@@ -25,7 +25,7 @@ use crate::{
     Facade,
 };
 
-use super::{compute_live_pledge, parse_pool_id_unbounded, read_pool_row};
+use super::{compute_live_pledge, live_saturation, parse_pool_id_unbounded, read_pool_row};
 
 pub async fn by_id<D>(
     Path(id): Path<String>,
@@ -114,11 +114,7 @@ where
         blocks_epoch: snapshot.blocks_minted as i32,
         live_stake: live.stake.to_string(),
         live_size: safe_ratio(live.stake, stake.active_pools_stake()),
-        live_saturation: if circulating_supply == 0 {
-            0.0
-        } else {
-            live.stake as f64 * optimal as f64 / circulating_supply as f64
-        },
+        live_saturation: live_saturation(live.stake, optimal.into(), circulating_supply),
         live_delegators: live.delegators as f64,
         active_stake: active_stake.to_string(),
         active_size: safe_ratio(active_stake, total_active_stake),

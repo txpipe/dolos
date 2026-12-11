@@ -33,7 +33,7 @@ use crate::{
     Facade,
 };
 
-use super::{listing_order, load_listed_pools, select_pools};
+use super::{listing_order, live_saturation, load_listed_pools, select_pools};
 
 /// How long `/pools/extended` waits for the metadata of its misses, the wait
 /// for a fill permit included.
@@ -178,7 +178,7 @@ where
             live_stake: live.map(|x| x.to_string()).unwrap_or("0".to_string()),
             active_stake: active.map(|x| x.to_string()).unwrap_or("0".to_string()),
             live_saturation: live
-                .map(|x| x as f64 * optimal as f64 / circulating_supply as f64)
+                .map(|x| live_saturation(x, optimal.into(), circulating_supply))
                 .unwrap_or_default(),
             blocks_minted: blocks_minted as i32,
             declared_pledge: params
