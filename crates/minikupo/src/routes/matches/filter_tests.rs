@@ -8,11 +8,13 @@ use axum::http::StatusCode;
 use dolos_testing::{metrics::MetricsRecorder, synthetic::SyntheticVectors, toy_domain::ToyStores};
 use pallas::{
     crypto::hash::Hash,
-    ledger::addresses::{Address, ShelleyAddress, ShelleyPaymentPart},
+    ledger::addresses::{Address, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart},
 };
+use serde_json::Value as Json;
 
 use super::limit_tests::{assert_unread, capped, hint, measured, Measured, REFUSED};
 use super::window_tests::{chain, config, credentials, get, patterns, query, rows, Chain};
+use super::FIRST_PROBE;
 
 /// The address patterns of the vector address: full, stake, payment,
 /// delegation and the pair.
@@ -313,5 +315,151 @@ async fn an_asset_name_filter_walks_the_asset_tag_not_the_policy_tag() {
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
         assert_eq!(body, serde_json::Value::Array(expected), "{path}");
         assert_eq!(work.utxo_reads, asset_size, "{path}: UTxOs read");
+    }
+}
+
+/// The rows of `rows` holding an asset of `policy`.
+fn holding(rows: Vec<Json>, policy: &str) -> Vec<Json> {
+    rows.into_iter()
+        .filter(|row| {
+            row["value"]["assets"]
+                .as_object()
+                .is_some_and(|assets| assets.keys().any(|key| key.starts_with(policy)))
+        })
+        .collect()
+}
+
+/// With the cap off, a narrow pattern's broad filter side is walked only as
+/// far as the race needs, not read whole.
+#[tokio::test]
+async fn a_match_with_the_cap_off_reads_its_broad_side_only_as_far_as_the_narrowest() {
+    let chain = chain(Measured::open(), config(40, vec![]), false);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let roomy = capped(&chain, 1_000_000, &recorder);
+    let policy = &chain.vectors.policy_id;
+    let pattern = &chain.vectors.account_addresses[1];
+
+    let policy_size = rows(&uncapped, &format!("/matches/{policy}.*")).await.len() as u64;
+    assert!(policy_size > 4 * FIRST_PROBE, "policy {policy_size}");
+    let expected = holding(
+        rows(&uncapped, &format!("/matches/{pattern}")).await,
+        policy,
+    );
+    assert_eq!(expected.len(), 1, "{pattern}");
+
+    let path = format!("/matches/{pattern}?policy_id={policy}");
+    for router in [&uncapped, &roomy] {
+        let (status, body, work) = measured(&chain, router, &path).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(body, Json::Array(expected.clone()), "{path}");
+        assert_eq!(work.utxo_reads, 1, "{path}: UTxOs read");
+        assert!(
+            work.utxo_refs <= 2 * FIRST_PROBE,
+            "{path}: {} tag entries read",
+            work.utxo_refs
+        );
+    }
+}
+
+/// With the filter's side over the limit, a pattern side within it bounds the
+/// match.
+#[tokio::test]
+async fn a_narrow_pattern_answers_though_its_filter_side_is_over_the_limit() {
+    let chain = chain(Measured::open(), config(6, vec![]), false);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let router = capped(&chain, 1, &recorder);
+    let policy = &chain.vectors.policy_id;
+    let pattern = &chain.vectors.account_addresses[1];
+
+    assert_eq!(
+        get(&router, &format!("/matches/{policy}.*")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let path = format!("/matches/{pattern}?policy_id={policy}");
+    let expected = rows(&uncapped, &path).await;
+    assert_eq!(expected.len(), 1, "{path}");
+
+    let (status, body, work) = measured(&chain, &router, &path).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    assert_eq!(body, Json::Array(expected), "{path}");
+    assert_eq!(work.utxo_reads, 1, "{path}: UTxOs read");
+}
+
+/// Outputs read from the filter's side are checked against the pattern. A
+/// stranger address wider than the policy, holding none of it, answers no
+/// row; nor does the policy's pattern filtered by a policy only another
+/// output holds.
+#[tokio::test]
+async fn outputs_read_from_the_filter_side_are_checked_against_the_pattern() {
+    let mut cfg = config(6, vec![]);
+    let Address::Shelley(vector) = Address::from_bech32(&cfg.address).unwrap() else {
+        panic!("the vector address is a Shelley address");
+    };
+    let stranger = ShelleyAddress::new(
+        vector.network(),
+        ShelleyPaymentPart::Key(Hash::new([0x99; 28])),
+        ShelleyDelegationPart::Key(Hash::new([0x98; 28])),
+    );
+    // Each tx pays the stranger three outputs with no asset.
+    for txs in &mut cfg.extra_outputs_by_block {
+        for outputs in txs {
+            outputs.extend(vec![stranger.to_vec(); 3]);
+        }
+    }
+    // The last tx of the first block mints only another policy.
+    let other_policy = [0x97; 28];
+    let mint = |policy: [u8; 28], name: &str| vec![(policy, name.to_string(), 1)];
+    cfg.mints_by_block = vec![vec![
+        mint(cfg.policy_id, &cfg.asset_name),
+        mint(cfg.policy_id, &cfg.asset_name),
+        mint(other_policy, "OTHER"),
+    ]];
+
+    let chain = chain(Measured::open(), cfg, false);
+    let recorder = MetricsRecorder::default();
+    let uncapped = capped(&chain, 0, &recorder);
+    let roomy = capped(&chain, 1_000_000, &recorder);
+    let policy = &chain.vectors.policy_id;
+    let other = hex::encode(other_policy);
+
+    let policy_size = rows(&uncapped, &format!("/matches/{policy}.*")).await.len();
+    assert!(policy_size > 0);
+    assert_eq!(
+        rows(&uncapped, &format!("/matches/{other}.*")).await.len(),
+        1
+    );
+
+    let payment = hex::encode(stranger.payment().as_hash());
+    let stake = hex::encode(stranger.delegation().as_hash().unwrap());
+    let stake_address = Address::Stake(stranger.clone().try_into().unwrap())
+        .to_bech32()
+        .unwrap();
+    for pattern in [
+        Address::Shelley(stranger).to_bech32().unwrap(),
+        stake_address,
+        format!("{payment}/*"),
+        format!("*/{stake}"),
+        format!("{payment}/{stake}"),
+    ] {
+        let whole = rows(&uncapped, &format!("/matches/{pattern}")).await;
+        assert!(whole.len() > policy_size, "{pattern}: not wider");
+        assert!(holding(whole, policy).is_empty(), "{pattern}");
+
+        let path = format!("/matches/{pattern}?policy_id={policy}");
+        for router in [&uncapped, &roomy] {
+            assert_eq!(rows(router, &path).await, Vec::<Json>::new(), "{path}");
+        }
+    }
+
+    for pattern in [
+        format!("{policy}.*"),
+        format!("{policy}.{}", chain.vectors.asset_name_hex),
+    ] {
+        let path = format!("/matches/{pattern}?policy_id={other}");
+        for router in [&uncapped, &roomy] {
+            assert_eq!(rows(router, &path).await, Vec::<Json>::new(), "{path}");
+        }
     }
 }

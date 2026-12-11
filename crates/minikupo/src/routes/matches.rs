@@ -456,34 +456,54 @@ fn filter_side(filters: &MatchesFilters) -> Result<Option<Side>, MatchError> {
     Ok(Some(side))
 }
 
-/// The refs a match reads. Each side is walked in `window` under a budget of
-/// `limit` or the smallest side found so far, whichever is smaller; the sides
-/// that finish within it are intersected, and one past it is left to the
-/// output filters. Over the limit when no side finishes.
+/// The budget the sides of a match first race under; it doubles each round.
+const FIRST_PROBE: u64 = 16;
+
+/// The refs a match reads. The sides race in `window` under a budget that
+/// starts at [`FIRST_PROBE`] and doubles, never past `limit`, until a round in
+/// which one finishes; within a round the budget also shrinks to the smallest
+/// side found. The sides that finish are intersected, and those past the
+/// budget are left to the output filters. A lone side walks under `limit` at
+/// once. Over the limit when no side finishes within it.
 fn match_refs<D: Domain>(
     domain: &D,
     sides: &[Side],
     window: Option<SlotWindow>,
     limit: Option<u64>,
 ) -> Result<UtxoSet, MatchError> {
-    let mut found: Option<UtxoSet> = None;
-    let mut cap = limit;
+    let mut probe = FIRST_PROBE;
 
-    for side in sides {
-        let mut budget = Budget::new(cap);
-        let Some(refs) = within(side_refs(domain, side, window, &mut budget))? else {
-            continue;
+    loop {
+        let round = match limit {
+            _ if sides.len() < 2 => limit,
+            Some(limit) => Some(limit.min(probe)),
+            None => Some(probe),
         };
+        let mut found: Option<UtxoSet> = None;
+        let mut cap = round;
 
-        let size = refs.len() as u64;
-        cap = Some(cap.map_or(size, |cap| cap.min(size)));
-        found = Some(match found {
-            None => refs,
-            Some(found) => found.intersection(&refs).cloned().collect(),
-        });
+        for side in sides {
+            let mut budget = Budget::new(cap);
+            let Some(refs) = within(side_refs(domain, side, window, &mut budget))? else {
+                continue;
+            };
+
+            let size = refs.len() as u64;
+            cap = Some(cap.map_or(size, |cap| cap.min(size)));
+            found = Some(match found {
+                None => refs,
+                Some(found) => found.intersection(&refs).cloned().collect(),
+            });
+        }
+
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        if round == limit {
+            return Err(MatchError::OverLimit(limit.unwrap_or_default()));
+        }
+        probe = probe.saturating_mul(2);
     }
-
-    found.ok_or(MatchError::OverLimit(limit.unwrap_or_default()))
 }
 
 fn side_refs<D: Domain>(
