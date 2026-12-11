@@ -746,6 +746,7 @@ where
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    pub use crate::test_support::assert_status;
     use crate::test_support::{TestApp, REG_POOL_ID};
     use blockfrost_openapi::models::pool_list_retire_inner::PoolListRetireInner;
     use dolos_cardano::model::{EpochValue, PoolParams, PoolSnapshot};
@@ -797,16 +798,6 @@ pub(crate) mod testing {
         let long = bech32_pool(&payload).expect("Cannot encode the long pool ID.");
 
         [short, long]
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 
     pub async fn assert_error_message(app: &TestApp, path: &str, expected: &str) {
