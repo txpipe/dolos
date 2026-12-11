@@ -908,6 +908,22 @@ impl TxModelBuilder<'_> {
     }
 }
 
+/// Where a redeemer comes in `/txs/{hash}/redeemers`: Blockfrost orders them
+/// by index alone, and two of one index come out as db-sync stored them,
+/// which is the ledger's order of purposes.
+fn redeemer_order(tag: RedeemerTag, index: u32) -> (u32, u8) {
+    let purpose = match tag {
+        RedeemerTag::Spend => 0,
+        RedeemerTag::Mint => 1,
+        RedeemerTag::Cert => 2,
+        RedeemerTag::Reward => 3,
+        RedeemerTag::Vote => 4,
+        RedeemerTag::Propose => 5,
+    };
+
+    (index, purpose)
+}
+
 impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
     type SortKey = ();
 
@@ -927,6 +943,13 @@ impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
             tracing::error!(tx = %tx.hash(), "no execution prices in effective pparams");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+
+        let mut redeemers = redeemers;
+        #[allow(
+            deprecated,
+            reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
+        )]
+        redeemers.sort_by_key(|x| redeemer_order(x.tag(), x.index()));
 
         let items = redeemers
             .into_iter()
@@ -1478,6 +1501,36 @@ mod tests {
     use super::*;
     use crate::test_support::{byron_block, byron_tx};
     use dolos_core::TxoRef;
+
+    /// The orders Blockfrost answered on preview: `mint 0, spend 2`,
+    /// `spend 0, mint 0`, `mint 0, spend 1, mint 1` and
+    /// `reward 0, spend 1, spend 2`, whatever order the witness set holds
+    /// them in.
+    #[test]
+    fn redeemers_come_by_index_then_by_purpose() {
+        use RedeemerTag::*;
+
+        for (on_chain, expected) in [
+            (vec![(Spend, 2), (Mint, 0)], vec![(Mint, 0), (Spend, 2)]),
+            (vec![(Mint, 0), (Spend, 0)], vec![(Spend, 0), (Mint, 0)]),
+            (
+                vec![(Spend, 1), (Mint, 1), (Mint, 0)],
+                vec![(Mint, 0), (Spend, 1), (Mint, 1)],
+            ),
+            (
+                vec![(Spend, 1), (Spend, 2), (Reward, 0)],
+                vec![(Reward, 0), (Spend, 1), (Spend, 2)],
+            ),
+            (
+                vec![(Propose, 0), (Vote, 0), (Reward, 0), (Cert, 0)],
+                vec![(Cert, 0), (Reward, 0), (Vote, 0), (Propose, 0)],
+            ),
+        ] {
+            let mut sorted = on_chain;
+            sorted.sort_by_key(|(tag, index)| redeemer_order(*tag, *index));
+            assert_eq!(sorted, expected);
+        }
+    }
 
     #[test]
     fn redeemers_of_a_tx_without_prices_in_its_pparams_are_empty() {
