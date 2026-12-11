@@ -395,8 +395,15 @@ async fn a_narrow_side_past_the_first_probe_still_bounds_the_broad_side() {
     assert!(narrow > FIRST_PROBE, "wallet {narrow}");
     assert!(broad > 8 * narrow, "policy {broad}, wallet {narrow}");
 
+    // The wallet holds none of the policy: every UTxO read from its side is
+    // dropped by the filter.
+    let expected = holding(
+        rows(&uncapped, &format!("/matches/{pattern}")).await,
+        policy,
+    );
+    assert!(expected.is_empty(), "{pattern}");
+
     let path = format!("/matches/{pattern}?policy_id={policy}");
-    let expected = rows(&uncapped, &path).await;
     for router in [&uncapped, &roomy] {
         let (status, body, work) = measured(&chain, router, &path).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
