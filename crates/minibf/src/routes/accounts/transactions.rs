@@ -211,7 +211,7 @@ where
     Option<ProposalState>: From<D::Entity>,
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
     pagination.enforce_max_scan_limit(domain.config.max_scan_items())?;
 
     let network = domain.get_network_id()?;

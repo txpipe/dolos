@@ -38,7 +38,7 @@ pub async fn by_subject_utxos<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let pagination = Pagination::try_from(heights_only(params)?)?;
+    let pagination = Pagination::try_from(heights_only(params.checked_from_to()?)?)?;
     let (asset, _) = resolve_asset(&domain, &subject).await?;
 
     let tag = Tag::new(utxo_dimensions::ASSET, asset);

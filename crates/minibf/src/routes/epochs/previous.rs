@@ -24,7 +24,7 @@ pub async fn by_number_previous<D: Domain>(
 where
     Option<EpochState>: From<D::Entity>,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
     let epoch = parse_epoch_digits(&number)?;
     let (chain, current) = current_epoch(&domain)?;
 

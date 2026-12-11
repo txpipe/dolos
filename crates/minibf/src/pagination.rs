@@ -101,6 +101,65 @@ pub struct PaginationParameters {
     pub to: Option<String>,
 }
 
+/// The highest block height and the highest index Blockfrost takes in a
+/// `from` or `to`: it keeps both as 32-bit signed integers.
+const MAX_FROM_TO_PART: u64 = i32::MAX as u64;
+
+impl PaginationParameters {
+    /// Refuses a `from` or `to` hosted Blockfrost answers 400 for: anything
+    /// but `height` or `height:index`, each in decimal digits after an
+    /// optional `+` and no more than [`MAX_FROM_TO_PART`]. A `count`, `page`
+    /// or `order` it refuses is answered first, as there.
+    ///
+    /// Blockfrost checks the two on more routes than read a bound from them,
+    /// `/pools` among them, and takes no notice of them on the rest, so only
+    /// the routes it checks them on call this.
+    ///
+    /// Its public code reads otherwise, so these are the answers of
+    /// `cardano-preview.blockfrost.io` on 2026-12-11:
+    ///
+    /// ```text
+    /// /addresses/{address}/transactions?from=1:2:3       400 Invalid (malformed or out of range) from/to parameter(s).
+    /// /addresses/{address}/transactions?from=2147483648  400 (the same message)
+    /// /addresses/{address}/transactions?from=%2B1        200
+    /// /addresses/{address}/transactions?from=1:%2B2      200
+    /// /addresses/{address}/utxos?from=2147483648         400 (the same message)
+    /// /pools?to=1:2:3                                    400 (the same message)
+    /// /pools?count=0&from=abc                            400 querystring/count must be >= 1
+    /// /pools/{pool_id}/delegators?from=1:2:3             200
+    /// ```
+    pub fn checked_from_to(self) -> Result<Self, PaginationError> {
+        Pagination::try_from(Self {
+            from: None,
+            to: None,
+            ..self.clone()
+        })?;
+
+        let in_range = |part: &str| {
+            let digits = part.strip_prefix('+').unwrap_or(part);
+
+            !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits
+                    .parse::<u64>()
+                    .is_ok_and(|part| part <= MAX_FROM_TO_PART)
+        };
+
+        for bound in [&self.from, &self.to].into_iter().flatten() {
+            let mut parts = bound.split(':');
+            let well_formed = parts.next().is_some_and(in_range)
+                && parts.next().is_none_or(in_range)
+                && parts.next().is_none();
+
+            if !well_formed {
+                return Err(PaginationError::InvalidFromTo);
+            }
+        }
+
+        Ok(self)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Pagination {
     pub count: usize,
@@ -542,6 +601,178 @@ mod tests {
         assert!(!pagination.should_skip(124, 1));
         assert!(!pagination.should_skip(124, 3));
         assert!(pagination.should_skip(124, 4));
+    }
+
+    /// The spellings of `from` and `to` hosted Blockfrost answers 400 for
+    /// on `/addresses/{address}/transactions`, and the ones next to them it
+    /// takes.
+    #[test]
+    fn checked_from_to_takes_a_height_and_an_index_within_blockfrost_range() {
+        let check = |from: Option<&str>, to: Option<&str>| {
+            PaginationParameters {
+                count: None,
+                page: None,
+                order: None,
+                from: from.map(str::to_string),
+                to: to.map(str::to_string),
+            }
+            .checked_from_to()
+        };
+
+        for refused in [
+            "1:2:3",
+            "4000000:1:",
+            "1::",
+            "2147483648",
+            "1:2147483648",
+            "4294967296",
+            "99999999999999999999",
+            "1:",
+            ":1",
+            "",
+            "-1",
+            "1:-1",
+            "+",
+            "++1",
+            " 1",
+            "+2147483648",
+            "1.0",
+            "abc",
+        ] {
+            for (from, to) in [(Some(refused), None), (None, Some(refused))] {
+                assert!(
+                    matches!(check(from, to), Err(PaginationError::InvalidFromTo)),
+                    "{refused}"
+                );
+            }
+        }
+
+        for taken in [
+            "0",
+            "2147483647",
+            "1:2147483647",
+            "0:0",
+            "01:02",
+            "+1",
+            "1:+2",
+            "+2147483647",
+        ] {
+            assert!(check(Some(taken), Some(taken)).is_ok(), "{taken}");
+        }
+
+        assert!(check(None, None).is_ok());
+    }
+
+    /// Without the check a bound parses as it did, for the routes where
+    /// Blockfrost takes no notice of `from` and `to`.
+    #[test]
+    fn an_unchecked_from_reads_past_blockfrost_range() {
+        for value in ["2147483648", "1:2147483648", "1:2:3"] {
+            assert!(
+                PaginationNumberAndIndex::try_from(value.to_string()).is_ok(),
+                "{value}"
+            );
+        }
+    }
+
+    /// Hosted Blockfrost answers 400 for a malformed or out-of-range `from`
+    /// or `to` on these routes, whether or not they read a bound from it.
+    #[tokio::test]
+    async fn the_routes_blockfrost_checks_from_and_to_on_refuse_a_malformed_one() {
+        let app = crate::test_support::TestApp::new();
+        let v = app.vectors();
+        let (address, stake, asset, pool) =
+            (&v.address, &v.stake_address, &v.asset_unit, &v.pool_id);
+
+        for route in [
+            "/epochs/1/next".to_string(),
+            "/epochs/1/previous".to_string(),
+            "/pools".to_string(),
+            "/pools/extended".to_string(),
+            format!("/pools/{pool}/history"),
+            "/assets".to_string(),
+            format!("/assets/{asset}/transactions"),
+            format!("/assets/{asset}/addresses"),
+            format!("/assets/{asset}/utxos"),
+            format!("/assets/policy/{}", v.policy_id),
+            format!("/accounts/{stake}/addresses/assets"),
+            format!("/accounts/{stake}/transactions"),
+            format!("/addresses/{address}/utxos"),
+            format!("/addresses/{address}/utxos/{asset}"),
+            format!("/addresses/{address}/txs"),
+            format!("/addresses/{address}/transactions"),
+            "/metadata/txs/labels".to_string(),
+        ] {
+            for bound in [
+                "from=1:2:3",
+                "to=1:2:3",
+                "from=2147483648",
+                "to=1:2147483648",
+            ] {
+                let path = format!("{route}?{bound}");
+                let body = app.get_error_body(&path, StatusCode::BAD_REQUEST).await;
+                assert_eq!(
+                    body["message"], "Invalid (malformed or out of range) from/to parameter(s).",
+                    "{path}"
+                );
+            }
+
+            for bounds in ["from=1:2&to=2147483647", "from=%2B1&to=1:%2B2"] {
+                let (status, _) = app.get_bytes(&format!("{route}?{bounds}")).await;
+                assert_ne!(status, StatusCode::BAD_REQUEST, "{route}?{bounds}");
+            }
+
+            // a count, page or order Blockfrost refuses is answered first
+            for (query, message) in [
+                ("count=0&from=abc", "querystring/count must be >= 1"),
+                ("page=0&from=abc", "querystring/page must be >= 1"),
+                (
+                    "order=x&to=abc",
+                    "querystring/order must be equal to one of the allowed values",
+                ),
+            ] {
+                let path = format!("{route}?{query}");
+                let body = app.get_error_body(&path, StatusCode::BAD_REQUEST).await;
+                assert_eq!(body["message"], message, "{path}");
+            }
+        }
+    }
+
+    /// On the other routes Blockfrost takes no notice of `from` and `to`, so
+    /// a value past its range or with a third part changes no answer.
+    #[tokio::test]
+    async fn the_other_routes_answer_the_same_for_a_from_past_blockfrost_range() {
+        let app = crate::test_support::TestApp::new();
+        let v = app.vectors();
+        let (stake, pool) = (&v.stake_address, &v.pool_id);
+
+        for route in [
+            "/blocks/latest/txs".to_string(),
+            "/epochs/1/stakes".to_string(),
+            "/pools/retired".to_string(),
+            format!("/pools/{pool}/delegators"),
+            format!("/pools/{pool}/blocks"),
+            format!("/accounts/{stake}/rewards"),
+            format!("/accounts/{stake}/utxos"),
+            format!("/accounts/{stake}/addresses"),
+            "/scripts".to_string(),
+            "/governance/dreps".to_string(),
+        ] {
+            let (status, plain) = app.get_bytes(&route).await;
+            assert_eq!(status, StatusCode::OK, "{route}");
+
+            for bound in ["from=2147483648", "to=1:2147483648"] {
+                let path = format!("{route}?{bound}");
+                assert_eq!(
+                    app.get_bytes(&path).await,
+                    (status, plain.clone()),
+                    "{path}"
+                );
+            }
+
+            let (status, _) = app.get_bytes(&format!("{route}?from=1:2:3")).await;
+            assert_eq!(status, StatusCode::OK, "{route}");
+        }
     }
 
     #[tokio::test]

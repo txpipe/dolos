@@ -40,7 +40,7 @@ pub async fn by_subject_addresses<D>(
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
     let (asset, _) = resolve_asset(&domain, &subject).await?;
 
     let addresses = asset_holdings(&domain, asset, ASSET_ADDRESS_CHUNK).await?;

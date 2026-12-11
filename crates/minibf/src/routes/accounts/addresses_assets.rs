@@ -32,7 +32,7 @@ where
     Option<ProposalState>: From<D::Entity>,
     D: Domain + Clone + Send + Sync + 'static,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
 
     let network = domain.get_network_id()?;
     let account_key = parse_account_key_param(&stake_address, network)?;
