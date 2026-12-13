@@ -11,11 +11,24 @@
 //! if the cache holds one, and no metadata otherwise. The unit is not asked for
 //! again for [`FAILURE_TTL`], so a registry that is down costs each unit one
 //! request rather than one per response.
+//!
+//! Each request adds to one of two counters, answered or failed by
+//! [`Kind`], and a failure logs one warn line, at most one per kind every
+//! [`LOG_INTERVAL`].
 
-use std::{convert::Infallible, sync::OnceLock, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{Mutex, OnceLock, PoisonError},
+    time::Duration,
+};
 
 use blockfrost_openapi::models::asset_metadata::AssetMetadata;
 use dolos_core::{cache::Cost, CacheEntry, CacheError, CacheNamespace, CacheStore};
+use opentelemetry::{
+    global,
+    metrics::{Counter, Meter},
+    KeyValue,
+};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -54,7 +67,8 @@ pub const MAX_PENDING_FETCHES: usize = 4 * MAX_CONCURRENT_FETCHES;
 /// The registry's answers, keyed by unit: the JSON of the metadata, or `null`
 /// for a unit the registry holds no entry for. Kept in memory only.
 pub const TOKEN_REGISTRY: CacheNamespace = CacheNamespace::tip_scoped("token-registry", 1, TTL)
-    .with_fill_limits(MAX_CONCURRENT_FETCHES, MAX_PENDING_FETCHES);
+    .with_fill_limits(MAX_CONCURRENT_FETCHES, MAX_PENDING_FETCHES)
+    .reporting_its_fill_failures();
 
 /// The units whose last request failed. Kept in memory only.
 pub const TOKEN_REGISTRY_FAILURES: CacheNamespace =
@@ -136,6 +150,139 @@ impl Entry {
     }
 }
 
+/// How often a failure of one kind is logged. A registry that is down fails
+/// every unit asked for, so one line per failure would flood the log; the
+/// next line logged for the kind says how many it left out.
+const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Why a registry request gave a unit no metadata: the `kind` of its log line
+/// and of the failures counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// No answer was read: connect, DNS, TLS, the body, or [`TIMEOUT`].
+    Send,
+    /// A status that says nothing about the unit.
+    Status,
+    /// A 200 whose body is no entry.
+    Parse,
+    /// An entry without the name or the description Blockfrost needs. It is
+    /// kept as "not registered", which is how Blockfrost serves it.
+    Incomplete,
+}
+
+impl Kind {
+    const COUNT: usize = 4;
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Status => "status",
+            Self::Parse => "parse",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// A registry request that gave a unit no metadata, with the status the
+/// registry answered, when it answered one.
+#[derive(Debug)]
+struct Failure {
+    kind: Kind,
+    status: Option<StatusCode>,
+    error: String,
+}
+
+impl Failure {
+    fn new(kind: Kind, status: Option<StatusCode>, error: impl ToString) -> Self {
+        Self {
+            kind,
+            status,
+            error: error.to_string(),
+        }
+    }
+}
+
+/// When a kind was last logged, and how many of its failures were not since.
+#[derive(Debug, Clone, Copy, Default)]
+struct Logged {
+    last: Option<Instant>,
+    left_out: u64,
+}
+
+/// The counters and the log of the registry requests: answered, and failed by
+/// kind, labelled with the MiniBF `surface`.
+struct Reports {
+    answered: Counter<u64>,
+    failed: Counter<u64>,
+    logged: Mutex<[Logged; Kind::COUNT]>,
+}
+
+impl Reports {
+    /// The reports on the global MiniBF meter.
+    fn global() -> &'static Self {
+        static REPORTS: OnceLock<Reports> = OnceLock::new();
+
+        REPORTS.get_or_init(|| Self::with_meter(&global::meter(crate::metrics::METER)))
+    }
+
+    fn with_meter(meter: &Meter) -> Self {
+        Self {
+            answered: meter
+                .u64_counter("dolos.minibf.token_registry.answered")
+                .with_unit("{request}")
+                .build(),
+            failed: meter
+                .u64_counter("dolos.minibf.token_registry.failed")
+                .with_unit("{request}")
+                .build(),
+            logged: Mutex::default(),
+        }
+    }
+
+    fn surface() -> KeyValue {
+        KeyValue::new(dolos_core::telemetry::SURFACE, crate::metrics::SURFACE)
+    }
+
+    fn answered(&self) {
+        self.answered.add(1, &[Self::surface()]);
+    }
+
+    fn failed(&self, unit: &str, failure: &Failure) {
+        let kind = failure.kind.label();
+        self.failed
+            .add(1, &[Self::surface(), KeyValue::new("kind", kind)]);
+
+        if let Some(left_out) = self.turn_to_log(failure.kind, Instant::now()) {
+            tracing::warn!(
+                kind,
+                status = failure.status.map(|status| status.as_u16()),
+                unit,
+                error = %failure.error,
+                left_out,
+                "token registry request failed"
+            );
+        }
+    }
+
+    /// Whether a failure of `kind` at `now` is logged, and if so how many of
+    /// the kind were left out since the last line.
+    fn turn_to_log(&self, kind: Kind, now: Instant) -> Option<u64> {
+        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
+        let logged = &mut logged[kind as usize];
+
+        match logged.last {
+            Some(last) if now.duration_since(last) < LOG_INTERVAL => {
+                logged.left_out += 1;
+                None
+            }
+            _ => {
+                logged.last = Some(now);
+                Some(std::mem::take(&mut logged.left_out))
+            }
+        }
+    }
+}
+
 /// A registry request that gave no answer to keep: it failed, or the registry
 /// answered a status that says nothing about the unit, or a body that does
 /// not parse.
@@ -150,30 +297,69 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
-/// Asks the registry at `url` for `unit`'s entry: `None` for a unit it holds
-/// no entry for.
-async fn fetch(url: &str, unit: &str) -> Result<Option<AssetMetadata>, Unanswered> {
+/// The entry the registry at `url` holds for `unit`: `None` for a unit it
+/// holds no entry for.
+async fn request(url: &str, unit: &str) -> Result<Option<Entry>, Failure> {
     let res = client()
         .get(format!("{url}/metadata/{unit}"))
         .timeout(TIMEOUT)
         .send()
         .await
-        .map_err(|error| Unanswered(error.to_string()))?;
+        .map_err(|error| Failure::new(Kind::Send, None, error))?;
 
     match res.status() {
         StatusCode::OK => {}
         // tokens.cardano.org answers 204 for a unit without an entry, the
         // testnet registry 404
         StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => return Ok(None),
-        status => return Err(Unanswered(format!("answered {status}"))),
+        status => {
+            let error = format!("answered {status}");
+            return Err(Failure::new(Kind::Status, Some(status), error));
+        }
     }
 
-    let entry = res
-        .json::<Entry>()
+    let body = res
+        .bytes()
         .await
-        .map_err(|error| Unanswered(error.to_string()))?;
+        .map_err(|error| Failure::new(Kind::Send, Some(StatusCode::OK), error))?;
 
-    Ok(entry.into_metadata())
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|error| Failure::new(Kind::Parse, Some(StatusCode::OK), error))
+}
+
+/// Asks the registry at `url` for `unit`'s metadata, `None` for a unit
+/// without any, and counts and logs the request on `reports`.
+async fn fetch(
+    url: &str,
+    unit: &str,
+    reports: &Reports,
+) -> Result<Option<AssetMetadata>, Unanswered> {
+    let failure = match request(url, unit).await {
+        Ok(None) => {
+            reports.answered();
+            return Ok(None);
+        }
+        Ok(Some(entry)) => match entry.into_metadata() {
+            Some(metadata) => {
+                reports.answered();
+                return Ok(Some(metadata));
+            }
+            None => Failure::new(
+                Kind::Incomplete,
+                Some(StatusCode::OK),
+                "the entry has no name or no description",
+            ),
+        },
+        Err(failure) => failure,
+    };
+
+    reports.failed(unit, &failure);
+
+    match failure.kind {
+        Kind::Incomplete => Ok(None),
+        _ => Err(Unanswered(failure.error)),
+    }
 }
 
 /// `unit`'s entry holding `value`, at [`COST_PER_BYTE`].
@@ -191,6 +377,7 @@ async fn fill<C: CacheStore>(
     cache: C,
     url: String,
     unit: String,
+    reports: &'static Reports,
 ) -> Result<CacheEntry, Unanswered> {
     // the fill runs once it has its turn among the requests under way, and
     // the unit's request may have failed while it waited
@@ -201,7 +388,7 @@ async fn fill<C: CacheStore>(
         return Err(Unanswered("its last request failed".to_string()));
     }
 
-    let metadata = match fetch(&url, &unit).await {
+    let metadata = match fetch(&url, &unit, reports).await {
         Ok(metadata) => metadata,
         Err(error) => {
             keep_failure(&cache, &unit).await;
@@ -249,16 +436,18 @@ fn decoded<C: CacheStore>(cache: &C, unit: &str, value: &[u8]) -> Option<AssetMe
 /// whose last request failed is not asked for until [`FAILURE_TTL`] has
 /// passed, and gets its older answer meanwhile, if the cache holds one.
 pub async fn metadata<C: CacheStore>(cache: &C, url: &str, unit: &str) -> Option<AssetMetadata> {
-    metadata_within(cache, url, unit, TIMEOUT).await
+    lookup(cache, url, unit, TIMEOUT, Reports::global()).await
 }
 
 /// [`metadata`], waiting at most `patience` for the answer, a lookup that
-/// joins a request and then asks within its own response included.
-async fn metadata_within<C: CacheStore>(
+/// joins a request and then asks within its own response included. Its
+/// requests are counted and logged on `reports`.
+async fn lookup<C: CacheStore>(
     cache: &C,
     url: &str,
     unit: &str,
     patience: Duration,
+    reports: &'static Reports,
 ) -> Option<AssetMetadata> {
     let deadline = Instant::now() + patience;
     let key = unit.as_bytes();
@@ -271,13 +460,13 @@ async fn metadata_within<C: CacheStore>(
 
     // the request runs on a task of its own, shared by every lookup of the
     // unit: a lookup that gives up or goes away leaves it running
-    let fill = fill(cache.clone(), url.to_string(), unit.to_string());
+    let fill = fill(cache.clone(), url.to_string(), unit.to_string(), reports);
     let asked = cache.get_or_fill_async(TOKEN_REGISTRY.name, key, fill);
 
     match tokio::time::timeout_at(deadline, asked).await {
         Ok(Ok(value)) => decoded(cache, unit, &value),
-        Ok(Err(CacheError::Overloaded)) => asked_inline(cache, url, unit, deadline).await,
-        Ok(Err(CacheError::UnknownNamespace(_))) => fetch(url, unit).await.ok().flatten(),
+        Ok(Err(CacheError::Overloaded)) => asked_inline(cache, url, unit, deadline, reports).await,
+        Ok(Err(CacheError::UnknownNamespace(_))) => fetch(url, unit, reports).await.ok().flatten(),
         Ok(Err(error)) => unanswered(unit, &error),
         Err(_) => None,
     }
@@ -293,8 +482,9 @@ async fn asked_inline<C: CacheStore>(
     url: &str,
     unit: &str,
     deadline: Instant,
+    reports: &'static Reports,
 ) -> Option<AssetMetadata> {
-    let fill = fill(cache.clone(), url.to_string(), unit.to_string());
+    let fill = fill(cache.clone(), url.to_string(), unit.to_string(), reports);
     let filling = cache.fill_inline(TOKEN_REGISTRY.name, unit.as_bytes(), fill);
 
     match tokio::time::timeout_at(deadline, filling).await {
@@ -319,11 +509,23 @@ mod tests {
     use super::*;
     use axum::{extract::Path, routing::get, Router};
     use dolos_core::{config::CacheConfig, QueryLimiter, TieredCache};
+    use dolos_testing::metrics::MetricsRecorder;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
     use tokio::{sync::Semaphore, task::JoinHandle};
+
+    /// [`metadata`], waiting at most `patience`, counted on the global
+    /// reports.
+    async fn metadata_within<C: CacheStore>(
+        cache: &C,
+        url: &str,
+        unit: &str,
+        patience: Duration,
+    ) -> Option<AssetMetadata> {
+        lookup(cache, url, unit, patience, Reports::global()).await
+    }
 
     /// A unit with an entry and a unit without one.
     const REGISTERED: &str = "7c7c7c7c";
@@ -1271,5 +1473,199 @@ mod tests {
         }
 
         assert_eq!(registry.asked(REGISTERED), 2);
+    }
+    const ANSWERED: &str = "dolos.minibf.token_registry.answered";
+    const FAILED: &str = "dolos.minibf.token_registry.failed";
+    const LOGGED: &str = "token registry request failed";
+
+    /// Reports on a meter of their own, so parallel tests share no counter
+    /// and no log interval.
+    fn reports(recorder: &MetricsRecorder) -> &'static Reports {
+        let meter = recorder.meter(crate::metrics::METER);
+        Box::leak(Box::new(Reports::with_meter(&meter)))
+    }
+
+    fn failed(kind: &str, n: u64) -> String {
+        format!("{FAILED}{{kind={kind},surface=minibf}} {n}")
+    }
+
+    /// The WARN and more severe events logged on this thread while the guard
+    /// lives, each as its fields.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() <= tracing::Level::WARN {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The warnings `lookups` logs on this thread, the cache's included.
+    async fn warnings_of(lookups: impl std::future::Future<Output = ()>) -> Vec<String> {
+        // A callsite caches its interest per process: with a second
+        // dispatcher alive, every one asks the thread's subscriber instead.
+        let _second = tracing::Dispatch::new(Warnings::default());
+        let warnings = Warnings::default();
+        let guard = tracing::subscriber::set_default(warnings.clone());
+
+        lookups.await;
+        drop(guard);
+
+        let mut logged = warnings.0.lock().unwrap();
+        std::mem::take(&mut *logged)
+    }
+
+    /// Each kind of failure adds one to its own count and logs one line that
+    /// names the kind, the status when there is one, and the unit. The cache
+    /// does not log the failures a second time.
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_kind_of_failure_is_counted_and_logged_once() {
+        let registry = Registry::start("first").await;
+        let refused = refusing().await;
+        let recorder = MetricsRecorder::default();
+        let reports = reports(&recorder);
+        let cache = memory_cache(TOKEN_REGISTRY);
+
+        let warnings = warnings_of(async {
+            for (url, unit) in [
+                (refused.as_str(), REGISTERED),
+                (registry.url.as_str(), "aa"),
+                (registry.url.as_str(), GARBLED),
+                (registry.url.as_str(), "undescribed"),
+            ] {
+                assert_eq!(lookup(&cache, url, unit, TIMEOUT, reports).await, None);
+            }
+        })
+        .await;
+
+        assert_eq!(
+            recorder.points_of(FAILED),
+            [
+                failed("incomplete", 1),
+                failed("parse", 1),
+                failed("send", 1),
+                failed("status", 1),
+            ]
+        );
+        assert!(recorder.points_of(ANSWERED).is_empty());
+
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        for (warning, kind, status, unit) in [
+            (&warnings[0], "send", None, REGISTERED),
+            (&warnings[1], "status", Some(500), "aa"),
+            (&warnings[2], "parse", Some(200), GARBLED),
+            (&warnings[3], "incomplete", Some(200), "undescribed"),
+        ] {
+            assert!(warning.contains(LOGGED), "{warning}");
+            assert!(warning.contains(&format!("kind=\"{kind}\"")), "{warning}");
+            assert!(warning.contains(&format!("unit=\"{unit}\"")), "{warning}");
+            assert!(warning.contains("left_out=0"), "{warning}");
+
+            match status {
+                Some(status) => assert!(warning.contains(&format!("status={status}")), "{warning}"),
+                None => assert!(!warning.contains("status="), "{warning}"),
+            }
+        }
+    }
+
+    /// An entry, 204 and 404 are answers: each adds one to the answered
+    /// count, none to the failures, and nothing is logged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_answer_is_counted_and_not_logged() {
+        let registry = Registry::start("first").await;
+        let recorder = MetricsRecorder::default();
+        let reports = reports(&recorder);
+        let cache = memory_cache(TOKEN_REGISTRY);
+
+        let warnings = warnings_of(async {
+            for unit in [REGISTERED, UNREGISTERED, UNLISTED] {
+                lookup(&cache, &registry.url, unit, TIMEOUT, reports).await;
+            }
+
+            // a cached answer asks nothing, so it counts nothing
+            lookup(&cache, &registry.url, REGISTERED, TIMEOUT, reports).await;
+        })
+        .await;
+
+        assert_eq!(
+            recorder.points_of(ANSWERED),
+            [format!("{ANSWERED}{{surface=minibf}} 3")]
+        );
+        assert!(recorder.points_of(FAILED).is_empty());
+        assert!(warnings.is_empty(), "{warnings:#?}");
+    }
+
+    /// Failures of one kind past the first within the log interval are
+    /// counted, not logged; another kind is logged meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeats_of_a_kind_are_counted_and_not_logged() {
+        let registry = Registry::start("first").await;
+        let recorder = MetricsRecorder::default();
+        let reports = reports(&recorder);
+        let cache = memory_cache(TOKEN_REGISTRY);
+
+        let warnings = warnings_of(async {
+            // the registry answers 500 for every unit it does not know
+            for unit in ["aa", "bb", "cc", GARBLED] {
+                lookup(&cache, &registry.url, unit, TIMEOUT, reports).await;
+            }
+        })
+        .await;
+
+        assert_eq!(
+            recorder.points_of(FAILED),
+            [failed("parse", 1), failed("status", 3)]
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:#?}");
+        assert!(warnings[0].contains("kind=\"status\""), "{warnings:#?}");
+        assert!(warnings[0].contains("unit=\"aa\""), "{warnings:#?}");
+        assert!(warnings[1].contains("kind=\"parse\""), "{warnings:#?}");
+    }
+
+    /// Once the log interval has passed, the next failure of the kind is
+    /// logged with the number left out since the last line.
+    #[test]
+    fn a_kind_is_logged_again_after_the_interval() {
+        let reports = Reports::with_meter(&MetricsRecorder::default().meter("test"));
+        let start = Instant::now();
+        let within = start + LOG_INTERVAL - Duration::from_millis(1);
+
+        assert_eq!(reports.turn_to_log(Kind::Send, start), Some(0));
+        assert_eq!(reports.turn_to_log(Kind::Send, within), None);
+        assert_eq!(reports.turn_to_log(Kind::Send, within), None);
+        assert_eq!(reports.turn_to_log(Kind::Status, within), Some(0));
+        assert_eq!(
+            reports.turn_to_log(Kind::Send, start + LOG_INTERVAL),
+            Some(2)
+        );
+        assert_eq!(reports.turn_to_log(Kind::Send, start + LOG_INTERVAL), None);
     }
 }
