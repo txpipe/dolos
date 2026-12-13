@@ -83,7 +83,7 @@ MiniBF counts the requests it makes to the token registry (`token_registry_url`)
 - `parse`: the registry answered `200` with a body that is no registry entry.
 - `incomplete`: the entry has no `name` or no `description`, which Blockfrost needs; the unit is served, and cached, as not registered.
 
-Each failure also logs one WARN line, `token registry request failed`, on the `dolos_minibf::token_registry` target, with `kind`, `status` when the registry answered one, `unit` and `error`. At most one line per kind is logged a minute; the rest are counted only, and the next line of the kind gives their number as `left_out`. The response still serves `metadata` and `decimals` as `null`, and the request does not fail.
+Each failure also logs one WARN line, `token registry request failed`, on the `dolos_minibf::token_registry` target, with `kind`, `status` when the registry answered one, `unit` and `error`, which carries the causes under the error, such as a refused connection or a timeout. At most one line per kind is logged a minute; the rest are counted only, and the next line of the kind gives their number as `left_out`. The response still serves `metadata` and `decimals` as `null`, and the request does not fail.
 
 ### gRPC
 

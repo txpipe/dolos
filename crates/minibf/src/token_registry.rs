@@ -200,6 +200,26 @@ impl Failure {
             error: error.to_string(),
         }
     }
+
+    /// A failure whose `error` holds `error`'s message and each cause under
+    /// it that the message does not already hold: reqwest's own message
+    /// leaves out why a request was not sent.
+    fn caused(kind: Kind, status: Option<StatusCode>, error: &dyn std::error::Error) -> Self {
+        let mut text = error.to_string();
+        let mut cause = error.source();
+
+        while let Some(source) = cause {
+            let message = source.to_string();
+
+            if !text.contains(&message) {
+                text = format!("{text}: {message}");
+            }
+
+            cause = source.source();
+        }
+
+        Self::new(kind, status, text)
+    }
 }
 
 /// When a kind was last logged, and how many of its failures were not since.
@@ -305,7 +325,7 @@ async fn request(url: &str, unit: &str) -> Result<Option<Entry>, Failure> {
         .timeout(TIMEOUT)
         .send()
         .await
-        .map_err(|error| Failure::new(Kind::Send, None, error))?;
+        .map_err(|error| Failure::caused(Kind::Send, None, &error))?;
 
     match res.status() {
         StatusCode::OK => {}
@@ -321,7 +341,7 @@ async fn request(url: &str, unit: &str) -> Result<Option<Entry>, Failure> {
     let body = res
         .bytes()
         .await
-        .map_err(|error| Failure::new(Kind::Send, Some(StatusCode::OK), error))?;
+        .map_err(|error| Failure::caused(Kind::Send, Some(StatusCode::OK), &error))?;
 
     serde_json::from_slice(&body)
         .map(Some)
@@ -1594,6 +1614,14 @@ mod tests {
                 None => assert!(!warning.contains("status="), "{warning}"),
             }
         }
+
+        // the send line says why the request was not sent, not only that
+        // reqwest could not send it
+        assert!(
+            warnings[0].to_lowercase().contains("refused"),
+            "{}",
+            warnings[0]
+        );
     }
 
     /// An entry, 204 and 404 are answers: each adds one to the answered
