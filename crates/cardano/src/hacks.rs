@@ -19,6 +19,7 @@ pub mod pointers {
             (1, 1, 1000) => None,
             (1, 1, 0) => None,
             (50, 50, 5) => None,
+            (129000000, 2, 0) => None,
 
             // preprod
             (10612742, 0, 0) => Some(StakeCredential::AddrKeyhash(
@@ -77,9 +78,45 @@ pub mod pointers {
                     .unwrap(),
             )),
 
+            // Any address can carry any pointer, so a transaction can show one
+            // this table has never seen. Such a pointer has no stake credential:
+            // from Conway on the ledger gives pointer addresses no stake at all,
+            // and before Conway a pointer that named no registration certificate
+            // resolved to nothing. Both sides of the ledger use this function, so
+            // an output skipped here is skipped again when it is spent.
             (slot, tx_idx, cert_idx) => {
-                warn!(slot, tx_idx, cert_idx, "missing pointer mapping");
-                panic!()
+                warn!(
+                    slot,
+                    tx_idx, cert_idx, "unknown pointer, no stake credential"
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[test]
+        fn unknown_pointer_has_no_credential() {
+            let pointer = Pointer::new(987_654_321, 7, 3);
+
+            assert_eq!(pointer_to_cred(&pointer), None);
+        }
+
+        #[test]
+        fn known_pointer_keeps_its_credential() {
+            let pointer = Pointer::new(4495800, 11, 0);
+
+            assert!(pointer_to_cred(&pointer).is_some());
+        }
+
+        proptest! {
+            #[test]
+            fn no_pointer_panics(slot in any::<u64>(), tx_idx in any::<u64>(), cert_idx in any::<u64>()) {
+                let _ = pointer_to_cred(&Pointer::new(slot, tx_idx, cert_idx));
             }
         }
     }
