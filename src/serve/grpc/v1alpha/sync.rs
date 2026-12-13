@@ -110,7 +110,7 @@ where
     C: CancelToken,
 {
     pub fn new(domain: D, cancel: C) -> Self {
-        let mapper = Mapper::new(domain.clone());
+        let mapper = Mapper::new(domain.clone()).omit_absent_datums();
 
         Self {
             domain,

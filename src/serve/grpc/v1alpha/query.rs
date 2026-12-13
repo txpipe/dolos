@@ -43,7 +43,7 @@ where
     D: Domain + LedgerContext,
 {
     pub fn new(domain: D) -> Self {
-        let mapper = interop::Mapper::new(domain.clone());
+        let mapper = interop::Mapper::new(domain.clone()).omit_absent_datums();
 
         Self { domain, mapper }
     }
@@ -1309,5 +1309,34 @@ mod tests {
             }
             _ => panic!("missing cardano era summaries"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_utxos_leaves_datum_unset_on_an_output_with_no_datum() {
+        let delta = dolos_testing::fake_genesis_delta(1_000_000);
+        let txo = delta.produced_utxo.keys().next().unwrap().clone();
+        let service = QueryServiceImpl::new(ToyDomain::new(Some(delta), None));
+
+        let request = u5c::query::ReadUtxosRequest {
+            keys: vec![u5c::query::TxoRef {
+                hash: txo.0.to_vec().into(),
+                index: txo.1,
+            }],
+            ..Default::default()
+        };
+
+        let response = QueryService::read_utxos(&service, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let [item] = response.items.as_slice() else {
+            panic!("expected one utxo");
+        };
+        let Some(u5c::query::any_utxo_data::ParsedState::Cardano(output)) = &item.parsed_state
+        else {
+            panic!("expected a parsed cardano output");
+        };
+        assert_eq!(output.datum, None);
     }
 }
