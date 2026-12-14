@@ -901,9 +901,11 @@ async fn read_offchain_body(
 ///
 /// An `ipfs://<cid>[/<path>]` URL expands to one
 /// `<gateway>/ipfs/<cid>[/<path>]` candidate for each gateway, in gateway
-/// order. The caller sends a request to each candidate in order until one
-/// serves the content. The function also accepts a redundant `ipfs/` after the
-/// scheme.
+/// order. The function also accepts a redundant `ipfs/` after the scheme.
+///
+/// An IPFS gateway URL (see [`ipfs_gateway_path`]) gives the URL as written,
+/// then the same candidates for each gateway, except one equal to the URL as
+/// written. The query string is not carried to the gateways.
 ///
 /// The CID keeps its original case. The CID stays in the path, so it does not
 /// pass through URL host normalization. That normalization lowercases a base58
@@ -912,16 +914,65 @@ async fn read_offchain_body(
 /// Every other URL gives a single candidate, unchanged. An `ipfs://` URL with
 /// no gateways gives no candidates.
 fn resolve_anchor_urls(url: &str, ipfs_gateways: &[String]) -> Vec<String> {
-    let Some(rest) = url.strip_prefix("ipfs://") else {
+    let through_gateways = |path: &str| -> Vec<String> {
+        ipfs_gateways
+            .iter()
+            .map(|gateway| format!("{}/ipfs/{path}", gateway.trim_end_matches('/')))
+            .collect()
+    };
+
+    if let Some(rest) = url.strip_prefix("ipfs://") {
+        let rest = rest.strip_prefix("ipfs/").unwrap_or(rest);
+        return through_gateways(rest);
+    }
+
+    let Some(path) = ipfs_gateway_path(url) else {
         return vec![url.to_string()];
     };
 
-    let rest = rest.strip_prefix("ipfs/").unwrap_or(rest);
+    let written = url.split(['?', '#']).next().unwrap_or(url);
 
-    ipfs_gateways
-        .iter()
-        .map(|gateway| format!("{}/ipfs/{rest}", gateway.trim_end_matches('/')))
+    std::iter::once(url.to_string())
+        .chain(
+            through_gateways(&path)
+                .into_iter()
+                .filter(|candidate| candidate != written),
+        )
         .collect()
+}
+
+/// The `<cid>[/<path>]` an HTTP(S) IPFS gateway URL names, if `url` is one: a
+/// path gateway URL, whose path starts with `/ipfs/<cid>`, or a subdomain
+/// gateway URL, whose host starts with `<cid>.ipfs.`.
+fn ipfs_gateway_path(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+
+    if let Some(cid_path) = path.strip_prefix("ipfs/") {
+        let cid = cid_path.split('/').next().unwrap_or_default();
+        return (!cid.is_empty()).then(|| cid_path.to_string());
+    }
+
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let (cid, domain) = host.split_once('.')?;
+    let on_ipfs = domain
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ipfs."));
+
+    if cid.is_empty() || !on_ipfs {
+        return None;
+    }
+
+    Some(match path {
+        "" => cid.to_string(),
+        path => format!("{cid}/{path}"),
+    })
 }
 
 /// The longest [`anchor_offchain_body`] can take for `url`: one request
@@ -935,13 +986,15 @@ pub(crate) fn anchor_fetch_budget(url: &str, ipfs_gateways: &[String]) -> Durati
 /// This function fetches the raw body of a governance anchor and makes sure
 /// that its hash matches `expected_hash`.
 ///
-/// The function resolves an `ipfs://` URL through `ipfs_gateways`. It sends a
-/// request to each gateway in order. It stops at the first gateway that serves
-/// content with a hash equal to `expected_hash`. The function fetches every
-/// other URL directly.
+/// The function resolves an `ipfs://` URL through `ipfs_gateways`, and tries
+/// an IPFS gateway URL as written and then through `ipfs_gateways`. It sends a
+/// request to each candidate in order. It stops at the first candidate that
+/// serves content with a hash equal to `expected_hash`. The function fetches
+/// every other URL directly.
 ///
-/// If every candidate fails, the function returns a typed error from the last
-/// candidate. Every error keeps the original on-chain URL.
+/// If every candidate fails, the function returns a typed error from the URL as
+/// written, or for an `ipfs://` URL from the last gateway. Every error keeps
+/// the original on-chain URL.
 pub async fn anchor_offchain_body(
     url: &str,
     expected_hash: &[u8],
@@ -960,16 +1013,30 @@ pub async fn anchor_offchain_body(
         offchain_unknown_error(url)
     })?;
 
-    let mut last_error = None;
+    fetch_anchor_candidates(client, &candidates, url, expected_hash).await
+}
+
+/// This function tries each resolved candidate of `url` in turn for
+/// [`anchor_offchain_body`]. It reports the last candidate's error for an
+/// `ipfs://` URL, and the first's, the URL as written, for any other.
+async fn fetch_anchor_candidates(
+    client: &reqwest::Client,
+    candidates: &[String],
+    url: &str,
+    expected_hash: &[u8],
+) -> Result<Vec<u8>, DrepsInnerMetadataError> {
+    let report_last = url.starts_with("ipfs://");
+    let mut reported = None;
 
     for candidate in candidates {
-        match fetch_anchor_candidate(client, &candidate, url, expected_hash).await {
+        match fetch_anchor_candidate(client, candidate, url, expected_hash).await {
             Ok(body) => return Ok(body),
-            Err(error) => last_error = Some(error),
+            Err(error) if report_last || reported.is_none() => reported = Some(error),
+            Err(_) => {}
         }
     }
 
-    Err(last_error.unwrap_or_else(|| offchain_connection_error(url)))
+    Err(reported.unwrap_or_else(|| offchain_connection_error(url)))
 }
 
 /// This function decodes a verified anchor body into the JSON value and the
@@ -993,9 +1060,10 @@ pub fn anchor_metadata_from_body(
 /// does not read as JSON, then makes sure that the body hash matches
 /// `expected_hash`.
 ///
-/// `request_url` is the URL that the function fetches. For an `ipfs://` anchor,
-/// `request_url` is a gateway URL. `original_url` is the on-chain URL. Every
-/// error keeps `original_url`, so the caller reports what the chain recorded.
+/// `request_url` is the URL that the function fetches. For an IPFS anchor,
+/// `request_url` may be a gateway URL. `original_url` is the on-chain URL.
+/// Every error keeps `original_url`, so the caller reports what the chain
+/// recorded.
 async fn fetch_anchor_candidate(
     client: &reqwest::Client,
     request_url: &str,
@@ -1725,6 +1793,9 @@ mod offchain_tests {
         let ipfs = anchor_fetch_budget("ipfs://bafyfoo", &gateways);
         assert_eq!(ipfs, ANCHOR_FETCH_TIMEOUT * 2);
 
+        let gateway_url = anchor_fetch_budget("https://dweb.link/ipfs/bafyfoo", &gateways);
+        assert_eq!(gateway_url, ANCHOR_FETCH_TIMEOUT * 3);
+
         // no gateway, no request: the budget still has one timeout
         assert_eq!(
             anchor_fetch_budget("ipfs://bafyfoo", &[]),
@@ -1781,6 +1852,251 @@ mod offchain_tests {
     #[test]
     fn resolve_anchor_urls_without_gateways_yields_no_candidates() {
         assert!(resolve_anchor_urls("ipfs://bafyfoo", &[]).is_empty());
+    }
+
+    #[test]
+    fn resolve_anchor_urls_expands_gateway_urls_after_the_url_as_written() {
+        let gateways = [
+            "https://ipfs.io".to_string(),
+            "https://gateway.pinata.cloud/".to_string(),
+        ];
+
+        assert_eq!(
+            resolve_anchor_urls(
+                "https://dweb.link/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/Doc.json",
+                &gateways,
+            ),
+            vec![
+                "https://dweb.link/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/Doc.json"
+                    .to_string(),
+                "https://ipfs.io/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/Doc.json"
+                    .to_string(),
+                "https://gateway.pinata.cloud/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG/Doc.json"
+                    .to_string(),
+            ],
+        );
+
+        assert_eq!(
+            resolve_anchor_urls("https://bafyfoo.ipfs.dweb.link/Dir/doc.json?x=1", &gateways),
+            vec![
+                "https://bafyfoo.ipfs.dweb.link/Dir/doc.json?x=1".to_string(),
+                "https://ipfs.io/ipfs/bafyfoo/Dir/doc.json".to_string(),
+                "https://gateway.pinata.cloud/ipfs/bafyfoo/Dir/doc.json".to_string(),
+            ],
+        );
+
+        assert_eq!(
+            resolve_anchor_urls("http://bafyfoo.ipfs.localhost:8080", &gateways),
+            vec![
+                "http://bafyfoo.ipfs.localhost:8080".to_string(),
+                "https://ipfs.io/ipfs/bafyfoo".to_string(),
+                "https://gateway.pinata.cloud/ipfs/bafyfoo".to_string(),
+            ],
+        );
+
+        // scheme and `ipfs.` label in any case; the CID comes after userinfo
+        assert_eq!(
+            resolve_anchor_urls("HTTPS://u@bafyfoo.IPFS.dweb.link/doc.json", &gateways),
+            vec![
+                "HTTPS://u@bafyfoo.IPFS.dweb.link/doc.json".to_string(),
+                "https://ipfs.io/ipfs/bafyfoo/doc.json".to_string(),
+                "https://gateway.pinata.cloud/ipfs/bafyfoo/doc.json".to_string(),
+            ],
+        );
+    }
+
+    #[test]
+    fn resolve_anchor_urls_does_not_repeat_the_gateway_a_url_names() {
+        let gateways = [
+            "https://ipfs.io".to_string(),
+            "https://gateway.pinata.cloud".to_string(),
+        ];
+
+        for url in [
+            "https://ipfs.io/ipfs/bafyfoo",
+            "https://ipfs.io/ipfs/bafyfoo?a=b",
+            "https://ipfs.io/ipfs/bafyfoo#f",
+        ] {
+            assert_eq!(
+                resolve_anchor_urls(url, &gateways),
+                vec![
+                    url.to_string(),
+                    "https://gateway.pinata.cloud/ipfs/bafyfoo".to_string(),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_anchor_urls_keeps_other_urls_single() {
+        let gateways = ["https://ipfs.io".to_string()];
+
+        for url in [
+            "https://example.com/x/ipfs/abc",
+            "https://example.com/ipfs/",
+            "https://example.com/ipfsdoc.json",
+            "https://ipfs.example.com/bafyfoo",
+            "https://example.com/metadata.json",
+            "ftp://example.com/ipfs/bafyfoo",
+        ] {
+            assert_eq!(resolve_anchor_urls(url, &gateways), vec![url.to_string()]);
+        }
+
+        // without gateways a gateway URL is still fetched as written
+        assert_eq!(
+            resolve_anchor_urls("https://ipfs.io/ipfs/bafyfoo", &[]),
+            vec!["https://ipfs.io/ipfs/bafyfoo".to_string()],
+        );
+    }
+
+    /// A client that sends every host to loopback on the URL's port, so
+    /// candidates with public-looking names reach the local test servers.
+    fn loopback_client() -> reqwest::Client {
+        offchain_http_client_builder()
+            .dns_resolver(Arc::new(FixedDnsResolver(SocketAddr::from((
+                [127, 0, 0, 1],
+                0,
+            )))))
+            .build()
+            .expect("Cannot create the test HTTP client.")
+    }
+
+    fn port_of(url: &str) -> u16 {
+        reqwest::Url::parse(url)
+            .expect("Cannot parse the test URL.")
+            .port()
+            .expect("The test URL has no port.")
+    }
+
+    #[tokio::test]
+    async fn gateway_url_anchor_falls_back_to_the_next_gateway() {
+        let body = br#"{"name":"Dolos"}"#.to_vec();
+        let expected_hash = Hasher::<256>::hash(body.as_ref());
+        let (limited, limited_server) = serve_response(Vec::new(), "429 Too Many Requests", "");
+        let (wrong, wrong_server) = serve_response(
+            br#"{"name":"Other"}"#.to_vec(),
+            "200 OK",
+            "Content-Type: application/json\r\n",
+        );
+        let (right, right_server) =
+            serve_response(body.clone(), "200 OK", "Content-Type: application/json\r\n");
+
+        let url = format!(
+            "http://anchor.test:{}/ipfs/bafyfoo/doc.json",
+            port_of(&limited)
+        );
+        let gateways = [
+            format!("http://gw-a.test:{}", port_of(&wrong)),
+            format!("http://gw-b.test:{}", port_of(&right)),
+        ];
+        let candidates = resolve_anchor_urls(&url, &gateways);
+        assert_eq!(candidates.len(), 3);
+
+        let fetched = fetch_anchor_candidates(
+            &loopback_client(),
+            &candidates,
+            &url,
+            expected_hash.as_ref(),
+        )
+        .await
+        .expect("The anchor did not resolve through the next gateway.");
+
+        for server in [limited_server, wrong_server, right_server] {
+            server.join().expect("The test server did not stop.");
+        }
+        assert_eq!(fetched, body);
+    }
+
+    #[tokio::test]
+    async fn gateway_url_anchor_stops_at_the_url_as_written_when_it_serves() {
+        let body = br#"{"name":"Dolos"}"#.to_vec();
+        let expected_hash = Hasher::<256>::hash(body.as_ref());
+        let (written, written_server) =
+            serve_response(body.clone(), "200 OK", "Content-Type: application/json\r\n");
+        let gateway = TcpListener::bind("127.0.0.1:0").expect("Cannot bind the test gateway.");
+        gateway
+            .set_nonblocking(true)
+            .expect("Cannot configure the test gateway.");
+        let gateway_port = gateway
+            .local_addr()
+            .expect("Cannot read the test gateway address.")
+            .port();
+
+        let url = format!(
+            "http://anchor.test:{}/ipfs/bafyfoo/doc.json",
+            port_of(&written)
+        );
+        let gateways = [format!("http://gw-a.test:{gateway_port}")];
+        let candidates = resolve_anchor_urls(&url, &gateways);
+        assert_eq!(candidates.len(), 2);
+
+        let fetched = fetch_anchor_candidates(
+            &loopback_client(),
+            &candidates,
+            &url,
+            expected_hash.as_ref(),
+        )
+        .await
+        .expect("The anchor as written was not accepted.");
+
+        written_server
+            .join()
+            .expect("The test server did not stop.");
+        assert_eq!(fetched, body);
+        assert_eq!(
+            gateway
+                .accept()
+                .expect_err("The gateway was fetched after the anchor resolved.")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_url_anchor_reports_the_url_as_written_when_all_fail() {
+        let (limited, limited_server) = serve_response(Vec::new(), "429 Too Many Requests", "");
+        let (missing, missing_server) = serve_response(Vec::new(), "404 Not Found", "");
+
+        let url = format!("http://anchor.test:{}/ipfs/bafyfoo", port_of(&limited));
+        let gateways = [format!("http://gw-a.test:{}", port_of(&missing))];
+        let candidates = resolve_anchor_urls(&url, &gateways);
+
+        let error = fetch_anchor_candidates(&loopback_client(), &candidates, &url, &[0; 32])
+            .await
+            .expect_err("The failing anchor was accepted.");
+
+        for server in [limited_server, missing_server] {
+            server.join().expect("The test server did not stop.");
+        }
+        assert_eq!(
+            error,
+            offchain_http_response_error(&url, StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    #[tokio::test]
+    async fn ipfs_anchor_still_reports_the_last_gateway() {
+        let (limited, limited_server) = serve_response(Vec::new(), "429 Too Many Requests", "");
+        let (missing, missing_server) = serve_response(Vec::new(), "404 Not Found", "");
+
+        let url = "ipfs://bafyfoo";
+        let gateways = [
+            format!("http://gw-a.test:{}", port_of(&limited)),
+            format!("http://gw-b.test:{}", port_of(&missing)),
+        ];
+        let candidates = resolve_anchor_urls(url, &gateways);
+
+        let error = fetch_anchor_candidates(&loopback_client(), &candidates, url, &[0; 32])
+            .await
+            .expect_err("The failing anchor was accepted.");
+
+        for server in [limited_server, missing_server] {
+            server.join().expect("The test server did not stop.");
+        }
+        assert_eq!(
+            error,
+            offchain_http_response_error(url, StatusCode::NOT_FOUND)
+        );
     }
 }
 
