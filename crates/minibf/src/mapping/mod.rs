@@ -1893,6 +1893,16 @@ mod offchain_tests {
                 "https://gateway.pinata.cloud/ipfs/bafyfoo".to_string(),
             ],
         );
+
+        // scheme and `ipfs.` label in any case; the CID comes after userinfo
+        assert_eq!(
+            resolve_anchor_urls("HTTPS://u@bafyfoo.IPFS.dweb.link/doc.json", &gateways),
+            vec![
+                "HTTPS://u@bafyfoo.IPFS.dweb.link/doc.json".to_string(),
+                "https://ipfs.io/ipfs/bafyfoo/doc.json".to_string(),
+                "https://gateway.pinata.cloud/ipfs/bafyfoo/doc.json".to_string(),
+            ],
+        );
     }
 
     #[test]
@@ -1905,6 +1915,7 @@ mod offchain_tests {
         for url in [
             "https://ipfs.io/ipfs/bafyfoo",
             "https://ipfs.io/ipfs/bafyfoo?a=b",
+            "https://ipfs.io/ipfs/bafyfoo#f",
         ] {
             assert_eq!(
                 resolve_anchor_urls(url, &gateways),
@@ -1926,6 +1937,7 @@ mod offchain_tests {
             "https://example.com/ipfsdoc.json",
             "https://ipfs.example.com/bafyfoo",
             "https://example.com/metadata.json",
+            "ftp://example.com/ipfs/bafyfoo",
         ] {
             assert_eq!(resolve_anchor_urls(url, &gateways), vec![url.to_string()]);
         }
@@ -1993,6 +2005,51 @@ mod offchain_tests {
             server.join().expect("The test server did not stop.");
         }
         assert_eq!(fetched, body);
+    }
+
+    #[tokio::test]
+    async fn gateway_url_anchor_stops_at_the_url_as_written_when_it_serves() {
+        let body = br#"{"name":"Dolos"}"#.to_vec();
+        let expected_hash = Hasher::<256>::hash(body.as_ref());
+        let (written, written_server) =
+            serve_response(body.clone(), "200 OK", "Content-Type: application/json\r\n");
+        let gateway = TcpListener::bind("127.0.0.1:0").expect("Cannot bind the test gateway.");
+        gateway
+            .set_nonblocking(true)
+            .expect("Cannot configure the test gateway.");
+        let gateway_port = gateway
+            .local_addr()
+            .expect("Cannot read the test gateway address.")
+            .port();
+
+        let url = format!(
+            "http://anchor.test:{}/ipfs/bafyfoo/doc.json",
+            port_of(&written)
+        );
+        let gateways = [format!("http://gw-a.test:{gateway_port}")];
+        let candidates = resolve_anchor_urls(&url, &gateways);
+        assert_eq!(candidates.len(), 2);
+
+        let fetched = fetch_anchor_candidates(
+            &loopback_client(),
+            &candidates,
+            &url,
+            expected_hash.as_ref(),
+        )
+        .await
+        .expect("The anchor as written was not accepted.");
+
+        written_server
+            .join()
+            .expect("The test server did not stop.");
+        assert_eq!(fetched, body);
+        assert_eq!(
+            gateway
+                .accept()
+                .expect_err("The gateway was fetched after the anchor resolved.")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
