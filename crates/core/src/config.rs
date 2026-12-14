@@ -981,6 +981,10 @@ impl MinibfConfig {
     /// gateway in order. Dolos stops at the first gateway that serves the
     /// content. cardano-db-sync resolves `ipfs://` anchors the same way.
     ///
+    /// An anchor recorded as an IPFS gateway URL (`<host>/ipfs/<cid>` or
+    /// `<cid>.ipfs.<host>`) is fetched as written first, then through these
+    /// gateways in order.
+    ///
     /// An absent setting gives the default list. An empty list stops IPFS
     /// resolution, so `ipfs://` anchors do not resolve.
     pub fn ipfs_gateways(&self) -> Vec<String> {

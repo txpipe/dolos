@@ -521,7 +521,7 @@ The Blockfrost-compatible [MiniBF](../apis/minibf) endpoint.
 - `token_registry_url` is the token registry read for off-chain asset metadata.
 - `max_scan_items` caps the items a page-based scan reads on the heavy endpoints.
 - `route_prefix` is a URL path every endpoint is served under, `/health` included; set `"/api/v0"` to match the Blockfrost server URL. It starts with `/` and names at least one segment, none of them empty; its segments use only letters, digits, `-`, `.`, `_` and `~`, and `.` and `..` segments are refused; a trailing `/` is dropped. A path outside the prefix answers like any unknown path. Unset, the endpoints are served at the root.
-- `ipfs_gateways` resolve `ipfs://` governance-anchor URLs, tried in order until one serves the content. An empty list turns IPFS resolution off.
+- `ipfs_gateways` resolve `ipfs://` governance-anchor URLs, tried in order until one serves the content. An anchor recorded as an IPFS gateway URL is fetched as written first, then through these gateways. An empty list turns IPFS resolution off.
 - `request_timeout_seconds` is the deadline of every request, the wait for a [heavy-scan](#serve) slot included; a request still running when it passes is answered `504 Gateway Timeout`.
 
 ### `serve.minikupo`
