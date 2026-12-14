@@ -2,6 +2,46 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0-beta.5] - 2026-12-14
+
+### 🚀 Features
+
+- *(minikupo)* Refuse a match over max_match_items with a 400 (#1748)
+- *(grpc)* [**breaking**] Leave datum unset on outputs with no datum (#1786)
+- *(minibf)* Count and log token registry failures by kind (#1787)
+
+### 🐛 Bug Fixes
+
+- *(minibf)* Reject a stake address of another network on /accounts (#1758)
+- *(minibf)* Write a top-level metadata list as a bare array (#1760)
+- *(minibf)* Find CIP-25 metadata keyed by the asset's hex name (#1762)
+- *(minibf)* Reject an address of another network on /addresses (#1766)
+- *(minibf)* Count stake deregistrations in stake_cert_count (#1759)
+- *(minibf)* Answer null for an asset with no usable on-chain metadata (#1764)
+- *(minibf)* Write the pool margin unrounded on /pools/{pool_id} and /pools/extended (#1761)
+- *(minibf)* Report CIP25v2 only for metadata keyed by bytes (#1768)
+- *(minibf)* Report delegated stake in /network stake totals (#1763)
+- *(minibf)* Answer the invalid-path body for a stringified object segment (#1767)
+- *(cardano)* Accept CIP-25 files entries without a name (#1765)
+- *(minibf)* Answer every error with Blockfrost's error body (carries #1684 onto main) (#1770)
+- *(minibf)* Answer a malformed tx hash with Blockfrost's 404 (#1771)
+- *(minibf)* List calculated rewards and zero leader rewards on account rewards (#1772)
+- *(minibf)* Answer /network circulating supply at the tip (#1773)
+- *(minibf)* Answer malformed labels and DRep ids, wrong methods and Byron epoch parameters as Blockfrost (#1775)
+- *(minibf)* Answer a hash with an uppercase hex digit as not found (#1776)
+- *(minibf)* Answer pre-Alonzo tx cbor in its on-chain form (#1774)
+- *(minibf)* Answer an empty list for tx redeemers before Alonzo (#1779)
+- *(minibf)* Find no proposal under a cert_index no action can have (#1781)
+- *(minibf)* Answer the stake address for the staking role on /utils/… (#1777)
+- *(minibf)* Round a pool's live_saturation once (#1782)
+- *(minibf)* Refuse a from or to Blockfrost does not read (#1780)
+- *(minikupo)* Read every heavy match from the narrowest index it names (#1785)
+- *(minibf)* Pool blocks pruned tags (#1565)
+
+### 🧪 Testing
+
+- *(minibf)* Pin has_nft_onchain_metadata to the asset's on-chain metadata (#1769)
+
 ## [2.0.0-beta.4] - 2026-12-08
 
 ### 🚀 Features
@@ -37,6 +77,10 @@ All notable changes to this project will be documented in this file.
 
 - Start no process while a test opens stores in process (#1735)
 - *(snapshot)* Make the read-ahead peak assertions deterministic (#1749)
+
+### Release
+
+- V2.0.0-beta.4
 
 ## [2.0.0-beta.3] - 2026-12-03
 
