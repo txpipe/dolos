@@ -361,6 +361,7 @@ where
 #[cfg(test)]
 pub(super) mod testing {
     use super::*;
+    pub use crate::test_support::assert_status;
     use crate::test_support::TestApp;
     use blockfrost_openapi::models::address_utxo_content_inner::AddressUtxoContentInner;
 
@@ -370,16 +371,6 @@ pub(super) mod testing {
 
     pub fn missing_address() -> &'static str {
         "addr_test1qqrswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpcgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyq3w9hxq"
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 
     pub async fn utxo_page(app: &TestApp, path: &str) -> Vec<String> {

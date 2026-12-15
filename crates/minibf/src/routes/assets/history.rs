@@ -87,7 +87,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{TestApp, TestFault};
+    use crate::test_support::{assert_status, TestApp, TestFault};
     use blockfrost_openapi::models::{
         asset::Asset, asset_policy_inner::AssetPolicyInner, assets_inner::AssetsInner,
     };
@@ -100,16 +100,6 @@ mod tests {
     use axum::http::StatusCode;
 
     use dolos_core::Domain;
-
-    async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} for {path} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-    }
 
     async fn history_of(app: &TestApp, unit: &str, query: &str) -> Vec<AssetHistoryInner> {
         let path = format!("/assets/{unit}/history{query}");
