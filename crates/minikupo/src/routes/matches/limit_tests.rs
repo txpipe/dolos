@@ -22,19 +22,23 @@ use dolos_cardano::indexes::utxo_dimensions;
 use super::window::{refs_in_window, Budget, SlotWindow};
 use super::window_tests::{chain, config, credentials, get, patterns, query, rows, Chain};
 
-type Measured = MeasuredStores<MemoryStores>;
+pub(super) type Measured = MeasuredStores<MemoryStores>;
 
-const REFUSED: &str = "dolos.minikupo.match.refused";
+pub(super) const REFUSED: &str = "dolos.minikupo.match.refused";
 
 /// A router over `chain` whose matches stop at `limit` (`0` disables), with
 /// its metrics on `recorder`.
-fn capped<B: ToyStores>(chain: &Chain<B>, limit: u64, recorder: &MetricsRecorder) -> Router {
+pub(super) fn capped<B: ToyStores>(
+    chain: &Chain<B>,
+    limit: u64,
+    recorder: &MetricsRecorder,
+) -> Router {
     let config =
         MinikupoConfig::new("[::]:0".parse().expect("listen address")).with_max_match_items(limit);
     crate::test_support::router(chain.domain.clone(), config, recorder)
 }
 
-fn hint(limit: u64) -> Json {
+pub(super) fn hint(limit: u64) -> Json {
     serde_json::json!({
         "hint": format!(
             "This pattern matches more than {limit} outputs, this node's limit. Narrow it with \
@@ -44,7 +48,7 @@ fn hint(limit: u64) -> Json {
 }
 
 /// What `path` answers on `router`, and the store work it took.
-async fn measured(
+pub(super) async fn measured(
     chain: &Chain<Measured>,
     router: &Router,
     path: &str,
@@ -57,7 +61,7 @@ async fn measured(
     (status, body, work)
 }
 
-fn assert_unread(work: &WorkSnapshot, path: &str) {
+pub(super) fn assert_unread(work: &WorkSnapshot, path: &str) {
     assert_eq!(work.utxo_reads, 0, "{path}: UTxOs read");
     assert_eq!(work.block_reads, 0, "{path}: blocks read");
     assert_eq!(work.exact_lookups, 0, "{path}: tx or block lookups");

@@ -36,6 +36,12 @@ pub enum TestFault {
     /// For a caller whose later read has to fail while an earlier one, of
     /// another entity, succeeds.
     StateNamespaceError(Namespace),
+    /// Only [`ArchiveStore::get_oldest_slot`] fails; every other archive
+    /// call succeeds.
+    ///
+    /// For a caller that must not take a failed read of the oldest slot for
+    /// an empty archive while its other archive reads still answer.
+    ArchiveOldestSlotError,
     WalStoreError,
     GenesisError,
     /// The process dies after this many store commits: the first `n` state or
@@ -602,6 +608,13 @@ impl ArchiveStore for FaultyArchiveStore {
             return Err(self.fault_err());
         }
         self.inner.get_tip()
+    }
+
+    fn get_oldest_slot(&self) -> Result<Option<BlockSlot>, ArchiveError> {
+        if self.should_fault() || matches!(self.fault, TestFault::ArchiveOldestSlotError) {
+            return Err(self.fault_err());
+        }
+        self.inner.get_oldest_slot()
     }
 
     fn prune_history(

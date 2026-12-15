@@ -77,6 +77,10 @@ pub struct CacheNamespace {
     /// The name the namespace had before a rename. A configured admission
     /// threshold under it still applies, with a warning to rename it.
     pub formerly: Option<&'static str>,
+    /// Whether the cache logs a failed fill at warn level. A namespace whose
+    /// fill reports its own failures turns this off, and the cache logs them
+    /// at debug level.
+    pub logs_fill_failures: bool,
 }
 
 impl CacheNamespace {
@@ -88,6 +92,7 @@ impl CacheNamespace {
             admission: 0,
             fill_limits: None,
             formerly: None,
+            logs_fill_failures: true,
         }
     }
 
@@ -99,6 +104,7 @@ impl CacheNamespace {
             admission: 0,
             fill_limits: None,
             formerly: None,
+            logs_fill_failures: true,
         }
     }
 
@@ -118,6 +124,21 @@ impl CacheNamespace {
     pub const fn formerly(mut self, name: &'static str) -> Self {
         self.formerly = Some(name);
         self
+    }
+
+    /// A namespace whose fill logs its own failures: the cache logs them at
+    /// debug level only, so one failure is not logged twice.
+    pub const fn reporting_its_fill_failures(mut self) -> Self {
+        self.logs_fill_failures = false;
+        self
+    }
+
+    fn log_fill_failure(&self, error: &CacheError) {
+        if self.logs_fill_failures {
+            tracing::warn!(namespace = self.name, %error, "cache fill failed");
+        } else {
+            tracing::debug!(namespace = self.name, %error, "cache fill failed");
+        }
     }
 
     fn on_disk(&self) -> bool {
@@ -701,7 +722,7 @@ impl<D: CacheDiskTier> TieredCache<D> {
 
                 let entry = filled.map_err(|error| {
                     let error = CacheError::fill(error);
-                    tracing::warn!(namespace = name, %error, "cache fill failed");
+                    ns.spec.log_fill_failure(&error);
                     error
                 })?;
 
@@ -842,9 +863,7 @@ impl<D: CacheDiskTier> TieredCache<D> {
         let filled = fill.await.map_err(CacheError::fill);
         self.inner.metrics.filled(ns.spec.name, started.elapsed());
 
-        let entry = filled.inspect_err(|error| {
-            tracing::warn!(namespace = ns.spec.name, %error, "cache fill failed");
-        })?;
+        let entry = filled.inspect_err(|error| ns.spec.log_fill_failure(error))?;
 
         let value = entry.value.clone();
 

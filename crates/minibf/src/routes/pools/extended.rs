@@ -110,7 +110,7 @@ where
     Option<AccountState>: From<D::Entity>,
     Option<EpochState>: From<D::Entity>,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
 
     let (epoch, stake) = live_stake::load(&domain).await?;
     let circulating_supply = epoch.initial_pots.circulating();

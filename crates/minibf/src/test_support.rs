@@ -28,13 +28,16 @@ use dolos_testing::{
     toy_domain::{MemoryStores, ToyDomain, ToyStores},
 };
 use http_body_util::BodyExt;
-use pallas::ledger::traverse::MultiEraBlock;
+use pallas::ledger::{
+    primitives::{conway::ProtocolParamUpdate, Epoch},
+    traverse::MultiEraBlock,
+};
 use tower::util::ServiceExt;
 
 use dolos_core::telemetry::requests::{Family, RequestMetrics};
 use dolos_testing::metrics::MetricsRecorder;
 
-use crate::{build_router_with_metrics, metrics, Facade};
+use crate::{metrics, router::build_router_with_metrics, Facade};
 
 pub use dolos_testing::faults::TestFault;
 
@@ -899,6 +902,80 @@ impl TestApp {
 
         summary.epoch_start(epoch)
     }
+}
+
+/// Checks that `path` answers `expected`, showing the body when it does not.
+pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
+    let (status, bytes) = app.get_bytes(path).await;
+    assert_eq!(
+        status,
+        expected,
+        "unexpected status {status} for {path} with body: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+/// The body of a `200` response to `path`.
+pub async fn get_ok<T: serde::de::DeserializeOwned>(app: &TestApp, path: &str) -> T {
+    let (status, bytes) = app.get_bytes(path).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "unexpected status {status} for {path} with body: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+
+    serde_json::from_slice(&bytes).expect("failed to parse response")
+}
+
+/// A protocol-parameter update that changes nothing.
+pub fn empty_update() -> ProtocolParamUpdate {
+    ProtocolParamUpdate {
+        minfee_a: None,
+        minfee_b: None,
+        max_block_body_size: None,
+        max_transaction_size: None,
+        max_block_header_size: None,
+        key_deposit: None,
+        pool_deposit: None,
+        maximum_epoch: None,
+        desired_number_of_stake_pools: None,
+        pool_pledge_influence: None,
+        expansion_rate: None,
+        treasury_growth_rate: None,
+        min_pool_cost: None,
+        ada_per_utxo_byte: None,
+        cost_models_for_script_languages: None,
+        execution_costs: None,
+        max_tx_ex_units: None,
+        max_block_ex_units: None,
+        max_value_size: None,
+        collateral_percentage: None,
+        max_collateral_inputs: None,
+        pool_voting_thresholds: None,
+        drep_voting_thresholds: None,
+        min_committee_size: None,
+        committee_term_limit: None,
+        governance_action_validity_period: None,
+        governance_action_deposit: None,
+        drep_deposit: None,
+        drep_inactivity_period: None,
+        minfee_refscript_cost_per_byte: None,
+    }
+}
+
+/// The epoch of `domain`'s tip.
+pub fn tip_epoch_of(domain: &ToyDomain) -> Epoch {
+    let summary =
+        dolos_cardano::eras::load_era_summary::<ToyDomain>(domain.state()).expect("era summary");
+    let tip = domain
+        .state()
+        .read_cursor()
+        .expect("cursor read failed")
+        .expect("missing tip")
+        .slot();
+
+    summary.slot_epoch(tip).0
 }
 
 /// App whose address holds `assets` assets of one policy, minted in its first

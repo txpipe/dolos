@@ -27,7 +27,7 @@ where
     D: Domain + Clone + Send + Sync + 'static,
     Option<MetadataLabelState>: From<D::Entity>,
 {
-    let pagination = Pagination::try_from(params)?;
+    let pagination = Pagination::try_from(params.checked_from_to()?)?;
 
     // The entity key is the label in big-endian order, so the store iterates
     // the labels in numeric order. The store cannot iterate backwards, so a
