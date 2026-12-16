@@ -5,7 +5,7 @@ use std::{
 
 use dolos_cardano::{
     active_anchors, candidate_anchors,
-    indexes::CardanoIndexDeltaBuilder,
+    indexes::{drep_certs_in, CardanoIndexDeltaBuilder, DRepCert},
     model::{
         DRepExpiry, DRepKey, DRepObservationState, DRepState, EpochValue, PoolKey, PoolParams,
         PoolSnapshot, PoolState, ProposalAction, ProposalKey, ProposalState,
@@ -19,8 +19,9 @@ use dolos_core::{
     StateWriter as _,
 };
 use dolos_testing::{
+    measured::MeasuredStores,
     synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
-    toy_domain::ToyDomain,
+    toy_domain::{MemoryStores, ToyDomain, ToyStores as _},
 };
 use pallas::{
     crypto::hash::Hash,
@@ -449,6 +450,11 @@ fn dreps_resolve_latest_valid_certificate_and_exact_is_subset_of_candidates() {
     //   clears it -> 0xAB still included in both
     // - 0x0c (script, same 28-byte hash as 0x03 key!): registered with 0xA1 (shares
     //   hash with 0x01 key!) -> distinct from 0x03 key, merges URL under 0xA1
+    // - 0x0d (key): registered with 0xAD in tx 0, updated to 0xBD in tx 1 of the
+    //   SAME block -> tx 1 (0xBD) wins
+    // - 0x0e (key): registered with 0xAE at slot 100, updated to 0xBE (tx 0 -> 0xCE
+    //   in tx 1) at slot 120, then phase-2-invalid clears at slots 140 and 160 ->
+    //   multi-slot fallback resolves to 0xCE at slot 120
     let c_reg_a1 = Certificate::RegDRepCert(
         key_cred(0x01),
         500,
@@ -518,9 +524,33 @@ fn dreps_resolve_latest_valid_certificate_and_exact_is_subset_of_candidates() {
         500,
         Some(anchor(0xa1, "https://drep-script-mirror.invalid")),
     );
+    let c_reg_ad = Certificate::RegDRepCert(
+        key_cred(0x0d),
+        500,
+        Some(anchor(0xad, "https://drep-d-tx0.invalid")),
+    );
+    let c_upd_bd = Certificate::UpdateDRepCert(
+        key_cred(0x0d),
+        Some(anchor(0xbd, "https://drep-d-tx1.invalid")),
+    );
+    let c_reg_ae = Certificate::RegDRepCert(
+        key_cred(0x0e),
+        500,
+        Some(anchor(0xae, "https://drep-e-slot100.invalid")),
+    );
+    let c_upd_be = Certificate::UpdateDRepCert(
+        key_cred(0x0e),
+        Some(anchor(0xbe, "https://drep-e-slot120-tx0.invalid")),
+    );
+    let c_upd_ce = Certificate::UpdateDRepCert(
+        key_cred(0x0e),
+        Some(anchor(0xce, "https://drep-e-slot120-tx1.invalid")),
+    );
+    let c_invalid_clear_e1 = Certificate::UpdateDRepCert(key_cred(0x0e), None);
+    let c_invalid_clear_e2 = Certificate::UpdateDRepCert(key_cred(0x0e), None);
 
     let (blocks, _, chain_config) = build_synthetic_blocks(SyntheticBlockConfig {
-        block_count: 3,
+        block_count: 4,
         txs_per_block: 2,
         slot: 100,
         slot_step: 20,
@@ -540,25 +570,35 @@ fn dreps_resolve_latest_valid_certificate_and_exact_is_subset_of_candidates() {
                     c_reg_none_a,
                     c_reg_ab,
                     c_script_shared,
+                    c_reg_ad,
+                    c_reg_ae,
                 ],
-                // Tx 1 in block 0: register then deregister 0x06 in the same tx
-                vec![c_reg_a6, c_unreg_6],
+                // Tx 1 in block 0: register then deregister 0x06 in the same tx,
+                // and update 0x0d in the same block as its registration in tx 0
+                vec![c_reg_a6, c_unreg_6, c_upd_bd],
             ],
             // Block 1 (slot 120)
             vec![
-                vec![c_upd_b2, c_upd_none_3, c_unreg_4, c_unreg_5],
-                // Tx 1 in block 1: deregister then re-register 0x07 with new anchor in same tx
-                vec![c_unreg_7, c_rereg_b7],
+                vec![c_upd_b2, c_upd_none_3, c_unreg_4, c_unreg_5, c_upd_be],
+                // Tx 1 in block 1: deregister then re-register 0x07 with new anchor in same tx,
+                // and update 0x0e a second time in the same block
+                vec![c_unreg_7, c_rereg_b7, c_upd_ce],
             ],
             // Block 2 (slot 140)
             vec![
                 // Tx 0 (valid): re-register 0x05 without anchor
                 vec![c_rereg_none_5],
-                // Tx 1 (phase-2 invalid): attempts to clear 0x0b's anchor
-                vec![c_invalid_clear_b],
+                // Tx 1 (phase-2 invalid): attempts to clear 0x0b and 0x0e
+                vec![c_invalid_clear_b, c_invalid_clear_e1],
+            ],
+            // Block 3 (slot 160)
+            vec![
+                vec![],
+                // Tx 1 (phase-2 invalid): second consecutive invalid clear for 0x0e
+                vec![c_invalid_clear_e2],
             ],
         ],
-        invalid_txs_by_block: vec![vec![], vec![], vec![1]],
+        invalid_txs_by_block: vec![vec![], vec![], vec![1], vec![1]],
         ..Default::default()
     });
 
@@ -610,6 +650,14 @@ fn dreps_resolve_latest_valid_certificate_and_exact_is_subset_of_candidates() {
         (
             [0xab; 32],
             BTreeSet::from(["https://drep-b-valid.invalid".to_string()]),
+        ),
+        (
+            [0xbd; 32],
+            BTreeSet::from(["https://drep-d-tx1.invalid".to_string()]),
+        ),
+        (
+            [0xce; 32],
+            BTreeSet::from(["https://drep-e-slot120-tx1.invalid".to_string()]),
         ),
     ]);
 
@@ -683,7 +731,7 @@ fn missing_block_at_newest_tagged_slot_errors_instead_of_falling_back() {
     let key = DRepKey(DRep::Key([0x55; 28].into()));
 
     let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
-        block_count: 2,
+        block_count: 3,
         txs_per_block: 1,
         slot: 100,
         slot_step: 20,
@@ -695,12 +743,17 @@ fn missing_block_at_newest_tagged_slot_errors_instead_of_falling_back() {
                 Some(anchor(0x51, "https://stale.invalid")),
             )]],
             vec![vec![Certificate::UpdateDRepCert(cred, None)]],
+            vec![vec![]],
         ],
         ..Default::default()
     });
 
-    // Write state as after both blocks, but archive holds block 0 and ONLY the
-    // index tag for block 1 (block 1's body is missing).
+    // Archive holds the state cursor block (b2) and b0, plus all three blocks'
+    // index tags, while omitting b1's body (the DRep's newest tagged slot).
+    let b0 = MultiEraBlock::decode(&blocks[0]).unwrap();
+    let b1 = MultiEraBlock::decode(&blocks[1]).unwrap();
+    let b2 = MultiEraBlock::decode(&blocks[2]).unwrap();
+
     let state = MemoryStateStore::new();
     let sw = state.start_writer().unwrap();
     sw.write_entity_typed(
@@ -724,9 +777,7 @@ fn missing_block_at_newest_tagged_slot_errors_instead_of_falling_back() {
         },
     )
     .unwrap();
-    let b0 = MultiEraBlock::decode(&blocks[0]).unwrap();
-    let b1 = MultiEraBlock::decode(&blocks[1]).unwrap();
-    sw.set_cursor(ChainPoint::Specific(b1.slot(), b1.hash()))
+    sw.set_cursor(ChainPoint::Specific(b2.slot(), b2.hash()))
         .unwrap();
     sw.commit().unwrap();
 
@@ -734,12 +785,15 @@ fn missing_block_at_newest_tagged_slot_errors_instead_of_falling_back() {
     let mut idx = CardanoIndexDeltaBuilder::new();
     idx.index_block(&b0, &Default::default());
     idx.index_block(&b1, &Default::default());
+    idx.index_block(&b2, &Default::default());
     let (_, archive_deltas) = idx.into_parts();
 
     let aw = archive.start_writer().unwrap();
     aw.apply(&ChainPoint::Specific(b0.slot(), b0.hash()), &blocks[0])
         .unwrap();
-    // Intentionally omit `blocks[1]` while indexing both blocks' tags.
+    // Intentionally omit `blocks[1]` while keeping the cursor block `blocks[2]`.
+    aw.apply(&ChainPoint::Specific(b2.slot(), b2.hash()), &blocks[2])
+        .unwrap();
     aw.apply_index(&archive_deltas).unwrap();
     aw.commit().unwrap();
 
@@ -799,4 +853,456 @@ fn archive_blocks_past_state_cursor_are_ignored() {
             BTreeSet::from(["https://at-cursor.invalid".to_string()]),
         )])
     );
+}
+
+#[test]
+fn archive_lagging_behind_state_cursor_errors() {
+    let cred = StakeCredential::AddrKeyhash([0x71; 28].into());
+    let key = DRepKey(DRep::Key([0x71; 28].into()));
+
+    let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
+        block_count: 2,
+        txs_per_block: 1,
+        slot: 100,
+        slot_step: 20,
+        plain_txs: true,
+        extra_certs_by_block: vec![
+            vec![vec![Certificate::RegDRepCert(
+                cred.clone(),
+                500,
+                Some(anchor(0x71, "https://stale-before-lag.invalid")),
+            )]],
+            vec![vec![Certificate::UpdateDRepCert(cred, None)]],
+        ],
+        ..Default::default()
+    });
+
+    let b0 = MultiEraBlock::decode(&blocks[0]).unwrap();
+    let b1 = MultiEraBlock::decode(&blocks[1]).unwrap();
+
+    let state = MemoryStateStore::new();
+    let sw = state.start_writer().unwrap();
+    sw.write_entity_typed(
+        &key,
+        &DRepState {
+            registered_at: Some((100, 0)),
+            last_active_slot: Some(120),
+            unregistered_at: None,
+            expired: false,
+            deposit: 500,
+            identifier: key.0.clone(),
+            expiry: DRepExpiry::new(20, 1),
+        },
+    )
+    .unwrap();
+    sw.write_entity_typed(
+        &key,
+        &DRepObservationState {
+            first_seen: (100, 0, 0),
+            anchor: Some(anchor(0x71, "https://stale-before-lag.invalid")),
+        },
+    )
+    .unwrap();
+    sw.set_cursor(ChainPoint::Specific(b1.slot(), b1.hash()))
+        .unwrap();
+    sw.commit().unwrap();
+
+    // Archive stopped at b0 while state already advanced to b1.
+    let archive = MemoryArchiveStore::new(dolos_cardano::model::build_log_schema());
+    let mut idx = CardanoIndexDeltaBuilder::new();
+    idx.index_block(&b0, &Default::default());
+    let (_, deltas) = idx.into_parts();
+
+    let aw = archive.start_writer().unwrap();
+    aw.apply(&ChainPoint::Specific(b0.slot(), b0.hash()), &blocks[0])
+        .unwrap();
+    aw.apply_index(&deltas).unwrap();
+    aw.commit().unwrap();
+
+    let err = active_anchors(&state, &archive, 1).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            AnchorsError::MissingCursorBlock { slot, hash }
+                if *slot == b1.slot() && *hash == b1.hash()
+        ),
+        "expected MissingCursorBlock for lagging archive, got {err:?}"
+    );
+}
+
+#[test]
+fn mismatched_block_hash_at_state_cursor_slot_errors() {
+    let cred = StakeCredential::AddrKeyhash([0x72; 28].into());
+
+    let (blocks, _, chain_config) = build_synthetic_blocks(SyntheticBlockConfig {
+        block_count: 1,
+        txs_per_block: 1,
+        slot: 100,
+        slot_step: 20,
+        plain_txs: true,
+        extra_certs_by_block: vec![vec![vec![Certificate::RegDRepCert(
+            cred,
+            500,
+            Some(anchor(0x72, "https://fork-a.invalid")),
+        )]]],
+        ..Default::default()
+    });
+
+    let domain = ToyDomain::new_with_genesis_and_config(
+        Arc::new(dolos_cardano::include::preview::load()),
+        chain_config,
+        None,
+        None,
+    );
+    domain.import_blocks(blocks.clone()).unwrap();
+
+    let b0 = MultiEraBlock::decode(&blocks[0]).unwrap();
+    let wrong_hash = Hash::new([0xff; 32]);
+    assert_ne!(wrong_hash, b0.hash());
+
+    let sw = domain.state().start_writer().unwrap();
+    sw.set_cursor(ChainPoint::Specific(b0.slot(), wrong_hash))
+        .unwrap();
+    sw.commit().unwrap();
+
+    let err = active_anchors(domain.state(), domain.archive(), 0).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            AnchorsError::MissingCursorBlock { slot, hash }
+                if *slot == b0.slot() && *hash == wrong_hash
+        ),
+        "expected MissingCursorBlock for hash mismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn unanchored_slot_cursor_errors_even_when_archive_holds_block_at_slot() {
+    let cred = StakeCredential::AddrKeyhash([0x73; 28].into());
+
+    let (blocks, _, chain_config) = build_synthetic_blocks(SyntheticBlockConfig {
+        block_count: 2,
+        txs_per_block: 1,
+        slot: 100,
+        slot_step: 20,
+        plain_txs: true,
+        extra_certs_by_block: vec![
+            vec![vec![Certificate::RegDRepCert(
+                cred.clone(),
+                500,
+                Some(anchor(0x73, "https://pre-estart.invalid")),
+            )]],
+            vec![vec![Certificate::UpdateDRepCert(cred, None)]],
+        ],
+        ..Default::default()
+    });
+
+    let domain = ToyDomain::new_with_genesis_and_config(
+        Arc::new(dolos_cardano::include::preview::load()),
+        chain_config,
+        None,
+        None,
+    );
+    domain.import_blocks(vec![blocks[0].clone()]).unwrap();
+
+    // Archive also holds block 1 (slot 120), while state sits on an unanchored
+    // ESTART cursor `ChainPoint::Slot(120)` before block 1 is applied.
+    let b1 = MultiEraBlock::decode(&blocks[1]).unwrap();
+    let mut idx = CardanoIndexDeltaBuilder::new();
+    idx.index_block(&b1, &Default::default());
+    let (_, deltas) = idx.into_parts();
+
+    let aw = domain.archive().start_writer().unwrap();
+    aw.apply(&ChainPoint::Specific(b1.slot(), b1.hash()), &blocks[1])
+        .unwrap();
+    aw.apply_index(&deltas).unwrap();
+    aw.commit().unwrap();
+
+    let sw = domain.state().start_writer().unwrap();
+    sw.set_cursor(ChainPoint::Slot(b1.slot())).unwrap();
+    sw.commit().unwrap();
+
+    let err = active_anchors(domain.state(), domain.archive(), 0).unwrap_err();
+    assert!(
+        matches!(&err, AnchorsError::UnanchoredCursor { slot } if *slot == b1.slot()),
+        "expected UnanchoredCursor for ESTART slot cursor, got {err:?}"
+    );
+}
+
+#[test]
+fn shared_invalid_fallback_reads_each_slot_at_most_once() {
+    let drep_count = 6u8;
+    let creds: Vec<_> = (1..=drep_count)
+        .map(|i| StakeCredential::AddrKeyhash([0x80 + i; 28].into()))
+        .collect();
+
+    let reg_certs: Vec<_> = creds
+        .iter()
+        .enumerate()
+        .map(|(idx, cred)| {
+            let b = 0x81 + idx as u8;
+            Certificate::RegDRepCert(
+                cred.clone(),
+                500,
+                Some(anchor(b, &format!("https://drep-shared-{b}.invalid"))),
+            )
+        })
+        .collect();
+
+    let invalid_updates_for = |range: std::ops::Range<usize>| -> Vec<Certificate> {
+        creds[range]
+            .iter()
+            .map(|cred| Certificate::UpdateDRepCert(cred.clone(), None))
+            .collect()
+    };
+
+    // 1 registration block + 4 phase-2-invalid blocks with staggered newest
+    // slots (so a non-descending worklist would revisit shared earlier slots).
+    let (blocks, _, chain_config) = build_synthetic_blocks(SyntheticBlockConfig {
+        block_count: 5,
+        txs_per_block: 1,
+        slot: 100,
+        slot_step: 20,
+        plain_txs: true,
+        extra_certs_by_block: vec![
+            vec![reg_certs],
+            vec![invalid_updates_for(0..6)],
+            vec![invalid_updates_for(1..6)],
+            vec![invalid_updates_for(2..6)],
+            vec![invalid_updates_for(3..6)],
+        ],
+        invalid_txs_by_block: vec![vec![], vec![0], vec![0], vec![0], vec![0]],
+        ..Default::default()
+    });
+
+    let domain = ToyDomain::with_stores(
+        Arc::new(dolos_cardano::include::preview::load()),
+        chain_config,
+        None,
+        None,
+        MeasuredStores::new(MemoryStores::open()),
+    );
+    domain.import_blocks(blocks).unwrap();
+
+    domain.archive().counters.reset();
+    let exact = active_anchors(domain.state(), domain.archive(), 0).unwrap();
+    let reads = domain.archive().counters.snapshot().block_reads;
+
+    assert_eq!(exact.dreps.len(), drep_count as usize);
+    for i in 1..=drep_count {
+        let b = 0x80 + i;
+        assert_eq!(
+            exact.dreps.get(&[b; 32]),
+            Some(&BTreeSet::from([format!(
+                "https://drep-shared-{b}.invalid"
+            )]))
+        );
+    }
+
+    // 5 distinct blocks total; descending worklist + cursor reuse reads each
+    // block once (5 total), not O(N * M) = 25+.
+    assert_eq!(reads, 5, "expected one read per distinct slot, got {reads}");
+}
+
+#[test]
+fn drep_certs_in_extracts_valid_certs_with_exact_positions() {
+    let target_key = StakeCredential::AddrKeyhash([0x91; 28].into());
+    let target_script = StakeCredential::ScriptHash([0x91; 28].into());
+    let other_key = StakeCredential::AddrKeyhash([0x92; 28].into());
+
+    let a1 = anchor(0x91, "https://cert-1.invalid");
+    let a2 = anchor(0x92, "https://cert-2.invalid");
+    let a3 = anchor(0x93, "https://cert-script.invalid");
+
+    let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
+        block_count: 1,
+        txs_per_block: 3,
+        slot: 300,
+        slot_step: 20,
+        plain_txs: true,
+        extra_certs_by_block: vec![vec![
+            // tx 0 (valid)
+            vec![
+                Certificate::VoteRegDeleg(other_key.clone(), DRep::Key([0x91; 28].into()), 100),
+                Certificate::RegDRepCert(other_key.clone(), 500, None),
+                Certificate::RegDRepCert(target_key.clone(), 500, Some(a1.clone())),
+                Certificate::UpdateDRepCert(target_key.clone(), Some(a2.clone())),
+                Certificate::RegDRepCert(target_script, 500, Some(a3.clone())),
+            ],
+            // tx 1 (phase-2 invalid): must be skipped
+            vec![
+                Certificate::UpdateDRepCert(target_key.clone(), None),
+                Certificate::UnRegDRepCert(target_key.clone(), 500),
+            ],
+            // tx 2 (valid)
+            vec![
+                Certificate::UpdateDRepCert(other_key, None),
+                Certificate::UnRegDRepCert(target_key, 500),
+            ],
+        ]],
+        invalid_txs_by_block: vec![vec![1]],
+        ..Default::default()
+    });
+
+    let block = MultiEraBlock::decode(&blocks[0]).unwrap();
+
+    assert_eq!(
+        drep_certs_in(&block, &DRep::Key([0x91; 28].into())),
+        vec![
+            ((300, 0, 2), DRepCert::Registration(Some(a1))),
+            ((300, 0, 3), DRepCert::Update(Some(a2))),
+            ((300, 2, 1), DRepCert::Deregistration),
+        ]
+    );
+
+    assert_eq!(
+        drep_certs_in(&block, &DRep::Script([0x91; 28].into())),
+        vec![((300, 0, 4), DRepCert::Registration(Some(a3)))]
+    );
+}
+
+#[test]
+fn missing_block_at_earlier_fallback_slot_errors_instead_of_skipping() {
+    let cred = StakeCredential::AddrKeyhash([0x95; 28].into());
+    let key = DRepKey(DRep::Key([0x95; 28].into()));
+
+    // Slot 100: valid reg; Slot 120: valid clear (body omitted); Slot 140:
+    // phase-2-invalid clear (body present, state cursor).
+    let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
+        block_count: 3,
+        txs_per_block: 1,
+        slot: 100,
+        slot_step: 20,
+        plain_txs: true,
+        extra_certs_by_block: vec![
+            vec![vec![Certificate::RegDRepCert(
+                cred.clone(),
+                500,
+                Some(anchor(0x95, "https://stale-fallback.invalid")),
+            )]],
+            vec![vec![Certificate::UpdateDRepCert(cred.clone(), None)]],
+            vec![vec![Certificate::UpdateDRepCert(cred, None)]],
+        ],
+        invalid_txs_by_block: vec![vec![], vec![], vec![0]],
+        ..Default::default()
+    });
+
+    let b0 = MultiEraBlock::decode(&blocks[0]).unwrap();
+    let b1 = MultiEraBlock::decode(&blocks[1]).unwrap();
+    let b2 = MultiEraBlock::decode(&blocks[2]).unwrap();
+
+    let state = MemoryStateStore::new();
+    let sw = state.start_writer().unwrap();
+    sw.write_entity_typed(
+        &key,
+        &DRepState {
+            registered_at: Some((100, 0)),
+            last_active_slot: Some(120),
+            unregistered_at: None,
+            expired: false,
+            deposit: 500,
+            identifier: key.0.clone(),
+            expiry: DRepExpiry::new(20, 1),
+        },
+    )
+    .unwrap();
+    sw.write_entity_typed(
+        &key,
+        &DRepObservationState {
+            first_seen: (100, 0, 0),
+            anchor: Some(anchor(0x95, "https://stale-fallback.invalid")),
+        },
+    )
+    .unwrap();
+    sw.set_cursor(ChainPoint::Specific(b2.slot(), b2.hash()))
+        .unwrap();
+    sw.commit().unwrap();
+
+    let archive = MemoryArchiveStore::new(dolos_cardano::model::build_log_schema());
+    let mut idx = CardanoIndexDeltaBuilder::new();
+    idx.index_block(&b0, &Default::default());
+    idx.index_block(&b1, &Default::default());
+    idx.index_block(&b2, &Default::default());
+    let (_, deltas) = idx.into_parts();
+
+    let aw = archive.start_writer().unwrap();
+    aw.apply(&ChainPoint::Specific(b0.slot(), b0.hash()), &blocks[0])
+        .unwrap();
+    // Omit b1's body while retaining b0, b2, and all tags.
+    aw.apply(&ChainPoint::Specific(b2.slot(), b2.hash()), &blocks[2])
+        .unwrap();
+    aw.apply_index(&deltas).unwrap();
+    aw.commit().unwrap();
+
+    let err = active_anchors(&state, &archive, 1).unwrap_err();
+    assert!(
+        matches!(&err, AnchorsError::MissingDRepCertificate { drep } if *drep == key),
+        "expected MissingDRepCertificate when fallback slot body is missing, got {err:?}"
+    );
+}
+
+#[test]
+fn drep_with_only_phase2_invalid_tagged_slots_errors_including_slot_zero() {
+    for start_slot in [0u64, 100u64] {
+        let cred = StakeCredential::AddrKeyhash([0x96; 28].into());
+        let key = DRepKey(DRep::Key([0x96; 28].into()));
+
+        let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
+            block_count: 1,
+            txs_per_block: 1,
+            slot: start_slot,
+            slot_step: 20,
+            plain_txs: true,
+            extra_certs_by_block: vec![vec![vec![Certificate::UpdateDRepCert(cred, None)]]],
+            invalid_txs_by_block: vec![vec![0]],
+            ..Default::default()
+        });
+
+        let b0 = MultiEraBlock::decode(&blocks[0]).unwrap();
+        assert_eq!(b0.slot(), start_slot);
+
+        let state = MemoryStateStore::new();
+        let sw = state.start_writer().unwrap();
+        sw.write_entity_typed(
+            &key,
+            &DRepState {
+                registered_at: Some((start_slot, 0)),
+                last_active_slot: Some(start_slot),
+                unregistered_at: None,
+                expired: false,
+                deposit: 500,
+                identifier: key.0.clone(),
+                expiry: DRepExpiry::new(20, 1),
+            },
+        )
+        .unwrap();
+        sw.write_entity_typed(
+            &key,
+            &DRepObservationState {
+                first_seen: (start_slot, 0, 0),
+                anchor: Some(anchor(0x96, "https://invalid-only.invalid")),
+            },
+        )
+        .unwrap();
+        sw.set_cursor(ChainPoint::Specific(b0.slot(), b0.hash()))
+            .unwrap();
+        sw.commit().unwrap();
+
+        let archive = MemoryArchiveStore::new(dolos_cardano::model::build_log_schema());
+        let mut idx = CardanoIndexDeltaBuilder::new();
+        idx.index_block(&b0, &Default::default());
+        let (_, deltas) = idx.into_parts();
+
+        let aw = archive.start_writer().unwrap();
+        aw.apply(&ChainPoint::Specific(b0.slot(), b0.hash()), &blocks[0])
+            .unwrap();
+        aw.apply_index(&deltas).unwrap();
+        aw.commit().unwrap();
+
+        let err = active_anchors(&state, &archive, 1).unwrap_err();
+        assert!(
+            matches!(&err, AnchorsError::MissingDRepCertificate { drep } if *drep == key),
+            "slot {start_slot}: expected MissingDRepCertificate, got {err:?}"
+        );
+    }
 }

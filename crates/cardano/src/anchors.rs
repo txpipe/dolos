@@ -9,14 +9,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use dolos_core::{keys, ArchiveError, ArchiveStore, BlockSlot, ChainPoint, StateError, StateStore};
+use dolos_core::{
+    keys, ArchiveError, ArchiveStore, BlockBody, BlockHash, BlockSlot, ChainPoint, StateError,
+    StateStore,
+};
 use pallas::ledger::{
     primitives::{conway::Anchor, Epoch},
     traverse::MultiEraBlock,
 };
 
 use crate::{
-    indexes::{drep_cert_of, drep_certs_in, CardanoArchiveIndexExt as _, DRepCert},
+    indexes::{drep_cert_of, CardanoArchiveIndexExt as _, DRepCert},
     DRepKey, DRepObservationState, DRepState, PoolState, ProposalState,
 };
 
@@ -47,6 +50,12 @@ pub enum AnchorsError {
         source: pallas::ledger::traverse::Error,
     },
 
+    #[error("state cursor at slot {slot} has no block hash")]
+    UnanchoredCursor { slot: BlockSlot },
+
+    #[error("archive does not hold the state cursor block at slot {slot} ({hash})")]
+    MissingCursorBlock { slot: BlockSlot, hash: BlockHash },
+
     #[error("archive holds no certificate for DRep {drep}")]
     MissingDRepCertificate { drep: DRepKey },
 }
@@ -65,13 +74,18 @@ pub enum AnchorsError {
 /// - **Proposals**: procedure anchor of every proposal with
 ///   `is_unresolved_at_close(epoch)` (the constitution anchor inside a
 ///   new-constitution action is not read).
+///
+/// When `state` carries a cursor, it must be `Origin` or a specific block
+/// present in `archive` with the same hash; an unanchored `ChainPoint::Slot`
+/// or a lagging/mismatched archive is an error.
 pub fn active_anchors<S: StateStore, A: ArchiveStore>(
     state: &S,
     archive: &A,
     epoch: Epoch,
 ) -> Result<ActiveAnchors, AnchorsError> {
+    let bound = verify_archive_cursor(state, archive)?;
     let pools = collect_pool_anchors(state)?;
-    let dreps = resolve_drep_anchors(state, archive)?;
+    let dreps = resolve_drep_anchors(state, archive, bound)?;
     let proposals = collect_proposal_anchors(state, epoch)?;
 
     Ok(ActiveAnchors {
@@ -202,9 +216,48 @@ fn collect_drep_candidates<S: StateStore>(state: &S) -> Result<Vec<(DRepKey, Anc
     Ok(out)
 }
 
+enum ArchiveBound {
+    Unbounded,
+    AtCursor {
+        slot: BlockSlot,
+        bodies: Vec<BlockBody>,
+    },
+}
+
+fn verify_archive_cursor<S: StateStore, A: ArchiveStore>(
+    state: &S,
+    archive: &A,
+) -> Result<ArchiveBound, AnchorsError> {
+    match state.read_cursor()? {
+        None | Some(ChainPoint::Origin) => Ok(ArchiveBound::Unbounded),
+        Some(ChainPoint::Slot(slot)) => Err(AnchorsError::UnanchoredCursor { slot }),
+        Some(ChainPoint::Specific(slot, hash)) => {
+            let mut bodies = archive.get_blocks_by_slot(&slot)?;
+
+            let mut matched = None;
+            for (idx, body) in bodies.iter().enumerate() {
+                let block = MultiEraBlock::decode(body)
+                    .map_err(|source| AnchorsError::BlockDecode { slot, source })?;
+                if block.hash() == hash {
+                    matched = Some(idx);
+                    break;
+                }
+            }
+
+            let Some(idx) = matched else {
+                return Err(AnchorsError::MissingCursorBlock { slot, hash });
+            };
+
+            bodies.truncate(idx + 1);
+            Ok(ArchiveBound::AtCursor { slot, bodies })
+        }
+    }
+}
+
 fn resolve_drep_anchors<S: StateStore, A: ArchiveStore>(
     state: &S,
     archive: &A,
+    bound: ArchiveBound,
 ) -> Result<BTreeMap<[u8; 32], BTreeSet<String>>, AnchorsError> {
     let candidates = collect_drep_candidates(state)?;
 
@@ -212,14 +265,14 @@ fn resolve_drep_anchors<S: StateStore, A: ArchiveStore>(
         return Ok(BTreeMap::new());
     }
 
-    let end = match state.read_cursor()? {
-        Some(ChainPoint::Specific(slot, _) | ChainPoint::Slot(slot)) => slot,
-        _ => BlockSlot::MAX,
+    let (end, mut cursor_bodies) = match bound {
+        ArchiveBound::Unbounded => (BlockSlot::MAX, None),
+        ArchiveBound::AtCursor { slot, bodies } => (slot, Some((slot, bodies))),
     };
 
-    // Group DReps by their newest tagged slot so blocks shared by multiple
-    // DReps are read and decoded once, in ascending slot order.
-    let mut by_slot: BTreeMap<BlockSlot, Vec<DRepKey>> = BTreeMap::new();
+    // Drain a descending slot worklist so each slot is read and decoded at
+    // most once, even when multiple DReps fall back past shared invalid txs.
+    let mut worklist: BTreeMap<BlockSlot, Vec<DRepKey>> = BTreeMap::new();
 
     for (drep, _) in candidates {
         let key_bytes = keys::encode(&drep);
@@ -232,13 +285,16 @@ fn resolve_drep_anchors<S: StateStore, A: ArchiveStore>(
             return Err(AnchorsError::MissingDRepCertificate { drep });
         };
 
-        by_slot.entry(slot).or_default().push(drep);
+        worklist.entry(slot).or_default().push(drep);
     }
 
     let mut anchors: BTreeMap<[u8; 32], BTreeSet<String>> = BTreeMap::new();
 
-    for (slot, dreps) in by_slot {
-        let bodies = archive.get_blocks_by_slot(&slot)?;
+    while let Some((slot, dreps)) = worklist.pop_last() {
+        let bodies = match cursor_bodies.take_if(|(cursor_slot, _)| *cursor_slot == slot) {
+            Some((_, bodies)) => bodies,
+            None => archive.get_blocks_by_slot(&slot)?,
+        };
 
         if bodies.is_empty() {
             let drep = dreps.into_iter().next().expect("slot bucket is non-empty");
@@ -249,16 +305,35 @@ fn resolve_drep_anchors<S: StateStore, A: ArchiveStore>(
         let mut found = latest_certs_in_slot(slot, &bodies, &targets)?;
 
         for drep in dreps {
-            let cert = match found.remove(&drep) {
-                Some(cert) => cert,
-                None => latest_drep_cert_before(archive, &drep, slot)?,
-            };
+            match found.remove(&drep) {
+                Some(DRepCert::Registration(Some(anchor)) | DRepCert::Update(Some(anchor))) => {
+                    anchors
+                        .entry(*anchor.content_hash)
+                        .or_default()
+                        .insert(anchor.url);
+                }
+                Some(
+                    DRepCert::Registration(None)
+                    | DRepCert::Update(None)
+                    | DRepCert::Deregistration,
+                ) => {}
+                None => {
+                    let Some(prev_end) = slot.checked_sub(1) else {
+                        return Err(AnchorsError::MissingDRepCertificate { drep });
+                    };
 
-            if let DRepCert::Registration(Some(anchor)) | DRepCert::Update(Some(anchor)) = cert {
-                anchors
-                    .entry(*anchor.content_hash)
-                    .or_default()
-                    .insert(anchor.url);
+                    let key_bytes = keys::encode(&drep);
+                    let prev_slot = archive
+                        .slots_by_drep_certs(&key_bytes, 0, prev_end)?
+                        .next_back()
+                        .transpose()?;
+
+                    let Some(prev_slot) = prev_slot else {
+                        return Err(AnchorsError::MissingDRepCertificate { drep });
+                    };
+
+                    worklist.entry(prev_slot).or_default().push(drep);
+                }
             }
         }
     }
@@ -268,7 +343,7 @@ fn resolve_drep_anchors<S: StateStore, A: ArchiveStore>(
 
 fn latest_certs_in_slot(
     slot: BlockSlot,
-    bodies: &[dolos_core::BlockBody],
+    bodies: &[BlockBody],
     targets: &HashSet<DRepKey>,
 ) -> Result<HashMap<DRepKey, DRepCert>, AnchorsError> {
     let mut latest = HashMap::new();
@@ -296,36 +371,4 @@ fn latest_certs_in_slot(
     }
 
     Ok(latest)
-}
-
-fn latest_drep_cert_before<A: ArchiveStore>(
-    archive: &A,
-    drep: &DRepKey,
-    before_slot: BlockSlot,
-) -> Result<DRepCert, AnchorsError> {
-    let Some(end) = before_slot.checked_sub(1) else {
-        return Err(AnchorsError::MissingDRepCertificate { drep: drep.clone() });
-    };
-
-    let key_bytes = keys::encode(drep);
-
-    for slot in archive.slots_by_drep_certs(&key_bytes, 0, end)?.rev() {
-        let slot = slot?;
-        let bodies = archive.get_blocks_by_slot(&slot)?;
-
-        if bodies.is_empty() {
-            return Err(AnchorsError::MissingDRepCertificate { drep: drep.clone() });
-        }
-
-        for body in bodies.iter().rev() {
-            let block = MultiEraBlock::decode(body)
-                .map_err(|source| AnchorsError::BlockDecode { slot, source })?;
-
-            if let Some((_, cert)) = drep_certs_in(&block, &drep.0).pop() {
-                return Ok(cert);
-            }
-        }
-    }
-
-    Err(AnchorsError::MissingDRepCertificate { drep: drep.clone() })
 }
