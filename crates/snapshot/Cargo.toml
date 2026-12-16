@@ -19,17 +19,18 @@ edition.workspace = true
 # it turns the transport on unconditionally rather than forwarding a feature
 # nothing in dolos ever left off.
 #
-# Pinned at b2735ed, the stelae main commit that holds a repository in a
-# directory as an OCI image layout (txpipe/stelae#36), over the diff chain:
-# inscriptions listing their own layers in `diff` and `tip`, linked by
-# `previous`. It also holds the blocks profile and its plain writer
-# (txpipe/stelae#29).
-stelae = { git = "https://github.com/txpipe/stelae", rev = "b2735ed829cbafdc57273a42871510aa564b00b3", features = ["oci"] }
-stelae-driver = { git = "https://github.com/txpipe/stelae", rev = "b2735ed829cbafdc57273a42871510aa564b00b3", features = ["oci"] }
+# Pinned at a276c9f, the stelae main commit that carries `stelae-anchors`
+# (`cardano.anchors` profile: sealing, validation and reading snapshots,
+# txpipe/stelae#58) alongside the OCI directory layout, diff chain and
+# `stelae-blocks`.
+stelae = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e", features = ["oci"] }
+stelae-driver = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e", features = ["oci"] }
 # The `io.txpipe.cardano.blocks` profile, which a restore reads the closed
 # epochs' blocks through. Without its `hardano` feature, so pallas-hardano
 # does not come with it.
-stelae-blocks = { git = "https://github.com/txpipe/stelae", rev = "b2735ed829cbafdc57273a42871510aa564b00b3" }
+stelae-blocks = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e" }
+# The `cardano.anchors` profile, for off-chain metadata archive snapshots.
+stelae-anchors = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e" }
 dolos-core = { path = "../core" }
 dolos-cardano = { path = "../cardano" }
 

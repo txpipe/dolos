@@ -58,6 +58,11 @@ pub use live_stake::register_cache as register_live_stake_cache;
 /// that work on the cache without serving.
 pub use offchain::register as register_offchain_caches;
 
+pub use offchain::{
+    check_body, AnchorKind, BodyRejected, DREP_OFFCHAIN, OFFCHAIN_BODY_COST, POOL_OFFCHAIN,
+    PROPOSAL_OFFCHAIN,
+};
+
 /// Registers the token registry namespace, as the router does, for tools that
 /// work on the cache without serving.
 pub use token_registry::register as register_token_registry_cache;

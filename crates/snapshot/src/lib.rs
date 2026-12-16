@@ -110,6 +110,10 @@ pub use stelae::progress;
 /// needs joins the list rather than justifying a second dependency edge.
 pub use stelae::{dir, inscription, transport, SnapshotReader};
 
+/// The `cardano.anchors` profile, re-exported at the workspace's single stelae
+/// pin point so the CLI reaches it without adding a second dependency edge.
+pub use stelae_anchors;
+
 use dolos_cardano::indexes::entities;
 use dolos_cardano::model::{
     AccountAddressEpochs, AccountAddressSet, AccountEpochLog, AccountHistoryState, AccountState,

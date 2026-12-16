@@ -1235,4 +1235,68 @@ mod tests {
 
         assert!(!missing.exists());
     }
+
+    #[test]
+    fn cost_zero_entries_are_evicted_before_a_metadata_body() {
+        const METADATA_COST: Cost = 1_000_000;
+
+        // Small budget holding one 544-byte metadata body (32-byte hash key +
+        // 512-byte body) alongside tiny cost-0 entries.
+        let tier = RedbCacheTier::memory(700).unwrap();
+        let body_key = [0xaa; 32];
+        let body = vec![b'{'; 512];
+        tier.put("pool-offchain", &body_key, &body, METADATA_COST)
+            .unwrap();
+        tier.put("pool-offchain-failures", b"f1", &[0; 48], 0)
+            .unwrap();
+        tier.put("pool-offchain-failures", b"f2", &[0; 48], 0)
+            .unwrap();
+        tier.put("pool-offchain-failures", b"f3", &[0; 48], 0)
+            .unwrap();
+        assert_eq!(tier.total_bytes().unwrap(), 694);
+
+        // A new positive-cost entry evicts the cost-0 entries and keeps the
+        // metadata body even though the body is far larger.
+        let second_key = [0xbb; 32];
+        tier.put("pool-offchain", &second_key, &[b'}'; 88], METADATA_COST)
+            .unwrap();
+
+        assert!(tier.get("pool-offchain", &body_key).unwrap().is_some());
+        assert!(tier.get("pool-offchain", &second_key).unwrap().is_some());
+        assert_eq!(tier.get("pool-offchain-failures", b"f1").unwrap(), None);
+        assert_eq!(tier.get("pool-offchain-failures", b"f2").unwrap(), None);
+        assert_eq!(tier.get("pool-offchain-failures", b"f3").unwrap(), None);
+
+        // Even at the 3 MB anchor ceiling, a tiny cost-0 entry cannot evict a
+        // metadata body and is evicted first when room is needed.
+        let max_anchor_bytes = 3_000_000usize;
+        let tier = RedbCacheTier::memory((32 + max_anchor_bytes + 64) as u64).unwrap();
+        let big_body = vec![b'a'; max_anchor_bytes];
+        tier.put("drep-offchain", &body_key, &big_body, METADATA_COST)
+            .unwrap();
+        tier.put("drep-offchain-failures", b"tiny", b"123456", 0)
+            .unwrap();
+        assert!(tier
+            .get("drep-offchain-failures", b"tiny")
+            .unwrap()
+            .is_some());
+
+        // Another cost-0 entry larger than remaining free space cannot displace
+        // the metadata body.
+        tier.put("drep-offchain-failures", b"cannot-evict", &[0; 100], 0)
+            .unwrap();
+        assert!(tier.get("drep-offchain", &body_key).unwrap().is_some());
+        assert_eq!(
+            tier.get("drep-offchain-failures", b"cannot-evict").unwrap(),
+            None
+        );
+
+        // A positive-cost entry evicts the tiny cost-0 entry rather than the
+        // 3 MB metadata body.
+        tier.put("pool-offchain", &second_key, &[b'p'; 32], METADATA_COST)
+            .unwrap();
+        assert!(tier.get("drep-offchain", &body_key).unwrap().is_some());
+        assert!(tier.get("pool-offchain", &second_key).unwrap().is_some());
+        assert_eq!(tier.get("drep-offchain-failures", b"tiny").unwrap(), None);
+    }
 }

@@ -8,7 +8,7 @@ use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use pallas::{
     codec::{minicbor, tree::fold_tree},
-    crypto::hash::{Hash, Hasher},
+    crypto::hash::Hash,
     ledger::{
         addresses::{Address, Network, StakeAddress, StakePayload},
         primitives::{
@@ -507,7 +507,7 @@ pub(crate) fn pool_connection_error(url: &str) -> DrepsInnerMetadataError {
     )
 }
 
-fn pool_size_error(url: &str) -> DrepsInnerMetadataError {
+pub(crate) fn pool_size_error(url: &str) -> DrepsInnerMetadataError {
     DrepsInnerMetadataError::new(
         Code::SizeExceeded,
         format!(
@@ -568,7 +568,7 @@ pub struct AnchorMetadata {
 }
 
 pub(crate) const MAX_POOL_METADATA_BYTES: usize = 512;
-const MAX_ANCHOR_METADATA_BYTES: usize = 3_000_000;
+pub(crate) const MAX_ANCHOR_METADATA_BYTES: usize = 3_000_000;
 const MAX_OFFCHAIN_REDIRECTS: usize = 3;
 
 /// The total timeout for one pool metadata request.
@@ -836,7 +836,7 @@ fn offchain_decode_error(url: &str, error: &serde_json::Error) -> DrepsInnerMeta
     )
 }
 
-fn offchain_size_error(url: &str) -> DrepsInnerMetadataError {
+pub(crate) fn offchain_size_error(url: &str) -> DrepsInnerMetadataError {
     DrepsInnerMetadataError::new(
         Code::SizeExceeded,
         format!(
@@ -1085,15 +1085,12 @@ async fn fetch_anchor_candidate(
         }
     }
 
-    let actual_hash = Hasher::<256>::hash(body.as_ref());
-
-    if actual_hash.as_ref() != expected_hash {
-        return Err(offchain_hash_mismatch_error(
-            original_url,
-            expected_hash,
-            actual_hash.as_ref(),
-        ));
-    }
+    crate::offchain::check_fetched_body(
+        crate::offchain::AnchorKind::DRep,
+        original_url,
+        expected_hash,
+        &body,
+    )?;
 
     Ok(body)
 }
@@ -1101,6 +1098,7 @@ async fn fetch_anchor_candidate(
 #[cfg(test)]
 mod offchain_tests {
     use super::*;
+    use pallas::crypto::hash::Hasher;
     use std::{
         io::{Read, Write},
         net::{SocketAddr, TcpListener},

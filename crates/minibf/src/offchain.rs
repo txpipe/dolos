@@ -1,6 +1,6 @@
 use axum::body::Bytes;
 use blockfrost_openapi::models::{DrepsInnerMetadata, DrepsInnerMetadataError};
-use dolos_core::{CacheEntry, CacheError, CacheNamespace, CacheStore};
+use dolos_core::{cache::Cost, CacheEntry, CacheError, CacheNamespace, CacheStore};
 use futures::{stream, FutureExt as _, StreamExt as _};
 use pallas::{
     crypto::hash::Hasher,
@@ -15,7 +15,8 @@ use std::{
 
 use crate::mapping::{
     anchor_fetch_budget, anchor_metadata_from_body, anchor_offchain_body,
-    offchain_hash_mismatch_error, pool_fetch_error, pool_offchain_body, PoolOffchainMetadata,
+    offchain_hash_mismatch_error, offchain_size_error, pool_fetch_error, pool_offchain_body,
+    pool_size_error, PoolOffchainMetadata, MAX_ANCHOR_METADATA_BYTES, MAX_POOL_METADATA_BYTES,
 };
 
 // The fetch itself, with its public-address gate, redirect limit, `ipfs://`
@@ -106,24 +107,142 @@ pub const POOL_OFFCHAIN: CacheNamespace = CacheNamespace::immutable("pool-offcha
 pub const POOL_OFFCHAIN_FAILURES: CacheNamespace =
     CacheNamespace::immutable("pool-offchain-failures", 2);
 
+/// Admission cost of a verified off-chain metadata body, whether fetched or
+/// loaded from the anchors archive.
+///
+/// Eviction orders entries by cost per byte. A positive cost keeps a metadata
+/// body above cost-0 entries (such as fetch failures) of any size on both
+/// tiers, and at this scale typical bodies outrank cheaply rebuilt entries
+/// while staying well below the live-stake aggregate's [`Cost::MAX`].
+pub const OFFCHAIN_BODY_COST: Cost = 1_000_000;
+
+/// Which on-chain metadata kind an off-chain body belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnchorKind {
+    Pool,
+    DRep,
+    Proposal,
+}
+
+impl AnchorKind {
+    /// Largest off-chain body this kind accepts, in bytes.
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Pool => MAX_POOL_METADATA_BYTES,
+            Self::DRep | Self::Proposal => MAX_ANCHOR_METADATA_BYTES,
+        }
+    }
+}
+
+/// Why an off-chain metadata body failed [`check_body`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyRejected {
+    OverLimit {
+        size: usize,
+        limit: usize,
+    },
+    BadHash {
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
+}
+
+impl std::fmt::Display for BodyRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OverLimit { size, limit } => {
+                write!(f, "off-chain body is {size} bytes, exceeding limit {limit}")
+            }
+            Self::BadHash { expected, actual } => write!(
+                f,
+                "off-chain body hash mismatch: expected {}, got {}",
+                hex::encode(expected),
+                hex::encode(actual),
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BodyRejected {}
+
+/// Checks that `body` fits `kind`'s size limit and hashes (blake2b-256) to
+/// `hash`. The size limit runs first so an over-limit body is refused before
+/// hashing it.
+pub fn check_body(kind: AnchorKind, hash: [u8; 32], body: &[u8]) -> Result<(), BodyRejected> {
+    let limit = kind.max_bytes();
+    if body.len() > limit {
+        return Err(BodyRejected::OverLimit {
+            size: body.len(),
+            limit,
+        });
+    }
+
+    let actual = *Hasher::<256>::hash(body);
+    if actual != hash {
+        return Err(BodyRejected::BadHash {
+            expected: hash,
+            actual,
+        });
+    }
+
+    Ok(())
+}
+
+/// Runs [`check_body`] for a fetched body whose expected hash arrived as a
+/// byte slice, mapping rejections to Blockfrost's metadata error shapes.
+pub(crate) fn check_fetched_body(
+    kind: AnchorKind,
+    url: &str,
+    expected_hash: &[u8],
+    body: &[u8],
+) -> Result<(), DrepsInnerMetadataError> {
+    let size_error = || match kind {
+        AnchorKind::Pool => pool_size_error(url),
+        AnchorKind::DRep | AnchorKind::Proposal => offchain_size_error(url),
+    };
+
+    let Ok(expected) = <[u8; 32]>::try_from(expected_hash) else {
+        if body.len() > kind.max_bytes() {
+            return Err(size_error());
+        }
+        let actual = Hasher::<256>::hash(body);
+        return Err(offchain_hash_mismatch_error(
+            url,
+            expected_hash,
+            actual.as_ref(),
+        ));
+    };
+
+    check_body(kind, expected, body).map_err(|rejected| match rejected {
+        BodyRejected::OverLimit { .. } => size_error(),
+        BodyRejected::BadHash { expected, actual } => {
+            offchain_hash_mismatch_error(url, &expected, &actual)
+        }
+    })
+}
+
 /// The bodies and failures namespaces of one metadata kind.
 #[derive(Clone, Copy)]
 struct MetadataCache {
+    kind: AnchorKind,
     bodies: &'static str,
     failures: &'static str,
 }
 
 const DREP_CACHE: MetadataCache = MetadataCache {
+    kind: AnchorKind::DRep,
     bodies: DREP_OFFCHAIN.name,
     failures: DREP_OFFCHAIN_FAILURES.name,
 };
 
 const PROPOSAL_CACHE: MetadataCache = MetadataCache {
+    kind: AnchorKind::Proposal,
     bodies: PROPOSAL_OFFCHAIN.name,
     failures: PROPOSAL_OFFCHAIN_FAILURES.name,
 };
 
 const POOL_CACHE: MetadataCache = MetadataCache {
+    kind: AnchorKind::Pool,
     bodies: POOL_OFFCHAIN.name,
     failures: POOL_OFFCHAIN_FAILURES.name,
 };
@@ -939,16 +1058,9 @@ where
     Fut: Future<Output = Result<Vec<u8>, Option<DrepsInnerMetadataError>>>,
 {
     let fetched = fetch.await.and_then(|body| {
-        if location.holds_hash(&body) {
-            return Ok(body);
-        }
-
-        let actual = Hasher::<256>::hash(&body);
-        Err(Some(offchain_hash_mismatch_error(
-            &location.url,
-            &location.hash,
-            actual.as_ref(),
-        )))
+        check_fetched_body(namespaces.kind, &location.url, &location.hash, &body)
+            .map(|()| body)
+            .map_err(Some)
     });
 
     match fetched {
@@ -958,7 +1070,7 @@ where
             let forget = move || forget_failure(&cache, &location, namespaces);
             let _ = tokio::task::spawn_blocking(forget).await;
 
-            Ok(CacheEntry::new(body, 0))
+            Ok(CacheEntry::new(body, OFFCHAIN_BODY_COST))
         }
         Err(failure) => {
             keep_failure(&cache, &location, namespaces, &failure).await;
@@ -1040,7 +1152,7 @@ pub(crate) async fn cache_verified_body<C: CacheStore>(
 
     cache
         .get_or_fill_async(namespace, anchor.content_hash.as_ref(), async move {
-            Ok::<_, std::convert::Infallible>(CacheEntry::new(body, 0))
+            Ok::<_, std::convert::Infallible>(CacheEntry::new(body, OFFCHAIN_BODY_COST))
         })
         .await
         .unwrap();
@@ -1359,7 +1471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn entries_cost_zero() {
+    async fn entries_carry_offchain_body_cost() {
         let cache = memory_cache();
         let metadata = pool_metadata(POOL_BODY);
         let fetch = async { Ok(POOL_BODY.to_vec()) };
@@ -1367,7 +1479,7 @@ mod tests {
         let entry = fill_body(cache, MetadataLocation::from(&metadata), POOL_CACHE, fetch)
             .await
             .unwrap();
-        assert_eq!(entry.cost, 0);
+        assert_eq!(entry.cost, OFFCHAIN_BODY_COST);
     }
 
     #[tokio::test]
@@ -2071,7 +2183,7 @@ mod tests {
     async fn a_refreshed_body_drops_the_failure_record() {
         let old = Some(connection_error("https://old.invalid"));
         let unkept = CacheConfig {
-            admission: [(POOL_OFFCHAIN.name.to_string(), 1)].into(),
+            admission: [(POOL_OFFCHAIN.name.to_string(), OFFCHAIN_BODY_COST + 1)].into(),
             ..CacheConfig::default()
         };
         let unkept = TieredCache::memory(&unkept, QueryLimiter::default());
@@ -2390,12 +2502,13 @@ mod tests {
     }
 
     /// The admission keys of the DRep namespaces before their rename still
-    /// apply: at 1, an entry costing 0 is not kept, so each request fetches.
+    /// apply: above each entry's cost, neither bodies nor failures are kept, so
+    /// each request fetches.
     #[tokio::test]
     async fn the_former_drep_admission_keys_still_apply() {
         let config = CacheConfig {
             admission: [
-                ("offchain".to_string(), 1),
+                ("offchain".to_string(), OFFCHAIN_BODY_COST + 1),
                 ("offchain-failures".to_string(), 1),
             ]
             .into(),
@@ -2977,5 +3090,140 @@ mod tests {
         assert_eq!(broken.json_metadata, None);
         assert_eq!(broken.bytes, None);
         assert_eq!(broken.error.unwrap().code, MetadataError::DecodeError);
+    }
+
+    #[test]
+    fn check_body_accepts_matching_and_refuses_over_limit_and_bad_hash() {
+        for (kind, limit) in [
+            (AnchorKind::Pool, MAX_POOL_METADATA_BYTES),
+            (AnchorKind::DRep, MAX_ANCHOR_METADATA_BYTES),
+            (AnchorKind::Proposal, MAX_ANCHOR_METADATA_BYTES),
+        ] {
+            let small = b"{\"ok\":true}";
+            let small_hash = *Hasher::<256>::hash(small);
+            assert_eq!(check_body(kind, small_hash, small), Ok(()), "{kind:?}");
+
+            let at_limit = vec![b'a'; limit];
+            let at_limit_hash = *Hasher::<256>::hash(&at_limit);
+            assert_eq!(
+                check_body(kind, at_limit_hash, &at_limit),
+                Ok(()),
+                "{kind:?} at limit"
+            );
+
+            let over_limit = vec![b'b'; limit + 1];
+            let over_limit_hash = *Hasher::<256>::hash(&over_limit);
+            assert_eq!(
+                check_body(kind, over_limit_hash, &over_limit),
+                Err(BodyRejected::OverLimit {
+                    size: limit + 1,
+                    limit,
+                }),
+                "{kind:?} over limit with matching hash"
+            );
+
+            let wrong_hash = [0xff; 32];
+            assert_eq!(
+                check_body(kind, wrong_hash, &over_limit),
+                Err(BodyRejected::OverLimit {
+                    size: limit + 1,
+                    limit,
+                }),
+                "{kind:?} over limit checked before hash"
+            );
+
+            assert_eq!(
+                check_body(kind, wrong_hash, small),
+                Err(BodyRejected::BadHash {
+                    expected: wrong_hash,
+                    actual: small_hash,
+                }),
+                "{kind:?} bad hash"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fetched_body_is_stored_at_offchain_body_cost_and_still_answers() {
+        use dolos_core::CacheDiskTier as _;
+
+        let domain = ToyDomain::new(None, None);
+        let cache = domain.cache();
+        register(cache);
+
+        let pool = pool_metadata(POOL_BODY);
+        let pool_calls = Arc::new(AtomicUsize::new(0));
+        let (fetched, error) =
+            load_pool_metadata(cache, &pool, INLINE, serving_pool(POOL_BODY, &pool_calls)).await;
+        assert_eq!(fetched.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+
+        let stored = cache
+            .disk()
+            .get(POOL_OFFCHAIN.name, pool.hash.as_slice())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.cost, OFFCHAIN_BODY_COST);
+        assert_eq!(stored.value.as_ref(), POOL_BODY);
+
+        let (cached, error) =
+            load_pool_metadata(cache, &pool, INLINE, serving_pool(POOL_BODY, &pool_calls)).await;
+        assert_eq!(cached.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+        assert_eq!(pool_calls.load(Ordering::SeqCst), 1);
+
+        for (namespaces, body) in [
+            (DREP_CACHE, &br#"{"kind":"drep"}"#[..]),
+            (PROPOSAL_CACHE, &br#"{"kind":"proposal"}"#[..]),
+        ] {
+            let anchor = anchor(body);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fetched =
+                load_anchor_metadata(cache, namespaces, &anchor, INLINE, serving(body, &calls))
+                    .await;
+            assert!(fetched.json_metadata.is_some());
+            assert!(fetched.error.is_none());
+
+            let stored = cache
+                .disk()
+                .get(namespaces.bodies, anchor.content_hash.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.cost, OFFCHAIN_BODY_COST);
+            assert_eq!(stored.value.as_ref(), body);
+
+            let cached =
+                load_anchor_metadata(cache, namespaces, &anchor, INLINE, serving(body, &calls))
+                    .await;
+            assert_eq!(cached.json_metadata, fetched.json_metadata);
+            assert!(cached.error.is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_body_refuses_an_over_limit_pool_body() {
+        let cache = memory_cache();
+        let oversized = vec![b'x'; MAX_POOL_METADATA_BYTES + 1];
+        let metadata = pool_metadata(&oversized);
+
+        let (loaded, error) = load_pool_metadata(&cache, &metadata, INLINE, move |_| {
+            let oversized = oversized.clone();
+            Box::pin(async move { Ok(oversized) })
+        })
+        .await;
+
+        assert!(loaded.is_none());
+        assert_eq!(error.unwrap().code, MetadataError::SizeExceeded);
+        assert_eq!(
+            cache.get(POOL_OFFCHAIN.name, metadata.hash.as_slice()),
+            None
+        );
+        assert!(cache
+            .get(
+                POOL_OFFCHAIN_FAILURES.name,
+                &MetadataLocation::from(&metadata).failure_key()
+            )
+            .is_some());
     }
 }
