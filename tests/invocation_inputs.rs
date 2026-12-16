@@ -324,6 +324,92 @@ fn force_restores_with_the_credentials_it_resolved() {
     );
 }
 
+/// `cache warm` for one anchor hash of `pool-offchain`, plus `args`, against a
+/// synced node.
+#[cfg(feature = "minibf")]
+fn warm_pool_offchain(proxy: &Proxy, node: &Node, args: &[&str]) -> Output {
+    let keys = node.root.path().join("anchor-keys.txt");
+    std::fs::write(&keys, format!("{}\n", "aa".repeat(32))).unwrap();
+
+    let mut full = vec![
+        "cache",
+        "warm",
+        "--namespace",
+        "pool-offchain",
+        "--keys",
+        keys.to_str().unwrap(),
+        "--insecure",
+    ];
+    full.extend_from_slice(args);
+
+    proxy.run(node, &full, None)
+}
+
+/// `cache warm --source` reads the named repository with the credentials of
+/// the invocation, and fails when it holds no snapshot.
+#[cfg(feature = "minibf")]
+#[test]
+fn cache_warm_reads_an_explicit_source_as_the_given_user_and_fails_without_a_snapshot() {
+    let node = Node::new();
+    node.sync();
+
+    let proxy = Proxy::start();
+
+    let secrets = node.root.path().join("registry.toml");
+    std::fs::write(&secrets, "password = \"mirror-secret\"\n").unwrap();
+
+    let output = warm_pool_offchain(
+        &proxy,
+        &node,
+        &[
+            "--source",
+            "oci://registry.example/stelae/preview/anchors",
+            "--registry-user",
+            "reader",
+            "--registry-credentials-file",
+            secrets.to_str().unwrap(),
+        ],
+    );
+
+    let sent = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("reader:mirror-secret")
+    );
+    assert!(
+        proxy
+            .authorizations("/v2/stelae/preview/anchors/")
+            .contains(&sent),
+        "the source was not read as the given user: {:?}\n{}",
+        proxy.seen.lock().unwrap(),
+        stderr(&output)
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+}
+
+/// `cache warm` with no `--source` on a preview node reads the official
+/// anchors repository as its published read-only user, and a repository not
+/// published yet is not a failure.
+#[cfg(feature = "minibf")]
+#[test]
+fn cache_warm_defaults_to_the_network_official_anchors_repository() {
+    let node = Node::new();
+    node.sync();
+
+    let proxy = Proxy::start();
+
+    let output = warm_pool_offchain(&proxy, &node, &[]);
+
+    assert!(
+        proxy
+            .authorizations("/v2/cardano/preview/anchors/")
+            .contains(&published_user()),
+        "the official anchors repository was not read as the published user: {:?}\n{}",
+        proxy.seen.lock().unwrap(),
+        stderr(&output)
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
 /// A node on a network with no catalog entry reads even the official registry
 /// anonymously: the published read-only password belongs to the catalog
 /// networks' repositories alone.

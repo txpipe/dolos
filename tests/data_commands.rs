@@ -1029,3 +1029,39 @@ fn an_offset_never_skips_an_unreadable_record() {
         }
     }
 }
+
+/// `cache warm --source` reaches the off-chain anchors source: an explicit
+/// plain empty directory fails non-zero and names the directory.
+#[test]
+#[cfg(feature = "minibf")]
+fn cache_warm_offchain_forwards_explicit_source_flag() {
+    let node = Node::new();
+    node.sync();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let keys_path = scratch.path().join("keys.txt");
+    std::fs::write(&keys_path, format!("{}\n", "aa".repeat(32))).unwrap();
+
+    let empty_source = scratch.path().join("anchors-empty-source");
+    std::fs::create_dir(&empty_source).unwrap();
+
+    let output = dolos(
+        &node,
+        &[
+            "cache",
+            "warm",
+            "--namespace",
+            "pool-offchain",
+            "--keys",
+            keys_path.to_str().unwrap(),
+            "--source",
+            empty_source.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("anchors-empty-source"),
+        "{}",
+        stderr(&output)
+    );
+}
