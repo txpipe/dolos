@@ -3,7 +3,9 @@ use futures_util::{pin_mut, StreamExt};
 use pallas::interop::utxorpc::v1alpha::{self as interop, spec as u5c};
 use pallas::interop::utxorpc::LedgerContext;
 use pallas::{
-    interop::utxorpc::v1alpha::spec::watch::any_chain_tx_pattern::Chain,
+    interop::utxorpc::v1alpha::spec::watch::{
+        any_chain_tx_pattern::Chain, watch_tx_response::Action,
+    },
     ledger::{addresses::Address, traverse::MultiEraBlock},
 };
 use std::pin::Pin;
@@ -343,10 +345,7 @@ fn matches_chain(chain: &Chain, tx: &u5c::cardano::Tx) -> bool {
     }
 }
 
-pub(in crate::serve::grpc) fn apply_predicate(
-    predicate: &u5c::watch::TxPredicate,
-    tx: &u5c::cardano::Tx,
-) -> bool {
+pub(crate) fn apply_predicate(predicate: &u5c::watch::TxPredicate, tx: &u5c::cardano::Tx) -> bool {
     let tx_matches = predicate
         .r#match
         .as_ref()
@@ -384,119 +383,70 @@ fn block_mapper(ledger: BlockLedger) -> interop::Mapper<BlockLedger> {
     interop::Mapper::new(ledger).omit_absent_datums()
 }
 
-/// What one chain event sends: a response per matching transaction, or at most
-/// an idle one.
-#[derive(Default)]
-pub(in crate::serve::grpc) struct EventResponses {
-    idle: Option<u5c::watch::BlockRef>,
-    undo: bool,
-    txs: Vec<u5c::cardano::Tx>,
-    /// The mapped block every matching transaction carries.
-    block: Option<u5c::watch::AnyChainBlock>,
-}
+/// The transactions of a block that match, and the whole block they are in,
+/// mapped once; `None` when nothing matches. Inputs are resolved only when the
+/// predicate reads them or a match sends them.
+fn find_matches<L: LedgerContext>(
+    ledger: &L,
+    block: &MultiEraBlock,
+    predicate: Option<&u5c::watch::TxPredicate>,
+) -> Option<(Vec<u5c::cardano::Tx>, u5c::cardano::Block)> {
+    let matches = |tx: &u5c::cardano::Tx| predicate.is_none_or(|x| apply_predicate(x, tx));
 
-impl EventResponses {
-    /// The matches of one block, mapped once. Inputs are resolved only when the
-    /// predicate reads them or a match sends them.
-    fn matching<L: LedgerContext>(
-        ledger: &L,
-        raw: &RawBlock,
-        block: &MultiEraBlock,
-        predicate: Option<&u5c::watch::TxPredicate>,
-    ) -> Self {
-        if let Some(predicate) = predicate.filter(|x| !needs_inputs(x)) {
-            let mapper = block_mapper(BlockLedger::default());
-
-            if !block
-                .txs()
-                .iter()
-                .any(|tx| apply_predicate(predicate, &mapper.map_tx(tx)))
-            {
-                return Self::default();
-            }
-        }
-
-        let mapped = block_mapper(BlockLedger::resolve(ledger, block)).map_block(block);
-
-        let txs: Vec<_> = mapped
-            .body
-            .iter()
-            .flat_map(|body| &body.tx)
-            .filter(|tx| predicate.is_none_or(|predicate| apply_predicate(predicate, tx)))
-            .cloned()
-            .collect();
-
-        if txs.is_empty() {
-            return Self::default();
-        }
-
-        Self {
-            txs,
-            block: Some(u5c::watch::AnyChainBlock {
-                native_bytes: raw.to_vec().into(),
-                chain: Some(u5c::watch::any_chain_block::Chain::Cardano(mapped)),
-            }),
-            ..Default::default()
+    if predicate.is_some_and(|x| !needs_inputs(x)) {
+        let mapper = block_mapper(BlockLedger::default());
+        if !block.txs().iter().any(|tx| matches(&mapper.map_tx(tx))) {
+            return None;
         }
     }
 
-    pub(in crate::serve::grpc) fn of<L: LedgerContext>(
-        ledger: &L,
-        event: &TipEvent,
-        predicate: Option<&u5c::watch::TxPredicate>,
-    ) -> Result<Self, DomainError> {
-        let (raw, undo) = match event {
-            TipEvent::Apply(_, raw) => (raw, false),
-            TipEvent::Undo(_, raw) => (raw, true),
-            // TODO: shouldn't we have a u5c event for origin?
-            TipEvent::Mark(..) => return Ok(Self::default()),
-        };
+    let mapped = block_mapper(BlockLedger::resolve(ledger, block)).map_block(block);
+    let txs = mapped.body.iter().flat_map(|body| &body.tx);
+    let txs: Vec<_> = txs.filter(|tx| matches(tx)).cloned().collect();
 
-        let block = MultiEraBlock::decode(raw).map_err(ArchiveError::from)?;
-        let matches = Self::matching(ledger, raw, &block, predicate);
+    (!txs.is_empty()).then_some((txs, mapped))
+}
 
-        let idle = (!undo && matches.txs.is_empty()).then(|| u5c::watch::BlockRef {
+/// What one chain event sends: an action per matching transaction, or an idle
+/// one for an applied block without any. The block every match carries comes
+/// apart, to be copied into one response at a time.
+pub(crate) fn event_actions<L: LedgerContext>(
+    ledger: &L,
+    event: &TipEvent,
+    predicate: Option<&u5c::watch::TxPredicate>,
+) -> Result<(Vec<Action>, Option<u5c::watch::AnyChainBlock>), DomainError> {
+    let (raw, undo) = match event {
+        TipEvent::Apply(_, raw) => (raw, false),
+        TipEvent::Undo(_, raw) => (raw, true),
+        // TODO: shouldn't we have a u5c event for origin?
+        TipEvent::Mark(..) => return Ok((vec![], None)),
+    };
+
+    let block = MultiEraBlock::decode(raw).map_err(ArchiveError::from)?;
+
+    let Some((txs, mapped)) = find_matches(ledger, &block, predicate) else {
+        let idle = Action::Idle(u5c::watch::BlockRef {
             slot: block.slot(),
             hash: block.hash().to_vec().into(),
             height: block.number(),
         });
+        return Ok((if undo { vec![] } else { vec![idle] }, None));
+    };
 
-        Ok(Self {
-            idle,
-            undo,
-            ..matches
+    let wrap = if undo { Action::Undo } else { Action::Apply };
+    let actions = txs.into_iter().map(|tx| {
+        wrap(u5c::watch::AnyChainTx {
+            chain: Some(u5c::watch::any_chain_tx::Chain::Cardano(tx)),
+            block: None,
         })
-    }
+    });
 
-    /// The responses in order, each built as it is asked for: every one carries
-    /// a copy of the whole block.
-    pub(in crate::serve::grpc) fn into_responses(
-        self,
-    ) -> impl Iterator<Item = u5c::watch::WatchTxResponse> {
-        use u5c::watch::watch_tx_response::Action;
+    let block = u5c::watch::AnyChainBlock {
+        native_bytes: raw.to_vec().into(),
+        chain: Some(u5c::watch::any_chain_block::Chain::Cardano(mapped)),
+    };
 
-        let wrap = if self.undo {
-            Action::Undo
-        } else {
-            Action::Apply
-        };
-        let block = self.block;
-
-        let matches = self.txs.into_iter().map(move |tx| {
-            wrap(u5c::watch::AnyChainTx {
-                chain: Some(u5c::watch::any_chain_tx::Chain::Cardano(tx)),
-                block: block.clone(),
-            })
-        });
-
-        self.idle
-            .map(Action::Idle)
-            .into_iter()
-            .chain(matches)
-            .map(|action| u5c::watch::WatchTxResponse {
-                action: Some(action),
-            })
-    }
+    Ok((actions.collect(), Some(block)))
 }
 
 pub struct WatchServiceImpl<D, C>
@@ -546,7 +496,7 @@ where
             self.domain.clone(),
             intersect.clone(),
             self.cancel.clone(),
-            move |domain, event| EventResponses::of(domain, &event, predicate.as_ref()),
+            move |domain, event| event_actions(domain, &event, predicate.as_ref()),
         )
         .await
         .map_err(|e| chain_stream_status("failed to start chain stream", &e))?
@@ -560,16 +510,21 @@ where
             pin_mut!(events);
 
             while let Some(event) = events.next().await {
-                let event = event.map_err(|e| chain_stream_status("chain stream failed", &e))?;
+                let (actions, block) =
+                    event.map_err(|e| chain_stream_status("chain stream failed", &e))?;
 
-                for (sent, response) in event.into_responses().enumerate() {
+                for (sent, mut action) in actions.into_iter().enumerate() {
                     // Copying and encoding one response is a block's work, so
                     // the worker is given back between two of them.
                     if sent > 0 {
                         tokio::task::yield_now().await;
                     }
 
-                    yield response;
+                    if let Action::Apply(tx) | Action::Undo(tx) = &mut action {
+                        tx.block = block.clone();
+                    }
+
+                    yield u5c::watch::WatchTxResponse { action: Some(action) };
                 }
             }
         };

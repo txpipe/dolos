@@ -104,7 +104,7 @@ fn map_event_block<L: LedgerContext>(
     Ok((any_chain, block_ref))
 }
 
-pub(in crate::serve::grpc) fn tip_event_to_response<L: LedgerContext>(
+pub(crate) fn tip_event_to_response<L: LedgerContext>(
     ledger: &L,
     event: &TipEvent,
     mask: BlockMask,

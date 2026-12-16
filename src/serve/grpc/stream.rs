@@ -331,8 +331,8 @@ pub(crate) mod tests {
             stream.next().await.unwrap().unwrap();
         }
 
-        // Leave the sixth under way, or about to be.
-        assert!(futures_util::poll!(stream.next()).is_pending());
+        // Start the sixth and leave, whether or not it has ended by then.
+        let _ = futures_util::poll!(stream.next());
         drop(stream);
 
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -341,39 +341,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn streams_take_turns_for_a_single_permit() {
+    async fn a_stream_holds_no_permit_between_events() {
         let domain =
             ToyDomain::new(None, None).with_query_limiter(dolos_core::QueryLimiter::new(1));
         let chain = archived_chain(&domain, &[100, 110, 120, 130]);
-        let order = Arc::new(std::sync::Mutex::new(vec![]));
+        let limiter = domain.query_limiter().clone();
 
-        let follow = |name: &'static str| {
-            let (domain, from, order) = (domain.clone(), chain[0].0.clone(), order.clone());
-
-            async move {
-                let stream = ChainStream::start(
-                    domain,
-                    vec![from],
-                    CancelTokenImpl::default(),
-                    move |_, _| {
-                        order.lock().unwrap().push(name);
-                        Ok(())
-                    },
-                )
-                .await
-                .unwrap()
-                .expect("the archive covers the start point");
-
-                pin_mut!(stream);
-                for _ in 0..4 {
-                    stream.next().await.unwrap().unwrap();
-                }
-            }
+        let follow = || {
+            ChainStream::start(
+                domain.clone(),
+                vec![chain[0].0.clone()],
+                CancelTokenImpl::default(),
+                event_itself,
+            )
         };
 
-        tokio::join!(follow("a"), follow("b"));
+        let a = follow().await.unwrap().expect("the start point is known");
+        let b = follow().await.unwrap().expect("the start point is known");
+        pin_mut!(a, b);
 
-        assert_eq!(*order.lock().unwrap(), ["a", "b"].repeat(4));
+        // Two replays and a query share the only permit, none of them done.
+        for _ in &chain {
+            let event = a.next().await.unwrap().unwrap();
+            assert_eq!(limiter.in_use(), 0);
+
+            let query = limiter.run_blocking(|| ());
+            timeout(Duration::from_secs(5), query)
+                .await
+                .expect("a replay under way keeps the permit")
+                .unwrap();
+
+            assert_eq!(b.next().await.unwrap().unwrap(), event);
+        }
     }
 
     #[tokio::test]

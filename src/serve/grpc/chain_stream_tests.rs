@@ -126,7 +126,7 @@ macro_rules! chain_stream_tests {
 
             use super::super::$schema::{
                 sync::{tip_event_to_response, SyncServiceImpl},
-                watch::{apply_predicate, EventResponses, WatchServiceImpl},
+                watch::{apply_predicate, event_actions, WatchServiceImpl},
             };
             use super::*;
             use crate::serve::CancelTokenImpl;
@@ -506,9 +506,12 @@ macro_rules! chain_stream_tests {
 
                 let watch = |predicate: Option<TxPredicate>, matches: usize| {
                     ledger.cost_of(|| {
-                        let responses =
-                            EventResponses::of(&ledger, &event, predicate.as_ref()).unwrap();
-                        assert_eq!(responses.into_responses().count(), matches.max(1));
+                        let (actions, block) =
+                            event_actions(&ledger, &event, predicate.as_ref()).unwrap();
+                        assert_eq!(
+                            (actions.len(), block.is_some()),
+                            (matches.max(1), matches > 0)
+                        );
                     })
                 };
 
