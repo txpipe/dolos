@@ -1567,6 +1567,7 @@ dependencies = [
  "serial_test",
  "stats_alloc",
  "stelae",
+ "stelae-anchors",
  "stelae-blocks",
  "stelae-driver",
  "tar",
@@ -1798,6 +1799,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stelae",
+ "stelae-anchors",
  "stelae-blocks",
  "stelae-driver",
  "tempfile",
@@ -5765,8 +5767,8 @@ checksum = "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec"
 
 [[package]]
 name = "stelae"
-version = "0.6.0"
-source = "git+https://github.com/txpipe/stelae?rev=b2735ed829cbafdc57273a42871510aa564b00b3#b2735ed829cbafdc57273a42871510aa564b00b3"
+version = "0.9.1"
+source = "git+https://github.com/txpipe/stelae?rev=a276c9fe2951f68bb53e6ac536e64b88d577741e#a276c9fe2951f68bb53e6ac536e64b88d577741e"
 dependencies = [
  "bytes",
  "futures-util",
@@ -5787,9 +5789,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "stelae-anchors"
+version = "0.9.1"
+source = "git+https://github.com/txpipe/stelae?rev=a276c9fe2951f68bb53e6ac536e64b88d577741e#a276c9fe2951f68bb53e6ac536e64b88d577741e"
+dependencies = [
+ "blake2 0.11.0",
+ "hex",
+ "minicbor 0.26.4",
+ "serde_json",
+ "sha2 0.10.9",
+ "stelae",
+ "stelae-driver",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "stelae-blocks"
-version = "0.6.0"
-source = "git+https://github.com/txpipe/stelae?rev=b2735ed829cbafdc57273a42871510aa564b00b3#b2735ed829cbafdc57273a42871510aa564b00b3"
+version = "0.9.1"
+source = "git+https://github.com/txpipe/stelae?rev=a276c9fe2951f68bb53e6ac536e64b88d577741e#a276c9fe2951f68bb53e6ac536e64b88d577741e"
 dependencies = [
  "minicbor 0.26.4",
  "serde_json",
@@ -5800,8 +5817,8 @@ dependencies = [
 
 [[package]]
 name = "stelae-driver"
-version = "0.6.0"
-source = "git+https://github.com/txpipe/stelae?rev=b2735ed829cbafdc57273a42871510aa564b00b3#b2735ed829cbafdc57273a42871510aa564b00b3"
+version = "0.9.1"
+source = "git+https://github.com/txpipe/stelae?rev=a276c9fe2951f68bb53e6ac536e64b88d577741e#a276c9fe2951f68bb53e6ac536e64b88d577741e"
 dependencies = [
  "fs4",
  "serde",

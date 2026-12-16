@@ -144,9 +144,10 @@ http-body-util = "0.1"
 # `tests/stelae_restore.rs` pairs a Dolos snapshot with a blocks repository
 # through `crates/snapshot/tests/paired`. These repeat dolos-snapshot's stelae pin
 # (crates/snapshot/Cargo.toml) and move with it.
-stelae = { git = "https://github.com/txpipe/stelae", rev = "b2735ed829cbafdc57273a42871510aa564b00b3" }
-stelae-driver = { git = "https://github.com/txpipe/stelae", rev = "b2735ed829cbafdc57273a42871510aa564b00b3" }
-stelae-blocks = { git = "https://github.com/txpipe/stelae", rev = "b2735ed829cbafdc57273a42871510aa564b00b3" }
+stelae = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e" }
+stelae-driver = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e" }
+stelae-blocks = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e" }
+stelae-anchors = { git = "https://github.com/txpipe/stelae", rev = "a276c9fe2951f68bb53e6ac536e64b88d577741e" }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.30.1", features = ["signal", "resource"] }
