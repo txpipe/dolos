@@ -65,21 +65,23 @@ pub(super) fn archive_chain<B: ToyStores>(domain: &ToyDomain<B>, blocks: &[RawBl
 
 const BLOCKS: usize = 3000;
 const TXS: usize = 4;
+const DUMP_BLOCKS: usize = 101;
+const DUMP_TXS: usize = 30;
 
-/// The longest a timer or a unary call may take while a stream is drained.
+/// The longest a timer or a unary call may take while work runs.
 const BOUND: Duration = Duration::from_millis(250);
 
-/// Drain `count` items of `stream` in a tight loop on the runtime's one worker,
-/// and require a 10 ms timer and `call` to keep answering meanwhile.
-async fn answers_while_draining<S, T, F, Fut>(stream: S, count: usize, call: F)
+/// Run `work` on the runtime's one worker while requiring a 10 ms timer and
+/// `call` to keep answering meanwhile.
+async fn answers_while<W, R, F, Fut>(work: W, min_samples: usize, call: F) -> R
 where
-    S: Stream<Item = Result<T, tonic::Status>> + Send + Unpin + 'static,
-    T: Send + 'static,
+    W: Future<Output = R> + Send + 'static,
+    R: Send + 'static,
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
     let (started, probing) = tokio::sync::oneshot::channel();
-    let (drained, mut done) = tokio::sync::oneshot::channel();
+    let (finished, mut done) = tokio::sync::oneshot::channel();
 
     let probe = tokio::spawn(async move {
         let mut started = Some(started);
@@ -107,25 +109,49 @@ where
         (samples, worst)
     });
 
-    let drain = tokio::spawn(async move {
+    let run = tokio::spawn(async move {
         probing.await.unwrap();
-
-        let mut stream = stream.take(count);
-        let mut seen = 0;
-        while let Some(item) = stream.next().await {
-            item.unwrap();
-            seen += 1;
-        }
-
-        drained.send(()).unwrap();
-        seen
+        let output = work.await;
+        finished.send(()).unwrap();
+        output
     });
 
-    assert_eq!(drain.await.unwrap(), count);
+    let output = run.await.unwrap();
 
     let (samples, worst) = probe.await.unwrap();
     assert!(worst < BOUND, "an answer took {worst:?}");
-    assert!(samples > 10, "only {samples} samples over the whole drain");
+    assert!(
+        samples >= min_samples,
+        "only {samples} samples while work ran (expected at least {min_samples})"
+    );
+    output
+}
+
+/// Drain `count` items of `stream` in a tight loop on the runtime's one worker,
+/// and require a 10 ms timer and `call` to keep answering meanwhile.
+async fn answers_while_draining<S, T, F, Fut>(stream: S, count: usize, call: F)
+where
+    S: Stream<Item = Result<T, tonic::Status>> + Send + Unpin + 'static,
+    T: Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let seen = answers_while(
+        async move {
+            let mut stream = stream.take(count);
+            let mut seen = 0;
+            while let Some(item) = stream.next().await {
+                item.unwrap();
+                seen += 1;
+            }
+            seen
+        },
+        11,
+        call,
+    )
+    .await;
+
+    assert_eq!(seen, count);
 }
 
 macro_rules! fairness_tests {
@@ -234,6 +260,35 @@ macro_rules! fairness_tests {
 
                 // The intersection, then every block after it.
                 answers_while_draining(stream, BLOCKS, read_tip(&domain)).await;
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+            async fn a_100_block_dump_history() {
+                let domain = ToyDomain::new(None, None);
+                let blocks = spending_chain(DUMP_BLOCKS, DUMP_TXS);
+                archive_chain(&domain, &blocks);
+
+                let service = SyncServiceImpl::new(domain.clone(), CancelTokenImpl::default());
+
+                let response = answers_while(
+                    async move {
+                        service
+                            .dump_history(Request::new(DumpHistoryRequest {
+                                start_token: None,
+                                max_items: 100,
+                                field_mask: None,
+                            }))
+                            .await
+                            .unwrap()
+                            .into_inner()
+                    },
+                    5,
+                    read_tip(&domain),
+                )
+                .await;
+
+                assert_eq!(response.block.len(), 100);
+                assert!(response.next_token.is_some());
             }
 
             fn sync_ref(

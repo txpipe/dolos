@@ -10,8 +10,9 @@ use std::{
 use dolos_core::{
     builtin::{MemoryArchiveStore, MemoryStateStore},
     ArchiveError, ArchiveIndexDelta, ArchiveStore, ArchiveWriter, BlockBody, BlockSlot, ChainPoint,
-    Domain, DomainError, IndexRecord, LogEntry, LogKey, LogValue, Namespace, RawBlock, StateError,
-    StateStore, StateWriter, TagDimension, TagEntry, TipEvent, UtxoIndexDelta, WalError, WalStore,
+    Domain, DomainError, EraCbor, IndexRecord, LogEntry, LogKey, LogValue, Namespace, RawBlock,
+    StateError, StateStore, StateWriter, TagDimension, TagEntry, TipEvent, TxoRef, UtxoIndexDelta,
+    WalError, WalStore,
 };
 
 use crate::toy_domain::{Mempool, TipSubscription, ToyDomain};
@@ -990,5 +991,29 @@ impl Domain for FaultyToyDomain {
 
     fn notify_tip(&self, tip: TipEvent) {
         self.inner.notify_tip(tip)
+    }
+}
+
+impl pallas::interop::utxorpc::LedgerContext for FaultyToyDomain {
+    fn get_utxos(
+        &self,
+        refs: &[pallas::interop::utxorpc::TxoRef],
+    ) -> Option<pallas::interop::utxorpc::UtxoMap> {
+        let refs: Vec<TxoRef> = refs.iter().map(|x| (*x).into()).collect();
+        let utxos = dolos_cardano::utxoset::resolve_utxos(self, &refs)?;
+
+        Some(
+            utxos
+                .into_iter()
+                .map(|(k, EraCbor(era, cbor))| {
+                    let era = era.try_into().expect("era out of range");
+                    (k.into(), (era, cbor))
+                })
+                .collect(),
+        )
+    }
+
+    fn get_slot_timestamp(&self, slot: u64) -> Option<u64> {
+        dolos_cardano::eras::slot_timestamp(self, slot)
     }
 }
