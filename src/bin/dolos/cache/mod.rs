@@ -84,7 +84,7 @@ pub struct WarmArgs {
     #[arg(long)]
     scan: bool,
 
-    /// override the outside archive source (`oci://HOST/PATH`, `file://DIR`, or a directory path)
+    /// override the anchors repository itself (not a network root): `oci://HOST/PATH`, `file://DIR`, or a directory path
     #[arg(long, value_name = "SOURCE")]
     source: Option<AnchorsOrigin>,
 
@@ -145,11 +145,7 @@ pub async fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
                 (None, false) => Source::Scan,
             };
 
-            let outside = OutsideSource {
-                origin: x.source.clone(),
-                insecure: x.insecure,
-                credentials: x.credentials.clone(),
-            };
+            let outside = OutsideSource::new(x.source.clone(), x.insecure, x.credentials.clone());
 
             let warmed = warm_from(&domain, &namespaces, &x.namespace, &source, &outside).await?;
             print_warmed(&warmed)
@@ -2087,7 +2083,8 @@ mod anchors_tests {
         },
     };
     use stelae::{
-        dir::SnapshotDir, inscription::Inscription, RecordSink as _, SnapshotWriter as _,
+        dir::SnapshotDir, inscription::Inscription, RecordSink as _, SnapshotReader as _,
+        SnapshotWriter as _,
     };
     use stelae_anchors::{
         body_hash, compression, parameters, position, record, seal, shard_of, AnchorRecord,
@@ -2352,15 +2349,18 @@ mod anchors_tests {
         .await;
         assert_eq!(prop_json["json_metadata"]["body"]["title"], "Test Proposal");
 
-        // Delete the source layout: a second run finds every candidate current
-        // and opens no source.
+        // Delete the source layout and pass an `opened` probe: a second run
+        // finds every candidate current and never opens the source.
         std::fs::remove_dir_all(&repo_dir).unwrap();
         for ns in [
             POOL_OFFCHAIN.name,
             DREP_OFFCHAIN.name,
             PROPOSAL_OFFCHAIN.name,
         ] {
-            let again = warm_from(&domain, &namespaces, ns, &Source::Scan, &outside)
+            let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut probe = OutsideSource::dir(&repo_dir);
+            probe.test_opts.opened = Some(opened.clone());
+            let again = warm_from(&domain, &namespaces, ns, &Source::Scan, &probe)
                 .await
                 .unwrap();
             assert_eq!(
@@ -2369,6 +2369,10 @@ mod anchors_tests {
                 "{ns}: {again:?}"
             );
             assert!(again.failed.is_empty(), "{ns}: {:?}", again.failed);
+            assert!(
+                !opened.load(std::sync::atomic::Ordering::Acquire),
+                "{ns}: second run opened its source"
+            );
         }
     }
 
@@ -2982,6 +2986,10 @@ mod anchors_tests {
 
     #[tokio::test]
     async fn warm_on_network_without_anchors_repository_exits_zero() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+
         let dir = tempfile::tempdir().unwrap();
 
         // 1. Custom network (devnet magic) with no default anchors repository.
@@ -3016,11 +3024,41 @@ mod anchors_tests {
         assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
         print_warmed(&warmed).unwrap();
 
-        // 2. Empty OCI layout with no `latest` tag (`is_absent()`) also exits 0.
+        // 2. Default official address whose repository is not published yet (404
+        //    NAME_UNKNOWN) exits 0.
         let preview = preview_domain(&dir.path().join("preview-cache"), false);
         let namespaces = register(&preview).unwrap();
         seed_pool(&preview, 0x02, [0xbb; 32], "https://preview.invalid");
 
+        let server = stub_registry(
+            "404 Not Found",
+            r#"{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known"}]}"#,
+        );
+        let mut default_addr = OutsideSource {
+            origin: Some(
+                format!("oci://{}/cardano/preview/anchors", server.addr)
+                    .parse()
+                    .unwrap(),
+            ),
+            insecure: true,
+            ..OutsideSource::default()
+        };
+        default_addr.test_opts.treat_origin_as_default = true;
+        let warmed = warm_from(
+            &preview,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &default_addr,
+        )
+        .await
+        .unwrap();
+        drop(server);
+        assert!(warmed.no_repository.is_some(), "{warmed:?}");
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        print_warmed(&warmed).unwrap();
+
+        // 3. An explicit `--source` directory holding no snapshot fails non-zero.
         let empty_repo = dir.path().join("empty-anchors");
         SnapshotDir::create(&empty_repo).unwrap();
 
@@ -3033,15 +3071,27 @@ mod anchors_tests {
         )
         .await
         .unwrap();
-        assert!(warmed.no_repository.is_some(), "{warmed:?}");
-        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
-        print_warmed(&warmed).unwrap();
+        assert!(warmed.no_repository.is_none(), "{warmed:?}");
+        assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
+        assert!(print_warmed(&warmed).is_err());
     }
 
     struct StubRegistry {
         addr: std::net::SocketAddr,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        blob_gets: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
         handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StubRegistry {
+        fn connections(&self) -> usize {
+            self.connections.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn blob_gets(&self) -> std::collections::HashMap<String, usize> {
+            self.blob_gets.lock().unwrap().clone()
+        }
     }
 
     impl Drop for StubRegistry {
@@ -3054,34 +3104,84 @@ mod anchors_tests {
         }
     }
 
-    /// Minimal HTTP stub that answers every request with `status` and `body`,
-    /// proving the OCI registry worker opens, classifies absence vs error, and
-    /// shuts down cleanly from inside a Tokio runtime.
-    fn stub_registry(status: &'static str, body: &'static str) -> StubRegistry {
-        use std::io::{Read as _, Write as _};
+    #[derive(Clone)]
+    enum BlobFault {
+        None,
+        FailLayerBlobs503 { config_digest: String },
+        CorruptBlob { target_digest: String },
+    }
 
+    fn read_http_request_line(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        use std::io::Read as _;
+
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16_384 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let text = std::str::from_utf8(&buf).ok()?;
+        let line = text.lines().next()?;
+        let mut parts = line.split_whitespace();
+        Some((parts.next()?.to_owned(), parts.next()?.to_owned()))
+    }
+
+    fn write_http_response(
+        stream: &mut std::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        extra_headers: &str,
+        body: &[u8],
+        send_body: bool,
+    ) {
+        use std::io::Write as _;
+
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).ok();
+        if send_body {
+            stream.write_all(body).ok();
+        }
+        stream.flush().ok();
+    }
+
+    /// Minimal HTTP stub that answers every request with `status` and `body`.
+    fn stub_registry(status: &'static str, body: &'static str) -> StubRegistry {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_flag = connections.clone();
+        let blob_gets = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        conns_flag.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         stream.set_nonblocking(false).ok();
                         stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-                        let mut buf = [0u8; 4096];
-                        if stream.read(&mut buf).unwrap_or(0) == 0 {
+                        let Some((method, _)) = read_http_request_line(&mut stream) else {
                             continue;
-                        }
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
+                        };
+                        write_http_response(
+                            &mut stream,
+                            status,
+                            "application/json",
+                            "",
+                            body.as_bytes(),
+                            method != "HEAD",
                         );
-                        stream.write_all(resp.as_bytes()).ok();
-                        stream.flush().ok();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -3094,6 +3194,187 @@ mod anchors_tests {
         StubRegistry {
             addr,
             stop,
+            connections,
+            blob_gets,
+            handle: Some(handle),
+        }
+    }
+
+    /// OCI Distribution HTTP stub backed by an OCI image layout directory on
+    /// disk, counting connections and per-digest blob GETs, with optional fault
+    /// injection for layer blobs.
+    fn layout_stub_registry(layout_dir: &Path, fault: BlobFault) -> StubRegistry {
+        let root = layout_dir.to_path_buf();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conns_flag = connections.clone();
+        let blob_gets = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let blob_gets_ref = blob_gets.clone();
+
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        conns_flag.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        stream.set_nonblocking(false).ok();
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        let Some((method, path)) = read_http_request_line(&mut stream) else {
+                            continue;
+                        };
+                        let send_body = method != "HEAD";
+
+                        if path == "/v2/" || path == "/v2" {
+                            write_http_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/json",
+                                "Docker-Distribution-Api-Version: registry/2.0\r\n",
+                                b"{}",
+                                send_body,
+                            );
+                            continue;
+                        }
+
+                        if let Some((_, reference)) = path.split_once("/manifests/") {
+                            let index: serde_json::Value = serde_json::from_slice(
+                                &std::fs::read(root.join("index.json")).unwrap(),
+                            )
+                            .unwrap();
+                            let found = index["manifests"].as_array().and_then(|list| {
+                                list.iter().find(|entry| {
+                                    entry["digest"].as_str() == Some(reference)
+                                        || entry["annotations"]["org.opencontainers.image.ref.name"]
+                                            .as_str()
+                                            == Some(reference)
+                                })
+                            });
+                            let Some(entry) = found else {
+                                write_http_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "application/json",
+                                    "",
+                                    br#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#,
+                                    send_body,
+                                );
+                                continue;
+                            };
+                            let digest = entry["digest"].as_str().unwrap();
+                            let hex_part = digest.strip_prefix("sha256:").unwrap();
+                            let bytes =
+                                std::fs::read(root.join("blobs/sha256").join(hex_part)).unwrap();
+                            let mt = entry["mediaType"]
+                                .as_str()
+                                .unwrap_or("application/vnd.oci.image.manifest.v1+json");
+                            write_http_response(
+                                &mut stream,
+                                "200 OK",
+                                mt,
+                                &format!("Docker-Content-Digest: {digest}\r\n"),
+                                &bytes,
+                                send_body,
+                            );
+                            continue;
+                        }
+
+                        if let Some((_, digest)) = path.split_once("/blobs/") {
+                            if method == "GET" {
+                                *blob_gets_ref
+                                    .lock()
+                                    .unwrap()
+                                    .entry(digest.to_owned())
+                                    .or_insert(0) += 1;
+                            }
+                            match &fault {
+                                BlobFault::FailLayerBlobs503 { config_digest }
+                                    if digest != config_digest =>
+                                {
+                                    write_http_response(
+                                        &mut stream,
+                                        "503 Service Unavailable",
+                                        "application/json",
+                                        "",
+                                        br#"{"errors":[{"code":"UNAVAILABLE","message":"service unavailable"}]}"#,
+                                        send_body,
+                                    );
+                                    continue;
+                                }
+                                BlobFault::CorruptBlob { target_digest }
+                                    if digest == target_digest =>
+                                {
+                                    write_http_response(
+                                        &mut stream,
+                                        "200 OK",
+                                        "application/octet-stream",
+                                        &format!("Docker-Content-Digest: {digest}\r\n"),
+                                        b"corrupted-blob-bytes",
+                                        send_body,
+                                    );
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            let Some(hex_part) = digest.strip_prefix("sha256:") else {
+                                write_http_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "application/json",
+                                    "",
+                                    br#"{"errors":[{"code":"BLOB_UNKNOWN","message":"blob unknown"}]}"#,
+                                    send_body,
+                                );
+                                continue;
+                            };
+                            match std::fs::read(root.join("blobs/sha256").join(hex_part)) {
+                                Ok(bytes) => write_http_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    "application/octet-stream",
+                                    &format!("Docker-Content-Digest: {digest}\r\n"),
+                                    &bytes,
+                                    send_body,
+                                ),
+                                Err(_) => write_http_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "application/json",
+                                    "",
+                                    br#"{"errors":[{"code":"BLOB_UNKNOWN","message":"blob unknown"}]}"#,
+                                    send_body,
+                                ),
+                            }
+                            continue;
+                        }
+
+                        write_http_response(
+                            &mut stream,
+                            "404 Not Found",
+                            "application/json",
+                            "",
+                            br#"{"errors":[{"code":"NAME_UNKNOWN","message":"not found"}]}"#,
+                            send_body,
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        StubRegistry {
+            addr,
+            stop,
+            connections,
+            blob_gets,
             handle: Some(handle),
         }
     }
@@ -3109,7 +3390,7 @@ mod anchors_tests {
         let namespaces = register(&domain).unwrap();
         seed_pool(&domain, 0x01, [0xaa; 32], "https://pool.invalid");
 
-        // 1. 404 NAME_UNKNOWN -> treated as absent repository, exits 0.
+        // 1. Explicit `--source oci://...` returning 404 NAME_UNKNOWN fails non-zero.
         let server = stub_registry(
             "404 Not Found",
             r#"{"errors":[{"code":"NAME_UNKNOWN","message":"repository name not known"}]}"#,
@@ -3121,35 +3402,7 @@ mod anchors_tests {
                     .unwrap(),
             ),
             insecure: true,
-            credentials: CredentialArgs::default(),
-        };
-        let warmed = warm_from(
-            &domain,
-            &namespaces,
-            POOL_OFFCHAIN.name,
-            &Source::Scan,
-            &outside,
-        )
-        .await
-        .unwrap();
-        drop(server);
-        assert!(warmed.no_repository.is_some(), "{warmed:?}");
-        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
-        print_warmed(&warmed).unwrap();
-
-        // 2. 401 Unauthorized -> non-absent registry error, fails non-zero.
-        let server = stub_registry(
-            "401 Unauthorized",
-            r#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#,
-        );
-        let outside = OutsideSource {
-            origin: Some(
-                format!("oci://{}/cardano/preview/anchors", server.addr)
-                    .parse()
-                    .unwrap(),
-            ),
-            insecure: true,
-            credentials: CredentialArgs::default(),
+            ..OutsideSource::default()
         };
         let warmed = warm_from(
             &domain,
@@ -3163,6 +3416,536 @@ mod anchors_tests {
         drop(server);
         assert!(warmed.no_repository.is_none(), "{warmed:?}");
         assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
+        assert!(
+            warmed.failed[0].1.contains("holds no anchors snapshot"),
+            "{:?}",
+            warmed.failed
+        );
         assert!(print_warmed(&warmed).is_err());
+
+        // 2. 401 Unauthorized -> non-absent registry error, fails non-zero.
+        let server = stub_registry(
+            "401 Unauthorized",
+            r#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#,
+        );
+        let outside = OutsideSource {
+            origin: Some(
+                format!("oci://{}/cardano/preview/anchors", server.addr)
+                    .parse()
+                    .unwrap(),
+            ),
+            insecure: true,
+            ..OutsideSource::default()
+        };
+        let warmed = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &outside,
+        )
+        .await
+        .unwrap();
+        drop(server);
+        assert!(warmed.no_repository.is_none(), "{warmed:?}");
+        assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
+        assert!(
+            warmed.failed[0]
+                .1
+                .contains("pulling latest anchors snapshot"),
+            "{:?}",
+            warmed.failed
+        );
+        assert!(print_warmed(&warmed).is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_oci_worker_reads_two_shards_fetches_each_layer_once_and_second_run_opens_no_source(
+    ) {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+
+        let dir = tempfile::tempdir().unwrap();
+        let domain = preview_domain(&dir.path().join("cache"), false);
+        let namespaces = register(&domain).unwrap();
+
+        let shard_a = 0x10u8;
+        let shard_b = 0x20u8;
+
+        let (a1_hash, a1_body) = body_in_shard(shard_a, |n| {
+            format!(r#"{{"name":"A1 {n}","ticker":"A1"}}"#).into_bytes()
+        });
+        let (a2_hash, a2_body) = body_in_shard(shard_a, |n| {
+            format!(r#"{{"name":"A2 {n}","ticker":"A2"}}"#).into_bytes()
+        });
+        assert_ne!(a1_hash, a2_hash);
+        let (b1_hash, b1_body) = body_in_shard(shard_b, |n| {
+            format!(r#"{{"name":"B1 {n}","ticker":"B1"}}"#).into_bytes()
+        });
+        let (b2_hash, b2_body) = body_in_shard(shard_b, |n| {
+            format!(r#"{{"name":"B2 {n}","ticker":"B2"}}"#).into_bytes()
+        });
+        assert_ne!(b1_hash, b2_hash);
+
+        seed_pool(&domain, 0x01, a1_hash, "https://a1.invalid");
+        seed_pool(&domain, 0x02, a2_hash, "https://a2.invalid");
+        seed_pool(&domain, 0x03, b1_hash, "https://b1.invalid");
+        seed_pool(&domain, 0x04, b2_hash, "https://b2.invalid");
+
+        let mut expected = Expected::default();
+        expected.pools.extend([a1_hash, a2_hash, b1_hash, b2_hash]);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, a1_hash, a1_body.clone());
+        bodies.insert(Kind::Pool, a2_hash, a2_body.clone());
+        bodies.insert(Kind::Pool, b1_hash, b1_body.clone());
+        bodies.insert(Kind::Pool, b2_hash, b2_body.clone());
+
+        let repo_dir = dir.path().join("anchors");
+        let repo = SnapshotDir::create(&repo_dir).unwrap();
+        let sealed = seal(&repo, PREVIEW_MAGIC, 1, None, &expected, &bodies).unwrap();
+        let config_digest = sealed.digest.to_string();
+
+        let server = layout_stub_registry(&repo_dir, BlobFault::None);
+        let outside = OutsideSource {
+            origin: Some(
+                format!("oci://{}/cardano/preview/anchors", server.addr)
+                    .parse()
+                    .unwrap(),
+            ),
+            insecure: true,
+            ..OutsideSource::default()
+        };
+
+        let pace = Pace {
+            parallel: 1,
+            ..Pace::default()
+        };
+        let warmed = warm_paced_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &outside,
+            pace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (warmed.keys, warmed.kept, warmed.current),
+            (4, 4, 0),
+            "{warmed:?}"
+        );
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        print_warmed(&warmed).unwrap();
+
+        let gets = server.blob_gets();
+        let layer_gets: Vec<(&String, &usize)> = gets
+            .iter()
+            .filter(|(digest, _)| *digest != &config_digest)
+            .collect();
+        assert_eq!(
+            layer_gets.len(),
+            2,
+            "expected 2 distinct shard blobs: {gets:?}"
+        );
+        for (digest, count) in layer_gets {
+            assert_eq!(
+                *count, 1,
+                "shard blob {digest} fetched more than once in one run: {gets:?}"
+            );
+        }
+
+        let disk = domain.cache().disk();
+        for (hash, body) in [
+            (a1_hash, a1_body),
+            (a2_hash, a2_body),
+            (b1_hash, b1_body),
+            (b2_hash, b2_body),
+        ] {
+            let stored = disk.get(POOL_OFFCHAIN.name, &hash).unwrap().unwrap();
+            assert_eq!(stored.value.as_ref(), body.as_slice());
+        }
+
+        // Second run against the live registry must open zero connections.
+        let conns_before = server.connections();
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut second_outside = outside.clone();
+        second_outside.test_opts.opened = Some(opened.clone());
+        let again = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &second_outside,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (again.keys, again.kept, again.current),
+            (4, 0, 4),
+            "{again:?}"
+        );
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert_eq!(
+            server.connections(),
+            conns_before,
+            "second run opened a network connection"
+        );
+        assert!(!opened.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn warm_oci_short_circuits_on_transport_failure_but_keeps_content_refusals_per_layer() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+
+        let dir = tempfile::tempdir().unwrap();
+        let shard_a = 0x10u8;
+        let shard_b = 0x20u8;
+
+        let (a_hash, a_body) = body_in_shard(shard_a, |n| {
+            format!(r#"{{"name":"A {n}","ticker":"A"}}"#).into_bytes()
+        });
+        let (b_hash, b_body) = body_in_shard(shard_b, |n| {
+            format!(r#"{{"name":"B {n}","ticker":"B"}}"#).into_bytes()
+        });
+
+        let mut expected = Expected::default();
+        expected.pools.extend([a_hash, b_hash]);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, a_hash, a_body);
+        bodies.insert(Kind::Pool, b_hash, b_body);
+
+        let repo_dir = dir.path().join("anchors");
+        let repo = SnapshotDir::create(&repo_dir).unwrap();
+        let sealed = seal(&repo, PREVIEW_MAGIC, 1, None, &expected, &bodies).unwrap();
+        let config_digest = sealed.digest.to_string();
+
+        // 1. 503 on every layer blob: after the first shard exhausts retries (2
+        //    attempts), the second shard fails immediately with 0 blob GETs.
+        let domain = preview_domain(&dir.path().join("cache-503"), false);
+        let namespaces = register(&domain).unwrap();
+        seed_pool(&domain, 0x01, a_hash, "https://a.invalid");
+        seed_pool(&domain, 0x02, b_hash, "https://b.invalid");
+
+        let server = layout_stub_registry(
+            &repo_dir,
+            BlobFault::FailLayerBlobs503 {
+                config_digest: config_digest.clone(),
+            },
+        );
+        let mut outside = OutsideSource {
+            origin: Some(
+                format!("oci://{}/cardano/preview/anchors", server.addr)
+                    .parse()
+                    .unwrap(),
+            ),
+            insecure: true,
+            ..OutsideSource::default()
+        };
+        outside.test_opts.fast_read_retries = true;
+
+        let warmed = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &outside,
+        )
+        .await
+        .unwrap();
+        let gets = server.blob_gets();
+        drop(server);
+
+        assert_eq!(
+            (warmed.keys, warmed.kept, warmed.failed.len()),
+            (2, 0, 2),
+            "{warmed:?}"
+        );
+        assert!(print_warmed(&warmed).is_err());
+        let layer_get_total: usize = gets
+            .iter()
+            .filter(|(d, _)| *d != &config_digest)
+            .map(|(_, c)| *c)
+            .sum();
+        assert_eq!(
+            layer_get_total, 2,
+            "second shard should short-circuit without retrying: {gets:?}"
+        );
+
+        // 2. Content refusal (digest mismatch on shard_a's blob) stays per-layer so
+        //    shard_b still succeeds and is stored.
+        let snap = repo.pull_latest(&AnchorsProfile).unwrap();
+        let blob_index = snap.blob_index().unwrap();
+        let shard_a_desc = sealed
+            .inscription
+            .tip
+            .iter()
+            .find(|d| d.scope.get("shard").and_then(|v| v.as_u64()) == Some(u64::from(shard_a)))
+            .unwrap();
+        let shard_a_blob = blob_index
+            .blob_for(&shard_a_desc.diff_id)
+            .unwrap()
+            .to_string();
+
+        let domain2 = preview_domain(&dir.path().join("cache-corrupt"), false);
+        let namespaces2 = register(&domain2).unwrap();
+        seed_pool(&domain2, 0x01, a_hash, "https://a.invalid");
+        seed_pool(&domain2, 0x02, b_hash, "https://b.invalid");
+
+        let server2 = layout_stub_registry(
+            &repo_dir,
+            BlobFault::CorruptBlob {
+                target_digest: shard_a_blob,
+            },
+        );
+        let mut outside2 = OutsideSource {
+            origin: Some(
+                format!("oci://{}/cardano/preview/anchors", server2.addr)
+                    .parse()
+                    .unwrap(),
+            ),
+            insecure: true,
+            ..OutsideSource::default()
+        };
+        outside2.test_opts.fast_read_retries = true;
+
+        let warmed2 = warm_from(
+            &domain2,
+            &namespaces2,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &outside2,
+        )
+        .await
+        .unwrap();
+        drop(server2);
+
+        assert_eq!(
+            (warmed2.keys, warmed2.kept, warmed2.failed.len()),
+            (2, 1, 1),
+            "{warmed2:?}"
+        );
+        assert!(print_warmed(&warmed2).is_err());
+        let disk2 = domain2.cache().disk();
+        assert!(disk2.get(POOL_OFFCHAIN.name, &b_hash).unwrap().is_some());
+        assert!(disk2.get(POOL_OFFCHAIN.name, &a_hash).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_refuses_swapped_shorter_layer_via_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = preview_domain(&dir.path().join("cache"), false);
+        let namespaces = register(&domain).unwrap();
+
+        let shard = 0x30u8;
+        let (h1, b1) = body_in_shard(shard, |n| {
+            format!(r#"{{"name":"First {n}","ticker":"F1"}}"#).into_bytes()
+        });
+        let (h2, b2) = body_in_shard(shard, |n| {
+            format!(r#"{{"name":"Second {n}","ticker":"F2"}}"#).into_bytes()
+        });
+        assert_ne!(h1, h2);
+
+        seed_pool(&domain, 0x01, h1, "https://first.invalid");
+        seed_pool(&domain, 0x02, h2, "https://second.invalid");
+
+        let mut expected = Expected::default();
+        expected.pools.extend([h1, h2]);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, h1, b1.clone());
+        bodies.insert(Kind::Pool, h2, b2);
+
+        let repo_dir = dir.path().join("anchors");
+        let repo = SnapshotDir::create(&repo_dir).unwrap();
+        let sealed = seal(&repo, PREVIEW_MAGIC, 1, None, &expected, &bodies).unwrap();
+        let snap = repo.pull_latest(&AnchorsProfile).unwrap();
+        let blob_index = snap.blob_index().unwrap();
+        let orig_blob = blob_index
+            .blob_for(&sealed.inscription.tip[0].diff_id)
+            .unwrap()
+            .to_string();
+        let orig_hex = orig_blob.strip_prefix("sha256:").unwrap();
+
+        // Build a completely valid 1-record layer for the same shard and swap
+        // its compressed blob in under the 2-record layer's blob path.
+        let mut short_expected = Expected::default();
+        short_expected.pools.insert(h1);
+        let mut short_bodies = Bodies::default();
+        short_bodies.insert(Kind::Pool, h1, b1);
+
+        let short_dir = dir.path().join("short");
+        let short_repo = SnapshotDir::create(&short_dir).unwrap();
+        let short_sealed = seal(
+            &short_repo,
+            PREVIEW_MAGIC,
+            1,
+            None,
+            &short_expected,
+            &short_bodies,
+        )
+        .unwrap();
+        let short_snap = short_repo.pull_latest(&AnchorsProfile).unwrap();
+        let short_blob = short_snap
+            .blob_index()
+            .unwrap()
+            .blob_for(&short_sealed.inscription.tip[0].diff_id)
+            .unwrap()
+            .to_string();
+        let short_hex = short_blob.strip_prefix("sha256:").unwrap();
+
+        std::fs::copy(
+            short_dir.join("blobs/sha256").join(short_hex),
+            repo_dir.join("blobs/sha256").join(orig_hex),
+        )
+        .unwrap();
+
+        let warmed = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &OutsideSource::dir(&repo_dir),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (warmed.keys, warmed.kept, warmed.failed.len()),
+            (2, 0, 2),
+            "{warmed:?}"
+        );
+        assert!(print_warmed(&warmed).is_err());
+        let disk = domain.cache().disk();
+        assert!(disk.get(POOL_OFFCHAIN.name, &h1).unwrap().is_none());
+        assert!(disk.get(POOL_OFFCHAIN.name, &h2).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_fails_on_missing_or_damaged_source_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = preview_domain(&dir.path().join("cache"), false);
+        let namespaces = register(&domain).unwrap();
+
+        let body = br#"{"name":"Pool","ticker":"PL"}"#.to_vec();
+        let hash = body_hash(&body);
+        seed_pool(&domain, 0x01, hash, "https://pool.invalid");
+
+        // 1. Missing directory.
+        let missing = dir.path().join("does-not-exist");
+        let warmed = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &OutsideSource::dir(&missing),
+        )
+        .await
+        .unwrap();
+        assert!(warmed.no_repository.is_none(), "{warmed:?}");
+        assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
+        assert!(print_warmed(&warmed).is_err());
+
+        // 2. Damaged manifest (`index.json`).
+        let mut expected = Expected::default();
+        expected.pools.insert(hash);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, hash, body);
+
+        let damaged_manifest = dir.path().join("damaged-manifest");
+        seal_repo(&damaged_manifest, PREVIEW_MAGIC, &expected, &bodies);
+        std::fs::write(damaged_manifest.join("index.json"), b"{not json").unwrap();
+
+        let warmed = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &OutsideSource::dir(&damaged_manifest),
+        )
+        .await
+        .unwrap();
+        assert!(warmed.no_repository.is_none(), "{warmed:?}");
+        assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
+        assert!(print_warmed(&warmed).is_err());
+
+        // 3. Damaged inscription blob.
+        let damaged_inscription = dir.path().join("damaged-inscription");
+        let repo = SnapshotDir::create(&damaged_inscription).unwrap();
+        let sealed = seal(&repo, PREVIEW_MAGIC, 1, None, &expected, &bodies).unwrap();
+        let insc_digest = sealed.digest.to_string();
+        let insc_hex = insc_digest.strip_prefix("sha256:").unwrap();
+        std::fs::write(
+            damaged_inscription.join("blobs/sha256").join(insc_hex),
+            b"{corrupt inscription",
+        )
+        .unwrap();
+
+        let warmed = warm_from(
+            &domain,
+            &namespaces,
+            POOL_OFFCHAIN.name,
+            &Source::Scan,
+            &OutsideSource::dir(&damaged_inscription),
+        )
+        .await
+        .unwrap();
+        assert!(warmed.no_repository.is_none(), "{warmed:?}");
+        assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
+        assert!(print_warmed(&warmed).is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_keeps_drep_and_proposal_bodies_over_pool_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = preview_domain(&dir.path().join("cache"), false);
+        let namespaces = register(&domain).unwrap();
+
+        let pad = "x".repeat(700);
+        let drep_body =
+            format!(r#"{{"@context":{{}},"body":{{"givenName":"Large DRep","bio":"{pad}"}}}}"#)
+                .into_bytes();
+        let prop_body = format!(
+            r#"{{"@context":{{}},"body":{{"title":"Large Proposal","abstract":"{pad}","motivation":"m","rationale":"r"}}}}"#
+        )
+        .into_bytes();
+        assert!(drep_body.len() > 512);
+        assert!(prop_body.len() > 512);
+
+        let drep_hash = body_hash(&drep_body);
+        let prop_hash = body_hash(&prop_body);
+
+        seed_drep(&domain, 0x22, drep_hash, "https://drep-large.invalid");
+        seed_proposal(&domain, 0x33, prop_hash, "https://prop-large.invalid");
+
+        let mut expected = Expected::default();
+        expected.dreps.insert(drep_hash);
+        expected.proposals.insert(prop_hash);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Drep, drep_hash, drep_body.clone());
+        bodies.insert(Kind::Proposal, prop_hash, prop_body.clone());
+
+        let repo_dir = dir.path().join("anchors");
+        seal_repo(&repo_dir, PREVIEW_MAGIC, &expected, &bodies);
+        let outside = OutsideSource::dir(&repo_dir);
+
+        for (ns, hash, body) in [
+            (DREP_OFFCHAIN.name, drep_hash, drep_body),
+            (PROPOSAL_OFFCHAIN.name, prop_hash, prop_body),
+        ] {
+            let warmed = warm_from(&domain, &namespaces, ns, &Source::Scan, &outside)
+                .await
+                .unwrap();
+            assert_eq!(
+                (warmed.keys, warmed.kept, warmed.over_limit),
+                (1, 1, 0),
+                "{ns}: {warmed:?}"
+            );
+            assert!(warmed.failed.is_empty(), "{ns}: {:?}", warmed.failed);
+            let stored = domain.cache().disk().get(ns, &hash).unwrap().unwrap();
+            assert_eq!(stored.value.as_ref(), body.as_slice());
+        }
     }
 }

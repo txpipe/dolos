@@ -3,9 +3,27 @@ builds a namespace's entries ahead of the reads that would miss them
 Usage: dolos cache warm [OPTIONS] --namespace <NAMESPACE> <--keys <KEYS>|--previous|--scan>
 
 Options:
-      --namespace <NAMESPACE>  the namespace to warm
-      --keys <KEYS>            a file of keys, one per line, in the namespace's text form
-      --previous               the keys the namespace held when it was last wiped
-      --scan                   the keys the namespace's use finds worth warming
-  -c, --config <CONFIG>        
-  -h, --help                   Print help
+      --namespace <NAMESPACE>
+          the namespace to warm
+      --keys <KEYS>
+          a file of keys, one per line, in the namespace's text form
+      --previous
+          the keys the namespace held when it was last wiped
+      --scan
+          the keys the namespace's use finds worth warming
+      --source <SOURCE>
+          override the anchors repository itself (not a network root): `oci://HOST/PATH`,
+          `file://DIR`, or a directory path
+      --insecure
+          talk to the registry over plaintext HTTP rather than HTTPS
+      --registry-user <USER>
+          the user to read the registry as; defaults to the published read-only user when the
+          repository is the configured network's official one. The password comes from
+          DOLOS_STELAE_PASSWORD or --registry-credentials-file [env: DOLOS_STELAE_USER=]
+      --registry-credentials-file <PATH>
+          a TOML file naming the registry secret as `password` or `token`; it takes the place of
+          DOLOS_STELAE_PASSWORD / DOLOS_STELAE_TOKEN
+  -c, --config <CONFIG>
+          
+  -h, --help
+          Print help

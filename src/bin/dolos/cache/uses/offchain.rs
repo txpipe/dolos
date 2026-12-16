@@ -34,7 +34,7 @@ use dolos_snapshot::{
     restore::profile_repository,
     stelae_anchors::{self, AnchorsProfile, Kind, ShardScope},
     transport::BlobIndex,
-    SnapshotReader,
+    SnapshotReader, StelaeError,
 };
 use miette::miette;
 use pallas::crypto::hash::Hasher;
@@ -43,9 +43,61 @@ use super::{AnchorsOrigin, Built, CacheUse, OutsideSource, Watermark};
 
 const ANCHORS_REPOSITORY: &str = "anchors";
 
+enum StoredRecord {
+    Body(Bytes),
+    OverLimit,
+}
+
+#[derive(Debug, Clone)]
+struct LayerError {
+    message: String,
+    transport_exhausted: bool,
+}
+
+impl LayerError {
+    fn from_anchors(label: &str, error: stelae_anchors::Error) -> Self {
+        let transport_exhausted = is_exhausted_transport(&error);
+        Self {
+            message: format!("{label}: {error}"),
+            transport_exhausted,
+        }
+    }
+
+    fn content(message: String) -> Self {
+        Self {
+            message,
+            transport_exhausted: false,
+        }
+    }
+
+    fn transport(message: String) -> Self {
+        Self {
+            message,
+            transport_exhausted: true,
+        }
+    }
+}
+
+fn is_exhausted_transport(error: &stelae_anchors::Error) -> bool {
+    match error {
+        stelae_anchors::Error::Stelae(err) => {
+            matches!(err, StelaeError::RetriesExhausted { .. }) && !err.is_blob_refusal()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TestSourceOpts {
+    pub(crate) treat_origin_as_default: bool,
+    pub(crate) fast_read_retries: bool,
+    pub(crate) opened: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
 type Descriptors = BTreeMap<(Kind, u8), LayerDescriptor>;
-type LayerRecords = HashMap<[u8; 32], Bytes>;
-type LayerSlot = Arc<OnceLock<Result<LayerRecords, String>>>;
+type LayerRecords = HashMap<[u8; 32], StoredRecord>;
+type LayerSlot = Arc<OnceLock<Result<LayerRecords, LayerError>>>;
 
 /// Kind-specific metadata for one of the three off-chain namespaces.
 pub trait OffchainKind: Send + Sync + 'static {
@@ -175,8 +227,9 @@ impl<D: Domain, K: OffchainKind> CacheUse<D> for Offchain<K> {
             .as_ref()
             .ok_or("off-chain namespace has no anchors source bound for this run")?;
 
-        let body = match source.lookup(K::STELAE_KIND, hash)? {
+        let body = match source.lookup(K::STELAE_KIND, K::ANCHOR_KIND, hash)? {
             Lookup::Body(body) => body,
+            Lookup::OverLimit => return Ok(Built::OverLimit),
             Lookup::NotInArchive => return Ok(Built::NotInArchive),
             Lookup::NoRepository(reason) => return Ok(Built::NoRepository(reason)),
         };
@@ -227,15 +280,18 @@ enum Target {
         insecure: bool,
         auth: Auth,
         scratch_dir: PathBuf,
+        explicit: bool,
     },
 }
 
 enum Lookup {
     Body(Bytes),
+    OverLimit,
     NotInArchive,
     NoRepository(String),
 }
 
+#[derive(Debug)]
 enum OpenErr {
     NoRepository(String),
     Failed(String),
@@ -262,6 +318,7 @@ struct Opened {
     network_magic: u64,
     descriptors: Descriptors,
     layers: Mutex<HashMap<(Kind, u8), LayerSlot>>,
+    transport_failure: OnceLock<String>,
 }
 
 enum Backend {
@@ -280,6 +337,8 @@ struct AnchorsSource {
     target: Target,
     network_magic: u64,
     state: OnceLock<OpenState>,
+    #[cfg(test)]
+    test_opts: TestSourceOpts,
 }
 
 impl AnchorsSource {
@@ -287,18 +346,25 @@ impl AnchorsSource {
         let genesis = domain.genesis();
         let network_magic = u64::from(genesis.network_magic());
         let known = KnownNetwork::by_magic(network_magic).filter(|n| n.is_genesis_of(&genesis));
-        let repo_target = |repository: Repository, network| -> miette::Result<Target> {
+        let repo_target = |repository: Repository, network, explicit| -> miette::Result<Target> {
             Ok(Target::Repo {
                 auth: outside.credentials.auth(&repository, network)?,
                 repository,
                 insecure: outside.insecure,
                 scratch_dir: scratch_dir(domain.storage_config(), None),
+                explicit,
             })
         };
 
         let target = match &outside.origin {
             Some(AnchorsOrigin::Dir(path)) => Target::Dir(path.clone()),
-            Some(AnchorsOrigin::Repo(repo)) => repo_target(repo.clone(), known)?,
+            Some(AnchorsOrigin::Repo(repo)) => {
+                #[cfg(test)]
+                let explicit = !outside.test_opts.treat_origin_as_default;
+                #[cfg(not(test))]
+                let explicit = true;
+                repo_target(repo.clone(), known, explicit)?
+            }
             None => match known.filter(|n| !n.stelae.registry.is_empty()) {
                 Some(network) => {
                     let root: Repository = network.stelae.registry.parse().map_err(|e| {
@@ -307,7 +373,7 @@ impl AnchorsSource {
                     let repo = profile_repository(&root, ANCHORS_REPOSITORY).map_err(|e| {
                         miette!("naming anchors repository for {}: {e}", network.name)
                     })?;
-                    repo_target(repo, Some(network))?
+                    repo_target(repo, Some(network), false)?
                 }
                 None => Target::None(format!(
                     "network magic {network_magic} has no default anchors repository"
@@ -319,10 +385,17 @@ impl AnchorsSource {
             target,
             network_magic,
             state: OnceLock::new(),
+            #[cfg(test)]
+            test_opts: outside.test_opts.clone(),
         })
     }
 
-    fn lookup(&self, kind: Kind, hash: [u8; 32]) -> Result<Lookup, String> {
+    fn lookup(
+        &self,
+        kind: Kind,
+        anchor_kind: AnchorKind,
+        hash: [u8; 32],
+    ) -> Result<Lookup, String> {
         let opened = match self.state.get_or_init(|| self.open()) {
             OpenState::NoRepository(reason) => return Ok(Lookup::NoRepository(reason.clone())),
             OpenState::Failed(error) => return Err(error.clone()),
@@ -342,15 +415,35 @@ impl AnchorsSource {
                 .clone()
         };
 
-        match slot.get_or_init(|| opened.load_layer(descriptor, kind, shard)) {
-            Ok(records) => Ok(records
-                .get(&hash)
-                .map_or(Lookup::NotInArchive, |body| Lookup::Body(body.clone()))),
-            Err(error) => Err(error.clone()),
+        let result = slot.get_or_init(|| {
+            if let Some(error) = opened.transport_failure.get() {
+                return Err(LayerError::transport(error.clone()));
+            }
+            let res = opened.load_layer(descriptor, kind, anchor_kind, shard);
+            if let Err(err) = &res {
+                if err.transport_exhausted {
+                    opened.transport_failure.get_or_init(|| err.message.clone());
+                }
+            }
+            res
+        });
+
+        match result {
+            Ok(records) => Ok(match records.get(&hash) {
+                Some(StoredRecord::Body(body)) => Lookup::Body(body.clone()),
+                Some(StoredRecord::OverLimit) => Lookup::OverLimit,
+                None => Lookup::NotInArchive,
+            }),
+            Err(error) => Err(error.message.clone()),
         }
     }
 
     fn open(&self) -> OpenState {
+        #[cfg(test)]
+        if let Some(flag) = &self.test_opts.opened {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+
         match &self.target {
             Target::None(reason) => OpenState::NoRepository(reason.clone()),
             Target::Dir(path) => open_dir(path, self.network_magic).into(),
@@ -359,12 +452,16 @@ impl AnchorsSource {
                 insecure,
                 auth,
                 scratch_dir,
+                explicit,
             } => OciWorker::open(
                 repository,
                 *insecure,
                 auth.clone(),
                 scratch_dir.clone(),
                 self.network_magic,
+                !*explicit,
+                #[cfg(test)]
+                self.test_opts.fast_read_retries,
             )
             .into(),
         }
@@ -376,8 +473,9 @@ impl Opened {
         &self,
         descriptor: &LayerDescriptor,
         kind: Kind,
+        anchor_kind: AnchorKind,
         shard: u8,
-    ) -> Result<LayerRecords, String> {
+    ) -> Result<LayerRecords, LayerError> {
         match &self.backend {
             Backend::Dir { snapshot, index } => read_verified_layer(
                 snapshot.as_ref(),
@@ -385,9 +483,10 @@ impl Opened {
                 descriptor,
                 self.network_magic,
                 kind,
+                anchor_kind,
                 shard,
             ),
-            Backend::Oci(worker) => worker.read_layer(descriptor.clone(), kind, shard),
+            Backend::Oci(worker) => worker.read_layer(descriptor.clone(), kind, anchor_kind, shard),
         }
     }
 }
@@ -398,7 +497,7 @@ fn open_dir(path: &Path, expected_magic: u64) -> Result<Opened, OpenErr> {
     })?;
     let snapshot = dir.pull_latest(&AnchorsProfile).map_err(|e| {
         if e.is_absent() {
-            OpenErr::NoRepository(format!("{} holds no anchors snapshot", path.display()))
+            OpenErr::Failed(format!("{} holds no anchors snapshot", path.display()))
         } else {
             OpenErr::Failed(format!(
                 "pulling latest anchors snapshot from {}: {e}",
@@ -416,6 +515,7 @@ fn open_dir(path: &Path, expected_magic: u64) -> Result<Opened, OpenErr> {
         network_magic: expected_magic,
         descriptors,
         layers: Mutex::default(),
+        transport_failure: OnceLock::new(),
     })
 }
 
@@ -475,21 +575,10 @@ fn parse_inscription(
         ));
     }
 
-    if let Some(schemas) = inscription
-        .parameters
-        .get("schemas")
-        .and_then(|v| v.as_object())
-    {
-        for kind in Kind::ALL {
-            if schemas.get(kind.as_str()).and_then(|v| v.as_u64()) == Some(0) {
-                return Err(format!(
-                    "anchors snapshot retired kind {kind} (schema revision 0)"
-                ));
-            }
-        }
-    }
+    let declared_present = read_declared_present(&inscription.parameters)?;
 
     let mut descriptors = BTreeMap::new();
+    let mut listed_present = [0u64; 3];
     for descriptor in &inscription.tip {
         let Ok(kind) = descriptor.kind.parse::<Kind>() else {
             continue;
@@ -503,6 +592,17 @@ fn parse_inscription(
         }
         let scope = ShardScope::read_descriptor(pos.network_magic, &descriptor.scope)
             .map_err(|e| format!("{kind}: {e}"))?;
+        if descriptor.records <= 1 {
+            return Err(format!(
+                "anchors snapshot layer {kind} shard {} declares {} record(s), expected at least 2",
+                scope.shard, descriptor.records
+            ));
+        }
+        let count = descriptor.records - 1;
+        let slot = &mut listed_present[kind as usize];
+        *slot = slot
+            .checked_add(count)
+            .ok_or_else(|| format!("anchors snapshot layer record count overflows for {kind}"))?;
         if descriptors
             .insert((kind, scope.shard), descriptor.clone())
             .is_some()
@@ -514,28 +614,137 @@ fn parse_inscription(
         }
     }
 
+    for kind in Kind::ALL {
+        let declared = declared_present[kind as usize];
+        let listed = listed_present[kind as usize];
+        if declared != listed {
+            return Err(format!(
+                "anchors snapshot parameters.coverage.{kind}.present is {declared}, \
+                 but tip layers declare {listed} anchor record(s)"
+            ));
+        }
+    }
+
     Ok(descriptors)
+}
+
+/// Validates `parameters.schemas` (integer revision >= 1 for each known kind)
+/// and `parameters.coverage` (`expected`, `present <= expected`, and 64-digit
+/// lowercase hex `expectedDigest` for each known kind), while allowing schema
+/// revisions above 1 and unknown optional kinds.
+fn read_declared_present(parameters: &serde_json::Value) -> Result<[u64; 3], String> {
+    let root = parameters
+        .as_object()
+        .ok_or_else(|| "anchors snapshot parameters is not an object".to_owned())?;
+
+    let schemas = root
+        .get("schemas")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            "anchors snapshot parameters.schemas is missing or not an object".to_owned()
+        })?;
+
+    for kind in Kind::ALL {
+        let Some(rev) = schemas.get(kind.as_str()) else {
+            return Err(format!(
+                "anchors snapshot parameters.schemas.{kind} is missing"
+            ));
+        };
+        match rev.as_u64() {
+            Some(0) => {
+                return Err(format!(
+                    "anchors snapshot retired kind {kind} (schema revision 0)"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "anchors snapshot parameters.schemas.{kind} is not a positive integer"
+                ));
+            }
+        }
+    }
+
+    let coverage = root
+        .get("coverage")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            "anchors snapshot parameters.coverage is missing or not an object".to_owned()
+        })?;
+
+    let mut present_counts = [0u64; 3];
+    for kind in Kind::ALL {
+        let entry = coverage
+            .get(kind.as_str())
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                format!("anchors snapshot parameters.coverage.{kind} is missing or not an object")
+            })?;
+        let expected = entry
+            .get("expected")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                format!(
+                    "anchors snapshot parameters.coverage.{kind}.expected is missing or not a u64"
+                )
+            })?;
+        let present = entry
+            .get("present")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                format!(
+                    "anchors snapshot parameters.coverage.{kind}.present is missing or not a u64"
+                )
+            })?;
+        if present > expected {
+            return Err(format!(
+                "anchors snapshot parameters.coverage.{kind}.present ({present}) exceeds expected ({expected})"
+            ));
+        }
+        let digest = entry
+            .get("expectedDigest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "anchors snapshot parameters.coverage.{kind}.expectedDigest is missing or not a string"
+                )
+            })?;
+        if digest.len() != 64
+            || digest
+                .bytes()
+                .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "anchors snapshot parameters.coverage.{kind}.expectedDigest must be 64 lowercase hex digits"
+            ));
+        }
+        present_counts[kind as usize] = present;
+    }
+
+    Ok(present_counts)
 }
 
 /// Reads and confirms an entire anchors layer before exposing any record.
 ///
 /// Checks header network against `expected_magic`, validates every record's
-/// hash, shard and ascending order through `stelae-anchors`, and confirms the
-/// layer's digest, size and record count via `AnchorsReader::finish`.
+/// hash, shard and ascending order through `stelae-anchors`, drops bodies over
+/// `anchor_kind`'s size limit on the fly, and confirms the layer's digest, size
+/// and record count via `AnchorsReader::finish`.
 fn read_verified_layer<S: SnapshotReader>(
     snapshot: &S,
     index: &BlobIndex,
     descriptor: &LayerDescriptor,
     expected_magic: u64,
     kind: Kind,
+    anchor_kind: AnchorKind,
     shard: u8,
-) -> Result<LayerRecords, String> {
+) -> Result<LayerRecords, LayerError> {
     let label = format!("{kind} shard {shard}");
     let mut reader = stelae_anchors::read_layer(snapshot, index, descriptor)
-        .map_err(|e| format!("{label}: {e}"))?;
+        .map_err(|e| LayerError::from_anchors(&label, e))?;
 
     if reader.scope().network_magic != expected_magic {
-        return Err(format!(
+        return Err(LayerError::content(format!(
             "{label}: {}",
             stelae_anchors::Error::NetworkMismatch {
                 kind,
@@ -543,24 +752,33 @@ fn read_verified_layer<S: SnapshotReader>(
                 expected: expected_magic,
                 found: reader.scope().network_magic,
             }
-        ));
+        )));
     }
 
+    let limit = anchor_kind.max_bytes();
     let mut records = HashMap::new();
     for item in reader.by_ref() {
-        let record = item.map_err(|e| format!("{label}: {e}"))?;
-        records.insert(record.hash, Bytes::from(record.body));
+        let record = item.map_err(|e| LayerError::from_anchors(&label, e))?;
+        let stored = if record.body.len() > limit {
+            StoredRecord::OverLimit
+        } else {
+            StoredRecord::Body(Bytes::from(record.body))
+        };
+        records.insert(record.hash, stored);
     }
 
-    reader.finish().map_err(|e| format!("{label}: {e}"))?;
+    reader
+        .finish()
+        .map_err(|e| LayerError::from_anchors(&label, e))?;
     Ok(records)
 }
 
 struct OciRequest {
     descriptor: LayerDescriptor,
     kind: Kind,
+    anchor_kind: AnchorKind,
     shard: u8,
-    reply: mpsc::Sender<Result<LayerRecords, String>>,
+    reply: mpsc::Sender<Result<LayerRecords, LayerError>>,
 }
 
 /// Runs `stelae::oci::Registry` strictly on a dedicated non-Tokio OS thread,
@@ -578,6 +796,8 @@ impl OciWorker {
         auth: Auth,
         scratch_dir: PathBuf,
         expected_magic: u64,
+        allow_absent: bool,
+        #[cfg(test)] fast_read_retries: bool,
     ) -> Result<Opened, OpenErr> {
         let (req_tx, req_rx) = mpsc::channel::<OciRequest>();
         let (init_tx, init_rx) = mpsc::channel::<Result<Descriptors, OpenErr>>();
@@ -587,13 +807,36 @@ impl OciWorker {
             .name("anchors-oci".to_owned())
             .spawn(move || {
                 let open = || -> Result<_, OpenErr> {
+                    #[cfg(test)]
+                    let reg = if fast_read_retries {
+                        let options = stelae::oci::Options {
+                            insecure,
+                            auth,
+                            scratch_dir: Some(scratch_dir),
+                            read_attempts: 2,
+                            read_delay: std::time::Duration::from_millis(10),
+                            ..stelae::oci::Options::default()
+                        };
+                        stelae::oci::Registry::open(&repo, options).map_err(|e| {
+                            OpenErr::Failed(format!("opening anchors repository {repo}: {e}"))
+                        })?
+                    } else {
+                        registry::open(&repo, insecure, auth, scratch_dir, Tuning::default())
+                            .map_err(|e| {
+                                OpenErr::Failed(format!("opening anchors repository {repo}: {e}"))
+                            })?
+                    };
+                    #[cfg(not(test))]
                     let reg = registry::open(&repo, insecure, auth, scratch_dir, Tuning::default())
                         .map_err(|e| {
                             OpenErr::Failed(format!("opening anchors repository {repo}: {e}"))
                         })?;
+
                     let snap = reg.pull_latest(&AnchorsProfile).map_err(|e| {
-                        if e.is_absent() {
+                        if e.is_absent() && allow_absent {
                             OpenErr::NoRepository(format!("{repo} holds no anchors snapshot"))
+                        } else if e.is_absent() {
+                            OpenErr::Failed(format!("{repo} holds no anchors snapshot"))
                         } else {
                             OpenErr::Failed(format!(
                                 "pulling latest anchors snapshot from {repo}: {e}"
@@ -615,15 +858,27 @@ impl OciWorker {
                     return;
                 }
 
+                let mut transport_failure: Option<String> = None;
                 while let Ok(req) = req_rx.recv() {
-                    let res = read_verified_layer(
-                        &snapshot,
-                        &index,
-                        &req.descriptor,
-                        expected_magic,
-                        req.kind,
-                        req.shard,
-                    );
+                    let res = if let Some(error) = &transport_failure {
+                        Err(LayerError::transport(error.clone()))
+                    } else {
+                        let res = read_verified_layer(
+                            &snapshot,
+                            &index,
+                            &req.descriptor,
+                            expected_magic,
+                            req.kind,
+                            req.anchor_kind,
+                            req.shard,
+                        );
+                        if let Err(err) = &res {
+                            if err.transport_exhausted {
+                                transport_failure = Some(err.message.clone());
+                            }
+                        }
+                        res
+                    };
                     req.reply.send(res).ok();
                 }
             })
@@ -638,6 +893,7 @@ impl OciWorker {
                 network_magic: expected_magic,
                 descriptors,
                 layers: Mutex::default(),
+                transport_failure: OnceLock::new(),
             }),
             Ok(Err(err)) => {
                 handle.join().ok();
@@ -656,26 +912,28 @@ impl OciWorker {
         &self,
         descriptor: LayerDescriptor,
         kind: Kind,
+        anchor_kind: AnchorKind,
         shard: u8,
-    ) -> Result<LayerRecords, String> {
+    ) -> Result<LayerRecords, LayerError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
             let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
-            let tx = guard
-                .as_ref()
-                .ok_or_else(|| "anchors registry worker has stopped".to_owned())?;
+            let tx = guard.as_ref().ok_or_else(|| {
+                LayerError::transport("anchors registry worker has stopped".to_owned())
+            })?;
             tx.send(OciRequest {
                 descriptor,
                 kind,
+                anchor_kind,
                 shard,
                 reply: reply_tx,
             })
-            .map_err(|_| "anchors registry worker has stopped".to_owned())?;
+            .map_err(|_| LayerError::transport("anchors registry worker has stopped".to_owned()))?;
         }
 
-        reply_rx
-            .recv()
-            .map_err(|_| "anchors registry worker exited while reading layer".to_owned())?
+        reply_rx.recv().map_err(|_| {
+            LayerError::transport("anchors registry worker exited while reading layer".to_owned())
+        })?
     }
 }
 
@@ -689,5 +947,238 @@ impl Drop for OciWorker {
                 handle.join().ok();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dolos_cardano::networks;
+    use dolos_core::config::CacheConfig;
+    use dolos_snapshot::node::OFFICIAL_REGISTRY_PASSWORD;
+    use dolos_testing::toy_domain::ToyDomain;
+    use serde_json::json;
+    use stelae::dir::SnapshotDir;
+    use stelae_anchors::{body_hash, seal, shard_of, Bodies, Expected, Kind};
+
+    use super::*;
+
+    #[test]
+    fn default_source_uses_official_anchors_repository_and_read_user() {
+        let _guard = crate::common::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let saved: Vec<_> = [
+            "DOLOS_STELAE_USER",
+            crate::registry::PASSWORD_ENV,
+            crate::registry::TOKEN_ENV,
+        ]
+        .into_iter()
+        .map(|key| {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            (key, prev)
+        })
+        .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = Arc::new(dolos_cardano::include::preview::load());
+        let domain =
+            ToyDomain::new_with_genesis_and_config(genesis, Default::default(), None, None)
+                .with_cache_config(CacheConfig::default())
+                .with_persistent_cache(dir.path().join("cache"))
+                .unwrap();
+
+        let result = AnchorsSource::new(&domain, &OutsideSource::default());
+
+        for (key, prev) in saved {
+            if let Some(val) = prev {
+                std::env::set_var(key, val);
+            }
+        }
+
+        let source = result.unwrap();
+        assert!(source.state.get().is_none(), "source must open lazily");
+        match &source.target {
+            Target::Repo {
+                repository,
+                insecure,
+                auth,
+                explicit,
+                ..
+            } => {
+                assert_eq!(
+                    repository.to_string(),
+                    format!("{}/anchors", networks::PREVIEW.stelae.registry)
+                );
+                assert!(!insecure);
+                assert!(!explicit);
+                assert_eq!(
+                    *auth,
+                    Auth::Basic {
+                        user: networks::PREVIEW.stelae.user.to_owned(),
+                        password: OFFICIAL_REGISTRY_PASSWORD.to_owned(),
+                    }
+                );
+            }
+            other => panic!(
+                "expected Target::Repo, got {}",
+                match other {
+                    Target::None(r) => format!("Target::None({r})"),
+                    Target::Dir(p) => format!("Target::Dir({})", p.display()),
+                    Target::Repo { .. } => unreachable!(),
+                }
+            ),
+        }
+    }
+
+    #[test]
+    fn read_verified_layer_drops_over_limit_body_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = 0x55u8;
+
+        let find = |make: &dyn Fn(u32) -> Vec<u8>| {
+            for n in 0..100_000u32 {
+                let body = make(n);
+                let hash = body_hash(&body);
+                if shard_of(&hash) == shard {
+                    return (hash, body);
+                }
+            }
+            panic!("could not find body in shard {shard}");
+        };
+
+        let (small_hash, small_body) = find(&|n| format!(r#"{{"name":"Small {n}"}}"#).into_bytes());
+        let (big_hash, big_body) = find(&|n| {
+            let pad = "a".repeat(2048);
+            format!(r#"{{"name":"Big {n}","pad":"{pad}"}}"#).into_bytes()
+        });
+        assert!(small_body.len() <= AnchorKind::Pool.max_bytes());
+        assert!(big_body.len() > AnchorKind::Pool.max_bytes());
+
+        let mut expected = Expected::default();
+        expected.pools.extend([small_hash, big_hash]);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, small_hash, small_body.clone());
+        bodies.insert(Kind::Pool, big_hash, big_body);
+
+        let repo_dir = dir.path().join("anchors");
+        let repo = SnapshotDir::create(&repo_dir).unwrap();
+        seal(&repo, 2, 1, None, &expected, &bodies).unwrap();
+
+        let snap = repo.pull_latest(&AnchorsProfile).unwrap();
+        let (descriptors, index) = inspect_snapshot(&snap, repo_dir.display(), 2).unwrap();
+        let descriptor = descriptors.get(&(Kind::Pool, shard)).unwrap();
+
+        let records = read_verified_layer(
+            &snap,
+            &index,
+            descriptor,
+            2,
+            Kind::Pool,
+            AnchorKind::Pool,
+            shard,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            records.get(&small_hash),
+            Some(StoredRecord::Body(bytes)) if bytes.as_ref() == small_body.as_slice()
+        ));
+        assert!(matches!(
+            records.get(&big_hash),
+            Some(StoredRecord::OverLimit)
+        ));
+    }
+
+    #[test]
+    fn parse_inscription_validates_schemas_coverage_and_forward_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_body = br#"{"name":"Pool","ticker":"PL"}"#.to_vec();
+        let pool_hash = body_hash(&pool_body);
+        let drep_body = br#"{"@context":{},"body":{"givenName":"DRep"}}"#.to_vec();
+        let drep_hash = body_hash(&drep_body);
+
+        let mut expected = Expected::default();
+        expected.pools.insert(pool_hash);
+        expected.dreps.insert(drep_hash);
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, pool_hash, pool_body);
+        bodies.insert(Kind::Drep, drep_hash, drep_body);
+
+        let repo_dir = dir.path().join("anchors");
+        let repo = SnapshotDir::create(&repo_dir).unwrap();
+        let sealed = seal(&repo, 2, 1, None, &expected, &bodies).unwrap();
+        let base = sealed.inscription;
+
+        // Baseline valid inscription parses cleanly.
+        assert_eq!(parse_inscription(&base, 2).unwrap().len(), 2);
+
+        // Missing anchors-drep in schemas is refused.
+        let mut missing_schema = base.clone();
+        missing_schema
+            .parameters
+            .get_mut("schemas")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("anchors-drep");
+        let err = parse_inscription(&missing_schema, 2).unwrap_err();
+        assert!(err.contains("anchors-drep"), "{err}");
+
+        // Schema revision 0 (retired) is refused.
+        let mut zero_schema = base.clone();
+        zero_schema.parameters["schemas"]["anchors-drep"] = json!(0);
+        let err = parse_inscription(&zero_schema, 2).unwrap_err();
+        assert!(err.contains("retired"), "{err}");
+
+        // Non-integer schema revision is refused.
+        let mut bad_type_schema = base.clone();
+        bad_type_schema.parameters["schemas"]["anchors-drep"] = json!("1");
+        let err = parse_inscription(&bad_type_schema, 2).unwrap_err();
+        assert!(err.contains("positive integer"), "{err}");
+
+        // Missing coverage is refused.
+        let mut missing_cov = base.clone();
+        missing_cov
+            .parameters
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage");
+        let err = parse_inscription(&missing_cov, 2).unwrap_err();
+        assert!(err.contains("coverage"), "{err}");
+
+        // Coverage present mismatch against tip layers' (records - 1) is refused.
+        let mut wrong_present = base.clone();
+        wrong_present.parameters["coverage"]["anchors-pool"]["present"] = json!(0);
+        let err = parse_inscription(&wrong_present, 2).unwrap_err();
+        assert!(err.contains("present"), "{err}");
+
+        // Schema revisions above 1 and unknown optional kinds are accepted.
+        let mut forward = base.clone();
+        forward.parameters["schemas"]["anchors-pool"] = json!(2);
+        forward.parameters["schemas"]["anchors-drep"] = json!(3);
+        forward.parameters["schemas"]["anchors-proposal"] = json!(2);
+        forward.parameters["schemas"]["anchors-future"] = json!(1);
+        forward.parameters["coverage"]["anchors-future"] = json!({
+            "expected": 0,
+            "expectedDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "present": 0
+        });
+        forward.tip.push(LayerDescriptor {
+            kind: "anchors-future".to_owned(),
+            scope: json!({"shard": 0}),
+            diff_id: base.tip[0].diff_id,
+            uncompressed_size: 16,
+            records: 2,
+            media_type: "application/vnd.cardano.stelae.anchors-future.v1+zstd".to_owned(),
+        });
+        assert_eq!(parse_inscription(&forward, 2).unwrap().len(), 2);
+
+        // Unknown required tip layer is refused.
+        let mut required_unknown = forward;
+        required_unknown.tip.last_mut().unwrap().scope = json!({"shard": 0, "required": true});
+        let err = parse_inscription(&required_unknown, 2).unwrap_err();
+        assert!(err.contains("requires unknown layer kind"), "{err}");
     }
 }

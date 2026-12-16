@@ -108,7 +108,7 @@ pub use stelae::progress;
 /// there is one pin point and one place to absorb upstream churn. These cover
 /// what a test or a binary opens a snapshot with; anything else a consumer
 /// needs joins the list rather than justifying a second dependency edge.
-pub use stelae::{dir, inscription, transport, SnapshotReader};
+pub use stelae::{dir, inscription, transport, Error as StelaeError, SnapshotReader};
 
 /// The `cardano.anchors` profile, re-exported at the workspace's single stelae
 /// pin point so the CLI reaches it without adding a second dependency edge.

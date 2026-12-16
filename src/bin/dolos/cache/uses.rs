@@ -95,9 +95,21 @@ pub struct OutsideSource {
     pub insecure: bool,
     #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
     pub credentials: CredentialArgs,
+    #[cfg(all(test, feature = "minibf"))]
+    pub(crate) test_opts: offchain::TestSourceOpts,
 }
 
 impl OutsideSource {
+    pub fn new(origin: Option<AnchorsOrigin>, insecure: bool, credentials: CredentialArgs) -> Self {
+        Self {
+            origin,
+            insecure,
+            credentials,
+            #[cfg(all(test, feature = "minibf"))]
+            test_opts: offchain::TestSourceOpts::default(),
+        }
+    }
+
     #[cfg(test)]
     pub fn dir(path: impl Into<PathBuf>) -> Self {
         Self {
