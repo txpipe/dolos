@@ -110,11 +110,11 @@ pub const POOL_OFFCHAIN_FAILURES: CacheNamespace =
 /// Admission cost of a verified off-chain metadata body, whether fetched or
 /// loaded from the anchors archive.
 ///
-/// Eviction orders entries by cost per byte. A positive cost keeps a metadata
-/// body above cost-0 entries (such as fetch failures) of any size on both
-/// tiers, and at this scale typical bodies outrank cheaply rebuilt entries
-/// while staying well below the live-stake aggregate's [`Cost::MAX`].
-pub const OFFCHAIN_BODY_COST: Cost = 1_000_000;
+/// Eviction orders entries by cost per byte. A cost of 1 keeps a metadata body
+/// of any accepted size above cost-0 entries (such as fetch failures) on both
+/// tiers, while keeping it below memory-only `token-registry` answers and
+/// derived archive caches.
+pub const OFFCHAIN_BODY_COST: Cost = 1;
 
 /// Which on-chain metadata kind an off-chain body belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3214,7 +3214,13 @@ mod tests {
         .await;
 
         assert!(loaded.is_none());
-        assert_eq!(error.unwrap().code, MetadataError::SizeExceeded);
+        let error = error.unwrap();
+        assert_eq!(error.code, MetadataError::SizeExceeded);
+        assert!(
+            error.message.starts_with("Error Offchain Pool:"),
+            "unexpected pool size error message: {}",
+            error.message
+        );
         assert_eq!(
             cache.get(POOL_OFFCHAIN.name, metadata.hash.as_slice()),
             None
@@ -3225,5 +3231,220 @@ mod tests {
                 &MetadataLocation::from(&metadata).failure_key()
             )
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn fill_body_accepts_governance_anchors_above_pool_limit_and_refuses_over_anchor_limit() {
+        let cache = memory_cache();
+
+        for (namespaces, tag) in [(DREP_CACHE, "drep"), (PROPOSAL_CACHE, "proposal")] {
+            let valid_body = format!(
+                r#"{{"kind":"{tag}","padding":"{}"}}"#,
+                "a".repeat(MAX_POOL_METADATA_BYTES + 64)
+            )
+            .into_bytes();
+            assert!(valid_body.len() > MAX_POOL_METADATA_BYTES);
+            let valid_anchor = anchor(&valid_body);
+
+            let body_for_fetch = valid_body.clone();
+            let loaded =
+                load_anchor_metadata(&cache, namespaces, &valid_anchor, INLINE, move |_| {
+                    let body = body_for_fetch.clone();
+                    Box::pin(async move { Ok(body) })
+                })
+                .await;
+
+            assert!(loaded.error.is_none(), "{tag}: {:?}", loaded.error);
+            assert!(loaded.json_metadata.is_some(), "{tag}");
+            assert_eq!(
+                cache
+                    .get(namespaces.bodies, valid_anchor.content_hash.as_ref())
+                    .as_deref(),
+                Some(valid_body.as_slice()),
+                "{tag}"
+            );
+
+            let oversized = vec![b'x'; MAX_ANCHOR_METADATA_BYTES + 1];
+            let oversized_anchor = anchor(&oversized);
+            let oversized_for_fetch = oversized.clone();
+            let rejected =
+                load_anchor_metadata(&cache, namespaces, &oversized_anchor, INLINE, move |_| {
+                    let body = oversized_for_fetch.clone();
+                    Box::pin(async move { Ok(body) })
+                })
+                .await;
+
+            assert!(rejected.json_metadata.is_none(), "{tag}");
+            assert!(rejected.bytes.is_none(), "{tag}");
+            let error = rejected.error.expect("oversized anchor must error");
+            assert_eq!(error.code, MetadataError::SizeExceeded, "{tag}");
+            assert!(
+                error.message.starts_with("Error Offchain Voting Anchor:"),
+                "{tag}: unexpected anchor size error message: {}",
+                error.message
+            );
+            assert_eq!(
+                cache.get(namespaces.bodies, oversized_anchor.content_hash.as_ref()),
+                None,
+                "{tag}"
+            );
+            assert!(
+                cache
+                    .get(
+                        namespaces.failures,
+                        &MetadataLocation::from(&oversized_anchor).failure_key()
+                    )
+                    .is_some(),
+                "{tag}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetched_body_outlives_cost_zero_failures_in_a_full_memory_tier() {
+        let config = CacheConfig {
+            memory_mb: 1,
+            ..CacheConfig::default()
+        };
+        let cache = TieredCache::memory(&config, QueryLimiter::default());
+        register(&cache);
+
+        // Fill the 1 MiB memory tier with cost-0 failure entries (256 × 4 KiB).
+        for i in 0..300u32 {
+            cache
+                .replace(
+                    POOL_OFFCHAIN_FAILURES.name,
+                    &i.to_be_bytes(),
+                    CacheEntry::new(vec![0; 4092], 0),
+                )
+                .unwrap();
+        }
+
+        let metadata = pool_metadata(POOL_BODY);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (fetched, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls)).await;
+        assert_eq!(fetched.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+        assert!(cache
+            .get(POOL_OFFCHAIN.name, metadata.hash.as_slice())
+            .is_some());
+
+        // Flood the tier with more than 1 MiB of newer cost-0 failures.
+        // Because the metadata body carries OFFCHAIN_BODY_COST > 0, cost-0
+        // failures cannot displace it.
+        for i in 300..600u32 {
+            cache
+                .replace(
+                    POOL_OFFCHAIN_FAILURES.name,
+                    &i.to_be_bytes(),
+                    CacheEntry::new(vec![0; 4092], 0),
+                )
+                .unwrap();
+        }
+
+        assert!(cache
+            .get(POOL_OFFCHAIN.name, metadata.hash.as_slice())
+            .is_some());
+        let (cached, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls)).await;
+        assert_eq!(cached.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fetched_pool_body_does_not_evict_token_registry_or_derived_caches_in_memory() {
+        use crate::token_registry::{costed, register as register_token_registry, TOKEN_REGISTRY};
+
+        let config = CacheConfig {
+            memory_mb: 1,
+            ..CacheConfig::default()
+        };
+
+        // 1. Memory-only token-registry answers (1_000 / B) must not be
+        // evicted by a fetched pool body.
+        let cache = TieredCache::memory(&config, QueryLimiter::default());
+        register(&cache);
+        register_token_registry(&cache).unwrap();
+
+        for i in 0..256usize {
+            let unit = format!("{i:064x}");
+            cache
+                .replace(
+                    TOKEN_REGISTRY.name,
+                    unit.as_bytes(),
+                    costed(&unit, vec![b't'; 4032]),
+                )
+                .unwrap();
+        }
+
+        let oldest_unit = format!("{:064x}", 0usize);
+        let before = cache.stats().unwrap();
+        let tr_before = before
+            .namespaces
+            .iter()
+            .find(|x| x.name == TOKEN_REGISTRY.name)
+            .unwrap();
+        assert_eq!(tr_before.memory.bytes, 1 << 20);
+
+        let metadata = pool_metadata(POOL_BODY);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (fetched, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls)).await;
+        assert_eq!(fetched.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+
+        assert!(cache
+            .get(TOKEN_REGISTRY.name, oldest_unit.as_bytes())
+            .is_some());
+        let held = cache.stats().unwrap();
+        let tr = held
+            .namespaces
+            .iter()
+            .find(|x| x.name == TOKEN_REGISTRY.name)
+            .unwrap();
+        assert_eq!(tr.memory.bytes, 1 << 20);
+
+        // 2. Derived archive caches (~0.01 / B) must not be evicted by a
+        // fetched pool body either.
+        const DERIVED: CacheNamespace = CacheNamespace::immutable("derived-archive", 1);
+        let cache = TieredCache::memory(&config, QueryLimiter::default());
+        register(&cache);
+        cache.register(DERIVED).unwrap();
+
+        for i in 0..256u32 {
+            cache
+                .replace(
+                    DERIVED.name,
+                    &i.to_be_bytes(),
+                    CacheEntry::new(vec![b'd'; 4092], 40),
+                )
+                .unwrap();
+        }
+
+        let oldest_derived = 0u32.to_be_bytes();
+        let before = cache.stats().unwrap();
+        let derived_before = before
+            .namespaces
+            .iter()
+            .find(|x| x.name == DERIVED.name)
+            .unwrap();
+        assert_eq!(derived_before.memory.bytes, 1 << 20);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (fetched, error) =
+            load_pool_metadata(&cache, &metadata, INLINE, serving_pool(POOL_BODY, &calls)).await;
+        assert_eq!(fetched.unwrap().ticker, "POOL");
+        assert!(error.is_none());
+
+        assert!(cache.get(DERIVED.name, &oldest_derived).is_some());
+        let held = cache.stats().unwrap();
+        let derived = held
+            .namespaces
+            .iter()
+            .find(|x| x.name == DERIVED.name)
+            .unwrap();
+        assert_eq!(derived.memory.bytes, 1 << 20);
     }
 }

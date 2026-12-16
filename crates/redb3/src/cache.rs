@@ -1238,7 +1238,7 @@ mod tests {
 
     #[test]
     fn cost_zero_entries_are_evicted_before_a_metadata_body() {
-        const METADATA_COST: Cost = 1_000_000;
+        const METADATA_COST: Cost = 1;
 
         // Small budget holding one 544-byte metadata body (32-byte hash key +
         // 512-byte body) alongside tiny cost-0 entries.
