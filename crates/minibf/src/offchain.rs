@@ -110,10 +110,11 @@ pub const POOL_OFFCHAIN_FAILURES: CacheNamespace =
 /// Admission cost of a verified off-chain metadata body, whether fetched or
 /// loaded from the anchors archive.
 ///
-/// Eviction orders entries by cost per byte. A cost of 1 keeps a metadata body
-/// of any accepted size above cost-0 entries (such as fetch failures) on both
-/// tiers, while keeping it below memory-only `token-registry` answers and
-/// derived archive caches.
+/// Eviction orders entries by cost per byte. The minimum positive cost (1)
+/// keeps a metadata body of any accepted size above cost-0 entries (such as
+/// fetch failures) on both tiers and well below memory-only `token-registry`
+/// answers, while keeping typical and large bodies below derived archive
+/// caches.
 pub const OFFCHAIN_BODY_COST: Cost = 1;
 
 /// Which on-chain metadata kind an off-chain body belongs to.
@@ -3406,8 +3407,8 @@ mod tests {
             .unwrap();
         assert_eq!(tr.memory.bytes, 1 << 20);
 
-        // 2. Derived archive caches (~0.01 / B) must not be evicted by a
-        // fetched pool body either.
+        // 2. Typical derived archive entries (~0.01 / B) must not be evicted
+        // by a fetched pool body either.
         const DERIVED: CacheNamespace = CacheNamespace::immutable("derived-archive", 1);
         let cache = TieredCache::memory(&config, QueryLimiter::default());
         register(&cache);
