@@ -725,6 +725,130 @@ macro_rules! unary_sync_tests {
                 assert_eq!(bad_eval.errors.len(), 1);
                 assert_eq!(bad_eval.errors[0].msg, format!("{direct_bad:#?}"));
             }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn eval_tx_validates_off_worker_while_holding_limiter_permit() {
+                use std::sync::{mpsc, Arc, Mutex};
+                use std::thread::ThreadId;
+
+                use dolos_cardano::EpochState;
+                use dolos_core::{FixedNamespace as _, SyncExt as _};
+                use dolos_testing::{
+                    blocks::make_conway_block,
+                    faults::{FaultyToyDomain, TestFault},
+                };
+
+                let worker_thread = std::thread::current().id();
+                let inner = ToyDomain::new(None, None).with_query_limiter(QueryLimiter::new(1));
+                inner.roll_forward(make_conway_block(10).1).unwrap();
+
+                let blocks = spending_chain(2, 1);
+                let tx_raw = MultiEraBlock::decode(&blocks[1]).unwrap().txs()[0].encode();
+                let domain = FaultyToyDomain::new(inner, TestFault::None);
+                let limiter = domain.query_limiter().clone();
+                let sync_service = SyncServiceImpl::new(domain.clone(), CancelTokenImpl::default());
+                let submit_service = SubmitServiceImpl::new(domain.clone());
+
+                let observations: Arc<Mutex<Vec<(ThreadId, usize)>>> = Arc::default();
+                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+
+                let hook_obs = observations.clone();
+                let hook_limiter = limiter.clone();
+                let mut entered_tx = Some(entered_tx);
+                domain.after_entity_read(EpochState::NS, move |_| {
+                    hook_obs
+                        .lock()
+                        .unwrap()
+                        .push((std::thread::current().id(), hook_limiter.in_use()));
+                    if let Some(tx) = entered_tx.take() {
+                        let _ = tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    }
+                });
+
+                let eval_tx_raw = tx_raw.clone();
+                let eval_call = tokio::spawn(async move {
+                    submit_service
+                        .eval_tx(Request::new(EvalTxRequest {
+                            tx: Some(AnyChainTx {
+                                r#type: Some(any_chain_tx::Type::Raw(eval_tx_raw.into())),
+                            }),
+                        }))
+                        .await
+                });
+
+                let entered = timeout(Duration::from_secs(1), entered_rx).await;
+
+                let timer_ok = timeout(
+                    Duration::from_millis(200),
+                    tokio::time::sleep(Duration::from_millis(10)),
+                )
+                .await
+                .is_ok();
+                let tip_ok = timeout(
+                    Duration::from_millis(200),
+                    sync_service.read_tip(Request::new(sync::ReadTipRequest::default())),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                let in_use_during = limiter.in_use();
+                let second_blocked =
+                    timeout(Duration::from_millis(50), limiter.run_blocking(|| ()))
+                        .await
+                        .is_err();
+
+                let _ = release_tx.send(());
+
+                let resp = timeout(Duration::from_secs(2), eval_call)
+                    .await
+                    .expect("eval_tx did not finish after release")
+                    .unwrap()
+                    .unwrap()
+                    .into_inner();
+
+                assert!(
+                    entered.is_ok() && entered.unwrap().is_ok(),
+                    "validate_tx did not reach state read on a blocking thread"
+                );
+                assert!(timer_ok, "timer stalled while validate_tx was running");
+                assert!(tip_ok, "ReadTip stalled while validate_tx was running");
+                assert_eq!(
+                    in_use_during, 1,
+                    "domain limiter permit was not held while validate_tx ran"
+                );
+                assert!(
+                    second_blocked,
+                    "a concurrent limiter call was not blocked while validate_tx held the permit"
+                );
+                assert_eq!(limiter.in_use(), 0);
+
+                let obs = observations.lock().unwrap().clone();
+                assert!(!obs.is_empty(), "validate_tx hook never ran");
+                for (tid, in_use) in obs {
+                    assert_ne!(
+                        tid, worker_thread,
+                        "validate_tx ran on the async worker thread"
+                    );
+                    assert_eq!(
+                        in_use, 1,
+                        "validate_tx ran without holding the domain's limiter permit"
+                    );
+                }
+
+                domain.after_entity_read(EpochState::NS, |_| {});
+                let direct_err = {
+                    let chain = domain.read_chain();
+                    domain.validate_tx(&chain, &tx_raw).unwrap_err()
+                };
+                let Some(any_chain_eval::Chain::Cardano(eval)) = resp.report.and_then(|r| r.chain)
+                else {
+                    panic!("expected Cardano eval report");
+                };
+                assert_eq!(eval.errors.len(), 1);
+                assert_eq!(eval.errors[0].msg, format!("{direct_err:#?}"));
+            }
         }
     };
 }
