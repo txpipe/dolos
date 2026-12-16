@@ -4,6 +4,8 @@
 //! stays out of `dolos-core`: how an operator names a key, how to build an
 //! entry without the cache, and how far an entry reaches.
 
+use std::{path::PathBuf, sync::Arc};
+
 use dolos_cardano::{
     eras::load_era_summary,
     periods::{
@@ -21,9 +23,102 @@ use dolos_core::{
     cache::{Cost, FillError},
     CacheEntry, Domain, StateStore as _,
 };
+use dolos_snapshot::registry::{Repository, SCHEME};
+use pallas::crypto::hash::Hasher;
+
+use crate::registry::CredentialArgs;
+
+#[cfg(feature = "minibf")]
+mod offchain;
+
+#[cfg(feature = "minibf")]
+pub use offchain::{DRepOffchain, PoolOffchain, ProposalOffchain};
 
 /// How far an entry reaches, in its use's unit (an epoch for `totals`).
 pub type Watermark = u64;
+
+/// Where an outside-source namespace reads its archive from when `--source`
+/// overrides the network's default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorsOrigin {
+    /// An OCI image layout directory on disk.
+    Dir(PathBuf),
+    /// An OCI repository reference (`oci://HOST/PATH`).
+    Repo(Repository),
+}
+
+impl std::fmt::Display for AnchorsOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dir(path) => write!(f, "{}", path.display()),
+            Self::Repo(repo) => write!(f, "{repo}"),
+        }
+    }
+}
+
+impl std::str::FromStr for AnchorsOrigin {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.starts_with(SCHEME) {
+            return raw
+                .parse::<Repository>()
+                .map(Self::Repo)
+                .map_err(|e| e.to_string());
+        }
+
+        if let Some(path) = raw.strip_prefix("file://") {
+            if path.is_empty() {
+                return Err(format!("{raw:?} names no directory"));
+            }
+            return Ok(Self::Dir(PathBuf::from(path)));
+        }
+
+        if raw.contains("://") {
+            return Err(format!(
+                "{raw:?} is not a valid archive source; expected a directory path, `file://DIR`, or `{SCHEME}HOST/PATH`"
+            ));
+        }
+
+        if raw.is_empty() {
+            return Err("empty --source".to_owned());
+        }
+
+        Ok(Self::Dir(PathBuf::from(raw)))
+    }
+}
+
+/// Outside archive options forwarded from `dolos cache warm`.
+#[derive(Debug, Clone, Default)]
+pub struct OutsideSource {
+    pub origin: Option<AnchorsOrigin>,
+    pub insecure: bool,
+    #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
+    pub credentials: CredentialArgs,
+}
+
+impl OutsideSource {
+    #[cfg(test)]
+    pub fn dir(path: impl Into<PathBuf>) -> Self {
+        Self {
+            origin: Some(AnchorsOrigin::Dir(path.into())),
+            ..Self::default()
+        }
+    }
+}
+
+/// What [`CacheUse::build`] produced for one key.
+#[cfg_attr(not(feature = "minibf"), allow(dead_code))]
+pub enum Built {
+    Entry(CacheEntry),
+    /// The key is absent from the outside archive: store nothing and write no
+    /// failure record.
+    NotInArchive,
+    /// The archive body exceeded this kind's size limit: store nothing.
+    OverLimit,
+    /// No anchors repository or snapshot is available for this network.
+    NoRepository(String),
+}
 
 /// One namespace's entries, as the commands build and check them.
 pub trait CacheUse<D: Domain>: Send + Sync + 'static {
@@ -32,6 +127,22 @@ pub trait CacheUse<D: Domain>: Send + Sync + 'static {
     /// The namespace's own admission threshold, which the config may override.
     fn admission(&self) -> Cost;
 
+    /// Whether this namespace fills from an outside source (`--source`).
+    fn outside_source(&self) -> bool {
+        false
+    }
+
+    /// Prepares a fresh use instance for one `warm` run, binding `outside` for
+    /// namespaces that read from an outside source. Returns `None` to reuse
+    /// this instance unchanged.
+    fn for_run(
+        &self,
+        _domain: &D,
+        _outside: &OutsideSource,
+    ) -> miette::Result<Option<Arc<dyn CacheUse<D>>>> {
+        Ok(None)
+    }
+
     /// A key from its text form, one line of a `warm --keys` file.
     fn parse_key(&self, text: &str) -> Result<Vec<u8>, FillError>;
 
@@ -39,7 +150,7 @@ pub trait CacheUse<D: Domain>: Send + Sync + 'static {
     fn current_watermark(&self, domain: &D) -> Result<Option<Watermark>, FillError>;
 
     /// The entry of `key` up to `watermark`, built without the cache.
-    fn build(&self, domain: &D, key: &[u8], watermark: Watermark) -> Result<CacheEntry, FillError>;
+    fn build(&self, domain: &D, key: &[u8], watermark: Watermark) -> Result<Built, FillError>;
 
     /// The watermark of a stored entry.
     fn watermark(&self, value: &[u8]) -> Option<Watermark>;
@@ -59,6 +170,29 @@ pub trait CacheUse<D: Domain>: Send + Sync + 'static {
     /// The part of a stored entry `verify` compares: what it answers.
     fn compared<'a>(&self, value: &'a [u8]) -> &'a [u8] {
         value
+    }
+
+    /// Checks one stored entry, returning a mismatch reason if it fails.
+    ///
+    /// By default, rebuilds the entry up to its stored watermark and compares
+    /// the [`compared`](Self::compared) digest against what is stored.
+    fn verify_entry(&self, domain: &D, key: &[u8], value: &[u8]) -> Option<String> {
+        let Some(watermark) = self.watermark(value) else {
+            return Some("the stored entry names no watermark".to_string());
+        };
+
+        match self.build(domain, key, watermark) {
+            Err(error) => Some(format!("rebuilding failed: {error}")),
+            Ok(Built::Entry(rebuilt)) => {
+                let stored = Hasher::<256>::hash(self.compared(value)).to_string();
+                let rebuilt = Hasher::<256>::hash(self.compared(&rebuilt.value)).to_string();
+
+                (stored != rebuilt).then(|| {
+                    format!("stored digest {stored}, rebuilt {rebuilt} at watermark {watermark}")
+                })
+            }
+            Ok(_) => Some("rebuilding produced no entry".to_string()),
+        }
     }
 
     /// The keys worth warming.
@@ -101,9 +235,14 @@ impl<D: Domain> CacheUse<D> for Totals {
         Ok(totals_watermark(domain, &self.chain, tip)?)
     }
 
-    fn build(&self, domain: &D, key: &[u8], watermark: Watermark) -> Result<CacheEntry, FillError> {
+    fn build(&self, domain: &D, key: &[u8], watermark: Watermark) -> Result<Built, FillError> {
         let key = TotalsKey::from_bytes(key)?;
-        Ok(build_totals_entry(domain, &self.chain, &key, watermark)?)
+        Ok(Built::Entry(build_totals_entry(
+            domain,
+            &self.chain,
+            &key,
+            watermark,
+        )?))
     }
 
     fn watermark(&self, value: &[u8]) -> Option<Watermark> {
@@ -173,7 +312,7 @@ impl<D: Domain> CacheUse<D> for Assets {
         Ok(assets_watermark(domain, &self.chain, tip))
     }
 
-    fn build(&self, domain: &D, key: &[u8], watermark: Watermark) -> Result<CacheEntry, FillError> {
+    fn build(&self, domain: &D, key: &[u8], watermark: Watermark) -> Result<Built, FillError> {
         let start = self.start(domain, key)?.ok_or_else(|| {
             format!(
                 "asset {} has no first mint: it was never minted, or the archive's seals \
@@ -182,13 +321,13 @@ impl<D: Domain> CacheUse<D> for Assets {
             )
         })?;
 
-        Ok(build_asset_entry(
+        Ok(Built::Entry(build_asset_entry(
             domain,
             &self.chain,
             key,
             start,
             watermark,
-        )?)
+        )?))
     }
 
     fn watermark(&self, value: &[u8]) -> Option<Watermark> {
