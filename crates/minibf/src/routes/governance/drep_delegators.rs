@@ -702,4 +702,60 @@ mod tests {
             assert!(cache.peek(CACHE.name, KEY).is_none());
         }
     }
+
+    #[tokio::test]
+    async fn an_unreadable_account_fails_the_build() {
+        let app = mixed_app(None);
+        let facade = app.facade();
+
+        let key = EntityKey::of(&AccountKey(seeded_credential(0x23)));
+        let writer = facade.state().start_writer().unwrap();
+        writer
+            .write_entity(AccountState::NS, &key, &vec![0xff])
+            .unwrap();
+        writer.commit().unwrap();
+
+        let path = path_of(&DRep::NoConfidence);
+        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(facade.cache().peek(CACHE.name, KEY).is_none());
+    }
+
+    /// An app whose account reads and scans all fail, holding an index that a
+    /// healthy one built `age` ago, past the namespace's lifetime.
+    async fn failing_app_with_index(age: Duration) -> TestApp {
+        let healthy = mixed_app(None);
+        ok_body(&healthy, &path_of(&DRep::Abstain)).await;
+        let built = healthy.facade().cache().peek(CACHE.name, KEY).unwrap();
+
+        let app = mixed_app(Some(TestFault::StateNamespaceError(AccountState::NS)));
+        let facade = app.facade();
+        let stale = CacheNamespace::tip_scoped(CACHE.name, CACHE.version, Duration::ZERO);
+        facade.cache().register(stale).unwrap();
+        facade
+            .cache()
+            .replace(CACHE.name, KEY, aged(&built, age))
+            .unwrap();
+
+        app
+    }
+
+    /// A page past the end reads no account, so it answers from the index
+    /// alone.
+    #[tokio::test]
+    async fn an_index_past_the_age_bound_is_not_served_when_its_rebuild_fails() {
+        let past_the_end = format!("{}?page=9", path_of(&DRep::Abstain));
+
+        let app = failing_app_with_index(Duration::from_secs(60)).await;
+        assert_eq!(ok_body(&app, &past_the_end).await, b"[]");
+
+        let app = failing_app_with_index(Duration::from_secs(121)).await;
+        assert_status(&app, &past_the_end, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_listed_account_answers_500() {
+        let app = failing_app_with_index(Duration::from_secs(60)).await;
+        let path = path_of(&DRep::Abstain);
+        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
 }

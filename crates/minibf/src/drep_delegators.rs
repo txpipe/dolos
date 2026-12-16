@@ -309,11 +309,11 @@ pub(crate) fn aged(bytes: &[u8], age: Duration) -> CacheEntry {
 #[cfg(test)]
 mod tests {
     use dolos_cardano::model::{DRepDelegation, EpochValue};
-    use dolos_core::{config::CacheConfig, QueryLimiter, TieredCache};
+    use dolos_core::{cache::Validity, config::CacheConfig, QueryLimiter, TieredCache};
     use pallas::{crypto::hash::Hash, ledger::primitives::StakeCredential};
 
     use super::*;
-    use crate::{live_stake, token_registry};
+    use crate::{live_stake, test_support::TestApp, token_registry};
 
     type Position = Option<(BlockSlot, TxOrder)>;
 
@@ -441,6 +441,24 @@ mod tests {
 
         let longer = [encoded, vec![0]].concat();
         assert!(DRepDelegators::decode(Bytes::from(longer)).is_err());
+    }
+
+    /// An entry the cache still counts as fresh is served whatever its age, so
+    /// the age bound holds only with a lifetime well below it.
+    #[test]
+    fn the_index_goes_stale_after_30_seconds() {
+        let ttl = Duration::from_secs(30);
+
+        assert_eq!(CACHE.validity, Validity::TipScoped { ttl });
+        assert!(ttl < MAX_AGE);
+    }
+
+    #[test]
+    fn a_built_index_costs_what_ranks_it() {
+        let built = fill(&TestApp::new().facade()).unwrap();
+
+        assert!(!built.value.is_empty());
+        assert_eq!(built, costed(built.value.to_vec()));
     }
 
     /// A full memory tier makes room from the token registry's answers, not
