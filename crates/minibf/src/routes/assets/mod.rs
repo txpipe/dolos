@@ -75,8 +75,7 @@ where
 
 #[cfg(test)]
 pub(super) mod testing {
-    use super::*;
-    use crate::test_support::TestApp;
+    pub use crate::test_support::assert_status;
 
     pub fn invalid_assets() -> Vec<String> {
         vec![
@@ -121,16 +120,6 @@ pub(super) mod testing {
         mixed[last..=last].make_ascii_uppercase();
 
         [id.to_ascii_uppercase(), mixed]
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 }
 
