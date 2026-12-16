@@ -120,7 +120,7 @@ where
 
 #[cfg(test)]
 pub(super) mod testing {
-    use axum::http::StatusCode;
+    pub use crate::test_support::assert_status;
     use dolos_core::import::ImportExt as _;
     use dolos_testing::synthetic::SyntheticBlockConfig;
     use pallas::ledger::{primitives::alonzo, traverse::MultiEraBlock};
@@ -171,16 +171,6 @@ pub(super) mod testing {
 
     pub fn missing_label() -> &'static str {
         "9999999999"
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 
     /// Where the synthetic chain holds a transaction: its block number and

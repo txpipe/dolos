@@ -67,7 +67,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{first_mint_chain, TestApp, TestFault};
+    use crate::test_support::{assert_status, first_mint_chain, TestApp, TestFault};
     use blockfrost_openapi::models::asset::Asset;
     use dolos_cardano::model::{FirstMintChunk, FirstMintSet};
     use dolos_core::{ArchiveStore as _, StateStore as _};
@@ -188,16 +188,6 @@ mod tests {
             domain = Some(inner.clone())
         });
         (app, domain.expect("setup ran"))
-    }
-
-    async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 
     async fn get_assets(app: &TestApp, query: &str) -> Vec<AssetsInner> {

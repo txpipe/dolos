@@ -405,6 +405,7 @@ fn names_genesis<D: Domain>(
 
 #[cfg(test)]
 mod testing {
+    pub use crate::test_support::assert_status;
     use std::{collections::BTreeMap, str::FromStr as _, sync::Arc};
 
     use axum::http::StatusCode;
@@ -421,16 +422,6 @@ mod testing {
 
     pub fn missing_block() -> &'static str {
         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-    }
-
-    pub async fn assert_status(app: &TestApp, path: &str, expected: StatusCode) {
-        let (status, bytes) = app.get_bytes(path).await;
-        assert_eq!(
-            status,
-            expected,
-            "unexpected status {status} with body: {}",
-            String::from_utf8_lossy(&bytes)
-        );
     }
 
     /// Preview genesis hash, the network the test domain runs on.
