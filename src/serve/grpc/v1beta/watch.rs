@@ -376,14 +376,19 @@ fn block_to_txs<C: LedgerContext>(
                 .as_ref()
                 .is_none_or(|predicate| apply_predicate(predicate, tx))
         })
-        .map(|x| u5c::watch::AnyChainTx {
-            chain: Some(u5c::watch::any_chain_tx::Chain::Cardano(x)),
-            block: Some(u5c::watch::AnyChainBlock {
-                native_bytes: bytes.to_vec().into(),
-                chain: Some(u5c::watch::any_chain_block::Chain::Cardano(
-                    mapper.map_block(&block),
-                )),
-            }),
+        .map(|mut x| {
+            // WatchTxResponse > AnyChainTx > Tx, and > AnyChainTx > AnyChainBlock > Block
+            crate::serve::grpc::depth::v1beta::bound_tx(&mut x, 2);
+            let mut mapped = mapper.map_block(&block);
+            crate::serve::grpc::depth::v1beta::bound_block(&mut mapped, 3);
+
+            u5c::watch::AnyChainTx {
+                chain: Some(u5c::watch::any_chain_tx::Chain::Cardano(x)),
+                block: Some(u5c::watch::AnyChainBlock {
+                    native_bytes: bytes.to_vec().into(),
+                    chain: Some(u5c::watch::any_chain_block::Chain::Cardano(mapped)),
+                }),
+            }
         })
         .collect()
 }
