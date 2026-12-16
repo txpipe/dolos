@@ -9,6 +9,6 @@ pub use crate::{
     prepare::{Bundle, Finalizing, IndexTail, Request as PrepareRequest, Store as BundleStore},
     registry::{Auth, Checked, Point, Preview, Published, Repository, SnapshotRepository, Tuning},
     restore::{execute as restore, Input as RestoreInput, RestoreOutcome, Restoring, Target},
-    source::{Selection, SnapshotSource, StoreSnapshot},
+    source::{ActiveAnchors, Selection, SnapshotSource, StoreSnapshot},
     staging::{Budget as StagingBudget, Staged},
 };
