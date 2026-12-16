@@ -135,8 +135,9 @@ pub(crate) mod tests {
 
     use dolos_core::{ArchiveStore as _, ArchiveWriter as _};
     use dolos_testing::blocks::make_conway_block;
+    use dolos_testing::measured::MeasuredStores;
     use dolos_testing::synthetic::{build_synthetic_blocks, SyntheticBlockConfig};
-    use dolos_testing::toy_domain::ToyDomain;
+    use dolos_testing::toy_domain::{MemoryStores, ToyDomain};
     use futures_util::{pin_mut, StreamExt};
     use pallas::ledger::traverse::MultiEraBlock;
     use tokio::time::timeout;
@@ -147,7 +148,10 @@ pub(crate) mod tests {
 
     /// Blocks at `slots`, written to the archive only, so a crawl runs out of
     /// overlap once it drains them.
-    pub(crate) fn archived_chain(domain: &ToyDomain, slots: &[u64]) -> Vec<(ChainPoint, RawBlock)> {
+    pub(crate) fn archived_chain<D: Domain>(
+        domain: &D,
+        slots: &[u64],
+    ) -> Vec<(ChainPoint, RawBlock)> {
         let chain: Vec<_> = slots.iter().map(|slot| make_conway_block(*slot)).collect();
 
         let writer = domain.archive().start_writer().unwrap();
@@ -384,6 +388,110 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(mapped.load(Ordering::SeqCst) <= 6);
         assert_eq!(limiter.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_drops_the_event_it_queued() {
+        let domain =
+            ToyDomain::new(None, None).with_query_limiter(dolos_core::QueryLimiter::new(1));
+        let chain = archived_chain(&domain, &[100, 110, 120]);
+        let limiter = domain.query_limiter().clone();
+
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let counter = mapped.clone();
+
+        let stream = ChainStream::start(
+            domain,
+            vec![chain[0].0.clone()],
+            CancelTokenImpl::default(),
+            move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the archive covers the start point");
+
+        let mut stream = Box::pin(stream);
+        stream.next().await.unwrap().unwrap();
+        assert_eq!(mapped.load(Ordering::SeqCst), 1);
+
+        // The next event waits for the only permit when the stream goes away.
+        let (release, holder) = hold_permit(&limiter).await;
+        assert!(futures_util::poll!(stream.next()).is_pending());
+        tokio::task::yield_now().await;
+        drop(stream);
+
+        let _ = release.send(());
+        holder.await.unwrap();
+
+        // The limiter is first in, first out, so an event still queued would
+        // run before this.
+        timeout(Duration::from_secs(5), limiter.run_blocking(|| ()))
+            .await
+            .expect("a dropped stream kept the permit")
+            .unwrap();
+        assert_eq!(mapped.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_store_is_read_under_the_limiter() {
+        let domain = ToyDomain::<MeasuredStores<MemoryStores>>::with_backend(
+            Arc::new(dolos_cardano::include::devnet::load()),
+            dolos_cardano::CardanoLogicConfig::default(),
+            None,
+            None,
+        )
+        .with_query_limiter(dolos_core::QueryLimiter::new(1));
+
+        // The crawler reads ten blocks at a time.
+        let chain = archived_chain(&domain, &(1..=15).map(|x| x * 10).collect::<Vec<_>>());
+        let limiter = domain.query_limiter().clone();
+        let counters = domain.archive().counters.clone();
+        let reads = || counters.snapshot().block_reads;
+
+        let before = reads();
+        let (release, holder) = hold_permit(&limiter).await;
+        let start = ChainStream::start(
+            domain,
+            vec![chain[0].0.clone()],
+            CancelTokenImpl::default(),
+            |_, event| Ok(event),
+        );
+        pin_mut!(start);
+        assert!(timeout(Duration::from_millis(50), &mut start)
+            .await
+            .is_err());
+        assert_eq!(reads(), before);
+
+        let _ = release.send(());
+        holder.await.unwrap();
+        let stream = start
+            .await
+            .unwrap()
+            .expect("the archive covers the start point");
+        pin_mut!(stream);
+
+        // The start point, then the page that was read with it.
+        for _ in 0..=10 {
+            stream.next().await.unwrap().unwrap();
+        }
+
+        let before = reads();
+        let (release, holder) = hold_permit(&limiter).await;
+        assert!(timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err());
+        assert_eq!(reads(), before);
+
+        let _ = release.send(());
+        holder.await.unwrap();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            TipEvent::Apply(p, _) if p == chain[11].0
+        ));
+        assert!(reads() > before);
     }
 
     #[tokio::test]
