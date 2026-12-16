@@ -46,7 +46,7 @@ pub fn register_cache(cache: &impl CacheStore) -> Result<(), CacheError> {
 
 /// Milliseconds on a monotonic clock of this process, which the entry, kept in
 /// memory only, never outlives.
-pub(crate) fn clock() -> i64 {
+fn clock() -> i64 {
     static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
     ORIGIN.elapsed().as_millis() as i64
