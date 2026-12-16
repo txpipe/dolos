@@ -1053,13 +1053,17 @@ mod tests {
             let pad = "a".repeat(2048);
             format!(r#"{{"name":"Big {n}","pad":"{pad}"}}"#).into_bytes()
         });
+        let limit = AnchorKind::Pool.max_bytes();
+        let (full_hash, full_body) = find(&|n| format!("{n:0limit$}").into_bytes());
         assert!(small_body.len() <= AnchorKind::Pool.max_bytes());
+        assert_eq!(full_body.len(), limit);
         assert!(big_body.len() > AnchorKind::Pool.max_bytes());
 
         let mut expected = Expected::default();
-        expected.pools.extend([small_hash, big_hash]);
+        expected.pools.extend([small_hash, full_hash, big_hash]);
         let mut bodies = Bodies::default();
         bodies.insert(Kind::Pool, small_hash, small_body.clone());
+        bodies.insert(Kind::Pool, full_hash, full_body.clone());
         bodies.insert(Kind::Pool, big_hash, big_body);
 
         let repo_dir = dir.path().join("anchors");
@@ -1084,6 +1088,10 @@ mod tests {
         assert!(matches!(
             records.get(&small_hash),
             Some(StoredRecord::Body(bytes)) if bytes.as_ref() == small_body.as_slice()
+        ));
+        assert!(matches!(
+            records.get(&full_hash),
+            Some(StoredRecord::Body(bytes)) if bytes.as_ref() == full_body.as_slice()
         ));
         assert!(matches!(
             records.get(&big_hash),
@@ -1153,6 +1161,12 @@ mod tests {
         wrong_present.parameters["coverage"]["anchors-pool"]["present"] = json!(0);
         let err = parse_inscription(&wrong_present, 2).unwrap_err();
         assert!(err.contains("present"), "{err}");
+
+        // A tip that lost a layer its coverage still declares is refused.
+        let mut lost_layer = base.clone();
+        lost_layer.tip.retain(|layer| layer.kind != "anchors-pool");
+        let err = parse_inscription(&lost_layer, 2).unwrap_err();
+        assert!(err.contains("tip layers declare 0"), "{err}");
 
         // Schema revisions above 1 and unknown optional kinds are accepted.
         let mut forward = base.clone();
