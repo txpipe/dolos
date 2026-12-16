@@ -6,6 +6,7 @@
 
 use std::{num::NonZeroUsize, path::Path};
 
+pub use dolos_cardano::ActiveAnchors;
 use dolos_core::{ArchiveStore, ChainPoint, StateStore};
 use stelae::progress::Observer;
 
@@ -55,6 +56,9 @@ pub trait SnapshotSource {
     /// slow. `stage_batch` and the `finalize_*` operations run on stores past
     /// the boundary and do not.
     fn boundary(&self, plan: &Plan) -> Result<Boundary, Error>;
+
+    /// Exact active metadata anchors at the cut that opens `epoch`.
+    fn active_anchors(&self, epoch: u64) -> Result<ActiveAnchors, Error>;
 
     /// Export into the network root at `destination`: the closed epochs'
     /// blocks into its `blocks` layout, then the snapshot naming them into its
@@ -170,6 +174,14 @@ impl<A: ArchiveStore, S: StateStore> SnapshotSource for StoreSnapshot<'_, A, S> 
 
     fn boundary(&self, plan: &Plan) -> Result<Boundary, Error> {
         boundary::check(plan, self.archive, self.state)
+    }
+
+    fn active_anchors(&self, epoch: u64) -> Result<ActiveAnchors, Error> {
+        Ok(dolos_cardano::active_anchors(
+            self.state,
+            self.archive,
+            epoch,
+        )?)
     }
 
     fn publish_directory(
