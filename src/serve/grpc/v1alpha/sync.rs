@@ -1,16 +1,19 @@
 use futures_core::Stream;
-use futures_util::StreamExt;
+use futures_util::TryStreamExt as _;
 use itertools::Itertools;
 use pallas::interop::utxorpc::v1alpha as interop;
 use pallas::interop::utxorpc::v1alpha::spec::sync::BlockRef;
 use pallas::interop::utxorpc::v1alpha::{spec as u5c, Mapper};
 use pallas::interop::utxorpc::LedgerContext;
+use pallas::ledger::traverse::MultiEraBlock;
 use std::pin::Pin;
 use tonic::{Request, Response, Status};
 
 use crate::prelude::*;
+use crate::serve::grpc::block_ledger::{slot_timestamp_ms, BlockLedger};
 use crate::serve::grpc::convert::chain_stream_status;
 use crate::serve::grpc::masking::BlockMask;
+use crate::serve::grpc::stream::ChainStream;
 
 const MAX_DUMP_HISTORY_ITEMS: u32 = 100;
 
@@ -64,34 +67,71 @@ fn point_to_blockref(point: &ChainPoint, timestamp: u64) -> u5c::sync::BlockRef 
     }
 }
 
-fn tip_event_to_response<C: LedgerContext>(
-    mapper: &Mapper<C>,
+/// A block as `mask` asks for it, and a reference to it, from one decode and
+/// at most one mapping.
+fn map_event_block<L: LedgerContext>(
+    ledger: &L,
+    body: &BlockBody,
+    mask: BlockMask,
+) -> Result<(u5c::sync::AnyChainBlock, u5c::sync::BlockRef), DomainError> {
+    let block = MultiEraBlock::decode(body).map_err(ArchiveError::from)?;
+
+    let mapped = mask.chain.then(|| {
+        Mapper::new(BlockLedger::resolve(ledger, &block))
+            .omit_absent_datums()
+            .map_block(&block)
+    });
+
+    let block_ref = BlockRef {
+        slot: block.slot(),
+        hash: block.hash().to_vec().into(),
+        height: block.number(),
+        timestamp: match &mapped {
+            Some(mapped) => mapped.timestamp,
+            None => slot_timestamp_ms(ledger, block.slot()),
+        },
+    };
+
+    let any_chain = u5c::sync::AnyChainBlock {
+        native_bytes: if mask.native_bytes {
+            body.to_vec().into()
+        } else {
+            Default::default()
+        },
+        chain: mapped.map(u5c::sync::any_chain_block::Chain::Cardano),
+    };
+
+    Ok((any_chain, block_ref))
+}
+
+pub(in crate::serve::grpc) fn tip_event_to_response<L: LedgerContext>(
+    ledger: &L,
     event: &TipEvent,
     mask: BlockMask,
-) -> u5c::sync::FollowTipResponse {
-    match event {
-        TipEvent::Apply(_, block) => {
-            let block_ref = raw_to_blockref(mapper, block);
-            u5c::sync::FollowTipResponse {
-                action: Some(u5c::sync::follow_tip_response::Action::Apply(
-                    raw_to_anychain(mapper, block, mask),
-                )),
-                tip: block_ref,
-            }
+) -> Result<u5c::sync::FollowTipResponse, DomainError> {
+    use u5c::sync::follow_tip_response::Action;
+
+    let (action, tip) = match event {
+        TipEvent::Apply(_, body) => {
+            let (block, block_ref) = map_event_block(ledger, body, mask)?;
+            (Action::Apply(block), Some(block_ref))
         }
-        TipEvent::Undo(_, block) => u5c::sync::FollowTipResponse {
-            action: Some(u5c::sync::follow_tip_response::Action::Undo(
-                raw_to_anychain(mapper, block, mask),
-            )),
-            tip: None, // TODO: we don't have easy access to the new tip here
-        },
-        TipEvent::Mark(x) => u5c::sync::FollowTipResponse {
-            action: Some(u5c::sync::follow_tip_response::Action::Reset(
-                point_to_blockref(x, 0), // TODO: we don't have the timestamp here
-            )),
-            tip: Some(point_to_blockref(x, 0)),
-        },
-    }
+        TipEvent::Undo(_, body) => {
+            let (block, _) = map_event_block(ledger, body, mask)?;
+            // TODO: we don't have easy access to the new tip here
+            (Action::Undo(block), None)
+        }
+        TipEvent::Mark(x) => {
+            // TODO: we don't have the timestamp here
+            let block_ref = point_to_blockref(x, 0);
+            (Action::Reset(block_ref.clone()), Some(block_ref))
+        }
+    };
+
+    Ok(u5c::sync::FollowTipResponse {
+        action: Some(action),
+        tip,
+    })
 }
 
 pub struct SyncServiceImpl<D, C>
@@ -283,24 +323,20 @@ where
             .map(u5c_to_chain_point)
             .try_collect()?;
 
-        let stream = crate::serve::grpc::stream::ChainStream::start::<D, _>(
+        let stream = ChainStream::start(
             self.domain.clone(),
             intersect.clone(),
             self.cancel.clone(),
+            move |domain, event| tip_event_to_response(domain, &event, mask),
         )
+        .await
         .map_err(|e| chain_stream_status("failed to start chain stream", &e))?
         .ok_or_else(|| {
             Status::not_found(format!(
                 "none of the requested points intersect with local history: {intersect:?}"
             ))
-        })?;
-
-        let mapper = self.mapper.clone();
-
-        let stream = stream.map(move |log| match log {
-            Ok(log) => Ok(tip_event_to_response(&mapper, &log, mask)),
-            Err(e) => Err(chain_stream_status("chain stream failed", &e)),
-        });
+        })?
+        .map_err(|e| chain_stream_status("chain stream failed", &e));
 
         Ok(Response::new(Box::pin(stream)))
     }
@@ -332,6 +368,7 @@ where
 #[cfg(test)]
 mod tests {
     use dolos_testing::toy_domain::ToyDomain;
+    use futures_util::StreamExt as _;
     use pallas::interop::utxorpc::v1alpha::spec::sync::sync_service_server::SyncService as _;
 
     use super::*;

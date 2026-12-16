@@ -10,7 +10,12 @@ pub(crate) mod block_refs;
 #[cfg(all(test, unix, feature = "minibf"))]
 mod era_table_tests;
 
+mod block_ledger;
+#[cfg(test)]
+mod chain_stream_tests;
 mod convert;
+#[cfg(test)]
+mod fairness_tests;
 mod masking;
 mod metrics;
 mod stream;

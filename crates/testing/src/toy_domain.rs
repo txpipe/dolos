@@ -599,12 +599,12 @@ impl<B: ToyStores> dolos_core::Domain for ToyDomain<B> {
 impl<B: ToyStores> pallas::interop::utxorpc::LedgerContext for ToyDomain<B> {
     fn get_utxos(
         &self,
-        _refs: &[pallas::interop::utxorpc::TxoRef],
+        refs: &[pallas::interop::utxorpc::TxoRef],
     ) -> Option<pallas::interop::utxorpc::UtxoMap> {
-        None
+        dolos_cardano::ledger_context::resolve_utxos(self, refs)
     }
 
-    fn get_slot_timestamp(&self, _slot: u64) -> Option<u64> {
-        None
+    fn get_slot_timestamp(&self, slot: u64) -> Option<u64> {
+        dolos_cardano::ledger_context::slot_timestamp(self, slot)
     }
 }

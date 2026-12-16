@@ -1,60 +1,108 @@
-use crate::prelude::*;
-use dolos_core::crawl::ChainCrawler;
+use std::sync::Arc;
+
+use dolos_core::{crawl::ChainCrawler, AsyncQueryFacade};
 use futures_core::Stream;
 use tracing::warn;
+
+use crate::prelude::*;
+
+/// The next block of the replay, or `None` once it reaches the tip.
+fn next_replayed<D: Domain>(
+    domain: &D,
+    crawler: &mut ChainCrawler<D>,
+) -> Result<Option<(ChainPoint, RawBlock)>, DomainError> {
+    loop {
+        let err = match crawler.next_block() {
+            Ok(next) => return Ok(next),
+            Err(err) => err,
+        };
+
+        // Lost the archive/WAL overlap mid-stream. Re-seek from where we
+        // stalled, and report the failure if that doesn't restore it so the
+        // client can tell it from an orderly end of stream.
+        warn!(%err, "crawler lost its overlap, re-seeking from the last point");
+
+        match ChainCrawler::start(domain, std::slice::from_ref(crawler.last_point()))? {
+            Some((next, _)) => *crawler = next,
+            None => return Err(err),
+        }
+    }
+}
 
 pub struct ChainStream;
 
 impl ChainStream {
-    pub fn start<D: Domain, C: CancelToken>(
+    /// Follow the chain from the first of `intersect` this node knows, or
+    /// return `None` when it knows none of them. The stream yields what `map`
+    /// makes of each event.
+    ///
+    /// The store reads and `map` run on the blocking pool, under the domain's
+    /// query limiter: one closure per event and one event at a time, so a
+    /// stream keeps its order, holds at most one permit and queues for it again
+    /// behind every other query. Dropping the stream starts no more of them.
+    ///
+    /// An error, or a panic in `map`, is the last item of the stream.
+    pub async fn start<D, C, T, F>(
         domain: D,
         intersect: Vec<ChainPoint>,
         cancel: C,
-    ) -> Result<Option<impl Stream<Item = Result<TipEvent, DomainError>> + 'static>, DomainError>
+        map: F,
+    ) -> Result<Option<impl Stream<Item = Result<T, DomainError>> + Send + 'static>, DomainError>
+    where
+        D: Domain,
+        C: CancelToken,
+        T: Send + 'static,
+        F: Fn(&D, TipEvent) -> Result<T, DomainError> + Send + Sync + 'static,
     {
-        let Some((mut crawler, intersected)) = ChainCrawler::<D>::start(&domain, &intersect)?
-        else {
+        let query = AsyncQueryFacade::new(domain);
+        let map = Arc::new(map);
+
+        let mapper = map.clone();
+        let started = query
+            .run_blocking(move |domain| {
+                let Some((crawler, point)) = ChainCrawler::start(&domain, &intersect)? else {
+                    return Ok(None);
+                };
+                let mark = mapper(&domain, TipEvent::Mark(point))?;
+                Ok(Some((crawler, mark)))
+            })
+            .await?;
+
+        let Some((mut crawler, mark)) = started else {
             return Ok(None);
         };
 
-        Ok(Some(async_stream::stream! {
-            yield Ok(TipEvent::Mark(intersected.clone()));
+        Ok(Some(async_stream::try_stream! {
+            yield mark;
 
             loop {
-                match crawler.next_block() {
-                    Ok(Some((point, block))) => yield Ok(TipEvent::Apply(point, block)),
-                    Ok(None) => break,
-                    Err(err) => {
-                        // Lost the archive/WAL overlap mid-stream. Re-seek from
-                        // where we stalled, and report the failure if that
-                        // doesn't restore it so the client can tell it from an
-                        // orderly end of stream.
-                        warn!(%err, "crawler lost its overlap, re-seeking from the last point");
+                let mapper = map.clone();
+                let (next, item) = query
+                    .run_blocking(move |domain| {
+                        let item = next_replayed(&domain, &mut crawler)?
+                            .map(|(point, block)| mapper(&domain, TipEvent::Apply(point, block)))
+                            .transpose()?;
+                        Ok((crawler, item))
+                    })
+                    .await?;
+                crawler = next;
 
-                        match ChainCrawler::<D>::start(&domain, std::slice::from_ref(crawler.last_point())) {
-                            Ok(Some((next, _))) => crawler = next,
-                            Ok(None) => {
-                                yield Err(err);
-                                return;
-                            }
-                            Err(reseek_err) => {
-                                yield Err(reseek_err);
-                                return;
-                            }
-                        }
-                    }
+                match item {
+                    Some(item) => yield item,
+                    None => break,
                 }
             }
 
             loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        break;
-                    }
-                    next = crawler.next_tip() => {
-                        yield Ok(next);
-                    }
-                }
+                let event = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    event = crawler.next_tip() => event,
+                };
+
+                let mapper = map.clone();
+                yield query
+                    .run_blocking(move |domain| mapper(&domain, event))
+                    .await?;
             }
         }))
     }
@@ -62,6 +110,7 @@ impl ChainStream {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use dolos_core::{ArchiveStore as _, ArchiveWriter as _};
@@ -90,6 +139,10 @@ pub(crate) mod tests {
         chain
     }
 
+    fn event_itself(_: &ToyDomain, event: TipEvent) -> Result<TipEvent, DomainError> {
+        Ok(event)
+    }
+
     #[tokio::test]
     async fn test_stream_waiting() {
         let domain = ToyDomain::new(None, None);
@@ -114,11 +167,13 @@ pub(crate) mod tests {
         });
 
         let chain_point = make_conway_block(500).0;
-        let s = ChainStream::start::<ToyDomain, CancelTokenImpl>(
+        let s = ChainStream::start(
             domain,
             vec![chain_point.clone()],
             CancelTokenImpl(CancellationToken::new()),
+            event_itself,
         )
+        .await
         .unwrap()
         .expect("intersect point should be found");
 
@@ -159,11 +214,13 @@ pub(crate) mod tests {
         // this point was never rolled forward, so the domain can't intersect it.
         let unknown_point = make_conway_block(9999).0;
 
-        let result = ChainStream::start::<ToyDomain, CancelTokenImpl>(
+        let result = ChainStream::start(
             domain,
             vec![unknown_point],
             CancelTokenImpl(CancellationToken::new()),
-        );
+            event_itself,
+        )
+        .await;
 
         assert!(result.unwrap().is_none());
     }
@@ -186,11 +243,13 @@ pub(crate) mod tests {
         let first = MultiEraBlock::decode(&blocks[0]).unwrap();
         let start = ChainPoint::Specific(first.slot(), first.hash());
 
-        let s = ChainStream::start::<ToyDomain, CancelTokenImpl>(
+        let s = ChainStream::start(
             domain,
             vec![start.clone()],
             CancelTokenImpl(CancellationToken::new()),
+            event_itself,
         )
+        .await
         .unwrap()
         .expect("the archive covers the start point");
 
@@ -219,11 +278,13 @@ pub(crate) mod tests {
         let domain = ToyDomain::new(None, None);
         let chain = archived_chain(&domain, &[100, 110, 120]);
 
-        let s = ChainStream::start::<ToyDomain, CancelTokenImpl>(
+        let s = ChainStream::start(
             domain.clone(),
             vec![chain[0].0.clone()],
             CancelTokenImpl(CancellationToken::new()),
+            event_itself,
         )
+        .await
         .unwrap()
         .expect("the archive covers the start point");
 
@@ -241,5 +302,106 @@ pub(crate) mod tests {
             Some(Err(DomainError::NoOverlap(120)))
         ));
         assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_replaying_stream_starts_no_more_work() {
+        let domain = ToyDomain::new(None, None);
+        let chain = archived_chain(&domain, &(1..=50).map(|x| x * 10).collect::<Vec<_>>());
+        let limiter = domain.query_limiter().clone();
+
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let counter = mapped.clone();
+
+        let stream = ChainStream::start(
+            domain,
+            vec![chain[0].0.clone()],
+            CancelTokenImpl::default(),
+            move |_, _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the archive covers the start point");
+
+        let mut stream = Box::pin(stream);
+        for _ in 0..5 {
+            stream.next().await.unwrap().unwrap();
+        }
+
+        // Leave the sixth under way, or about to be.
+        assert!(futures_util::poll!(stream.next()).is_pending());
+        drop(stream);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(mapped.load(Ordering::SeqCst) <= 6);
+        assert_eq!(limiter.in_use(), 0);
+    }
+
+    #[tokio::test]
+    async fn streams_take_turns_for_a_single_permit() {
+        let domain =
+            ToyDomain::new(None, None).with_query_limiter(dolos_core::QueryLimiter::new(1));
+        let chain = archived_chain(&domain, &[100, 110, 120, 130]);
+        let order = Arc::new(std::sync::Mutex::new(vec![]));
+
+        let follow = |name: &'static str| {
+            let (domain, from, order) = (domain.clone(), chain[0].0.clone(), order.clone());
+
+            async move {
+                let stream = ChainStream::start(
+                    domain,
+                    vec![from],
+                    CancelTokenImpl::default(),
+                    move |_, _| {
+                        order.lock().unwrap().push(name);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("the archive covers the start point");
+
+                pin_mut!(stream);
+                for _ in 0..4 {
+                    stream.next().await.unwrap().unwrap();
+                }
+            }
+        };
+
+        tokio::join!(follow("a"), follow("b"));
+
+        assert_eq!(*order.lock().unwrap(), ["a", "b"].repeat(4));
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_mapping_ends_the_stream_with_an_error() {
+        let domain = ToyDomain::new(None, None);
+        let chain = archived_chain(&domain, &[100, 110, 120]);
+
+        let stream = ChainStream::start(
+            domain,
+            vec![chain[0].0.clone()],
+            CancelTokenImpl::default(),
+            |_, event| match event {
+                TipEvent::Mark(_) => Ok(()),
+                _ => panic!("a block the mapper can't take"),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the archive covers the start point");
+
+        pin_mut!(stream);
+
+        stream.next().await.unwrap().unwrap();
+
+        let err = stream.next().await.unwrap().unwrap_err();
+        let status = crate::serve::grpc::convert::chain_stream_status("failed", &err);
+        assert_eq!(status.code(), tonic::Code::Internal);
+
+        assert!(stream.next().await.is_none());
     }
 }
