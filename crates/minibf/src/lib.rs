@@ -6,6 +6,7 @@ use dolos_cardano::model::{
 
 use dolos_core::{config::MinibfConfig, CancelToken, Domain, ServeError, SubmitExt};
 
+mod drep_delegators;
 mod error;
 mod facade;
 pub(crate) mod hacks;
@@ -27,6 +28,10 @@ pub(crate) mod utxos;
 
 pub use facade::{BlockWithTx, BlockWithTxMap, Facade, TxMap};
 pub use router::build_router;
+
+/// Registers the DRep delegators namespace, as the router does, for tools that
+/// work on the cache without serving.
+pub use drep_delegators::register_cache as register_drep_delegators_cache;
 
 /// Registers the live-stake namespace, as the router does, for tools that
 /// work on the cache without serving.

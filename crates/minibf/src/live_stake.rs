@@ -296,7 +296,7 @@ where
     Ok(costed(aggregate.encode()))
 }
 
-fn costed(value: Vec<u8>) -> CacheEntry {
+pub(crate) fn costed(value: Vec<u8>) -> CacheEntry {
     CacheEntry::new(value, COST)
 }
 

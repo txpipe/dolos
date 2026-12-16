@@ -23,7 +23,9 @@ use dolos_core::{
     config::MinibfConfig, telemetry::requests::RequestMetrics, Domain, QueryLimiter, SubmitExt,
 };
 
-use crate::{error, live_stake, metrics, offchain, routes, token_registry, Facade};
+use crate::{
+    drep_delegators, error, live_stake, metrics, offchain, routes, token_registry, Facade,
+};
 
 /// Runs a heavy-scan route under a slot of the domain's heavy-scan limit,
 /// shared with every other API, or answers 503 once the queue for one runs
@@ -126,6 +128,11 @@ where
     // tip-scoped, so it opens no disk tier and cannot fail in practice
     if let Err(error) = live_stake::register_cache(facade.cache()) {
         tracing::error!(%error, "failed to register the live-stake cache namespace");
+    }
+
+    // tip-scoped, so it opens no disk tier and cannot fail in practice
+    if let Err(error) = drep_delegators::register_cache(facade.cache()) {
+        tracing::error!(%error, "failed to register the drep-delegators cache namespace");
     }
 
     offchain::register(facade.cache());

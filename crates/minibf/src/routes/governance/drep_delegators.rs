@@ -5,79 +5,20 @@ use axum::{
 };
 use blockfrost_openapi::models::drep_delegators_inner::DrepDelegatorsInner;
 use dolos_cardano::model::{AccountState, DRepState};
-use dolos_core::{BlockSlot, Domain, EntityKey, TxOrder};
-use pallas::ledger::primitives::{conway::DRep, StakeCredential};
+use dolos_core::Domain;
 
 use crate::{
+    drep_delegators,
     error::Error,
     mapping::{
         governance::dreps::{drep_is_retired, parse_drep_id, DrepDelegatorModelBuilder},
         IntoModel,
     },
-    pagination::{Order, Pagination, PaginationParameters},
-    scan::{EntityScan, ENTITY_CHUNK},
+    pagination::{Pagination, PaginationParameters},
     Facade,
 };
 
 use super::drep_key;
-
-/// One account that delegates its vote to the requested DRep.
-struct DrepDelegatorRow {
-    delegated_at: Option<(BlockSlot, TxOrder)>,
-    key: EntityKey,
-    delegator: StakeCredential,
-    live_stake: u64,
-}
-
-impl DrepDelegatorRow {
-    fn new(key: EntityKey, account: AccountState) -> Self {
-        Self {
-            delegated_at: account.vote_delegated_at,
-            key,
-            live_stake: account.live_stake(),
-            delegator: account.credential,
-        }
-    }
-
-    /// Blockfrost orders delegators by their latest vote delegation.
-    fn sort_key(&self) -> (Option<(BlockSlot, TxOrder)>, &EntityKey) {
-        (self.delegated_at, &self.key)
-    }
-}
-
-/// Whether Blockfrost counts `account` as a delegator of `drep`.
-///
-/// A delegation made before the DRep's latest registration does not count.
-fn delegates_to(
-    account: &AccountState,
-    drep: &DRep,
-    registered_at: Option<(BlockSlot, TxOrder)>,
-) -> bool {
-    if account.delegated_drep_live() != Some(drep) {
-        return false;
-    }
-
-    match registered_at {
-        Some(cutoff) => account.vote_delegated_at.is_some_and(|at| at >= cutoff),
-        None => true,
-    }
-}
-
-/// The accounts that Blockfrost counts as delegators of `drep`, in key order,
-/// `chunk` accounts per blocking task.
-async fn load_drep_delegator_rows<D: Domain>(
-    domain: &Facade<D>,
-    drep: DRep,
-    registered_at: Option<(BlockSlot, TxOrder)>,
-    chunk: usize,
-) -> Result<Vec<DrepDelegatorRow>, StatusCode> {
-    EntityScan::<AccountState>::all(chunk)
-        .filter_map(domain, move |key, account| {
-            delegates_to(&account, &drep, registered_at)
-                .then(|| DrepDelegatorRow::new(EntityKey::of(&key), account))
-        })
-        .await
-}
 
 pub async fn drep_delegators<D>(
     Path(drep_id): Path<String>,
@@ -109,27 +50,28 @@ where
 
     let network = domain.get_network_id()?;
 
-    let mut rows = load_drep_delegator_rows(&domain, drep, registered_at, ENTITY_CHUNK).await?;
+    let index = drep_delegators::load(&domain).await?;
+    let keys = index.page(&drep, registered_at, &pagination)?;
 
-    rows.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    let page = domain
+        .blocking(move |domain| {
+            keys.iter()
+                // an account a rollback removed since the index was built has
+                // no row, and is left out
+                .filter_map(|key| domain.read_cardano_entity::<AccountState>(key).transpose())
+                .map(|account| {
+                    let account = account?;
 
-    if matches!(pagination.order, Order::Desc) {
-        rows.reverse();
-    }
-
-    let page = rows
-        .into_iter()
-        .skip(pagination.skip())
-        .take(pagination.count)
-        .map(|row| {
-            DrepDelegatorModelBuilder {
-                delegator: row.delegator,
-                live_stake: row.live_stake,
-                network,
-            }
-            .into_model()
+                    DrepDelegatorModelBuilder {
+                        live_stake: account.live_stake(),
+                        delegator: account.credential,
+                        network,
+                    }
+                    .into_model()
+                })
+                .collect::<Result<Vec<_>, StatusCode>>()
         })
-        .collect::<Result<Vec<_>, StatusCode>>()?;
+        .await?;
 
     Ok(Json(page))
 }
@@ -137,16 +79,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drep_delegators::{aged, CACHE, KEY};
     use crate::test_support::tip_epoch_of;
     use crate::{
         mapping::{bech32_drep, stake_cred_to_address},
         routes::governance::testing::*,
         test_support::{TestApp, TestFault},
     };
-    use dolos_cardano::model::{DRepDelegation, DRepExpiry, DRepKey, EpochValue, Stake};
-    use dolos_core::{StateStore as _, StateWriter as _};
+    use dolos_cardano::{
+        model::{DRepDelegation, DRepExpiry, DRepKey, EpochValue, Stake},
+        AccountKey,
+    };
+    use dolos_core::{
+        BlockSlot, CacheNamespace, CacheStore as _, EntityKey, FixedNamespace as _,
+        StateStore as _, StateWriter as _, TxOrder,
+    };
     use dolos_testing::{synthetic::SyntheticBlockConfig, toy_domain::ToyDomain};
-    use pallas::ledger::{addresses::Network, primitives::conway::DRep};
+    use pallas::ledger::{
+        addresses::Network,
+        primitives::{conway::DRep, StakeCredential},
+    };
+    use std::{sync::Arc, time::Duration};
 
     fn drep_delegators_path(drep: &str) -> String {
         format!("/governance/dreps/{drep}/delegators")
@@ -410,41 +363,399 @@ mod tests {
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
     }
 
-    #[tokio::test]
-    async fn chunked_drep_delegator_rows_match_unchunked() {
-        let app = crate::test_support::replicated_app();
+    /// The body a scan of every account gives for `drep`, as the route
+    /// computed it on every request before the index.
+    fn scanned_body(app: &TestApp, drep: &DRep, desc: bool, count: usize, page: usize) -> Vec<u8> {
         let facade = app.facade();
-        let drep = synthetic_drep();
-        let registered_at = facade
-            .read_cardano_entity::<DRepState>(&DRepKey::from(&drep))
-            .expect("drep read")
-            .expect("drep state")
-            .registered_at;
 
-        let rows = |registered_at, chunk| {
-            let facade = facade.clone();
-            let drep = drep.clone();
-            async move {
-                load_drep_delegator_rows(&facade, drep, registered_at, chunk)
-                    .await
-                    .expect("delegator rows")
-                    .into_iter()
-                    .map(|row| (row.key.to_string(), row.live_stake))
-                    .collect::<Vec<_>>()
-            }
+        let registered_at = match drep {
+            DRep::Abstain | DRep::NoConfidence => None,
+            _ => match facade
+                .read_cardano_entity::<DRepState>(&DRepKey::from(drep))
+                .unwrap()
+            {
+                Some(state) if !drep_is_retired(&state) => state.registered_at,
+                _ => return b"[]".to_vec(),
+            },
         };
 
-        assert!(
-            rows(None, usize::MAX).await.len() > 2,
-            "too few delegators to split into chunks"
-        );
+        let mut rows: Vec<_> = facade
+            .state()
+            .iter_entities_typed::<AccountState>(None)
+            .unwrap()
+            .map(|row| row.unwrap())
+            .filter(|(_, account)| account.delegated_drep_live() == Some(drep))
+            .filter(|(_, account)| match registered_at {
+                Some(cutoff) => account.vote_delegated_at.is_some_and(|at| at >= cutoff),
+                None => true,
+            })
+            .map(|(key, account)| (account.vote_delegated_at, EntityKey::of(&key), account))
+            .collect();
 
-        for registered_at in [None, registered_at] {
-            let whole = rows(registered_at, usize::MAX).await;
+        rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        if desc {
+            rows.reverse();
+        }
 
-            for chunk in [1, 2] {
-                assert_eq!(rows(registered_at, chunk).await, whole);
+        let body: Vec<_> = rows
+            .into_iter()
+            .skip((page - 1) * count)
+            .take(count)
+            .map(|(_, _, account)| DrepDelegatorsInner {
+                address: stake_cred_to_address(&account.credential, Network::Testnet)
+                    .to_bech32()
+                    .unwrap(),
+                amount: account.live_stake().to_string(),
+            })
+            .collect();
+
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    fn seeded_drep(seed: u8) -> DRep {
+        DRep::Key([seed; 28].into())
+    }
+
+    fn seed_drep_state(
+        domain: &ToyDomain,
+        drep: &DRep,
+        registered_at: Option<(BlockSlot, TxOrder)>,
+        unregistered_at: Option<(BlockSlot, TxOrder)>,
+    ) {
+        let mut state = DRepState::new(drep.clone(), DRepExpiry::new(0, 0));
+        state.registered_at = registered_at;
+        state.unregistered_at = unregistered_at;
+
+        let writer = domain.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(&DRepKey::from(drep), &state)
+            .unwrap();
+        writer.commit().unwrap();
+    }
+
+    const REREGISTERED: u8 = 0xa1;
+    const RETIRED: u8 = 0xa2;
+    const UNKNOWN: u8 = 0xa3;
+
+    fn mixed_dreps() -> [DRep; 6] {
+        [
+            synthetic_drep(),
+            DRep::Abstain,
+            DRep::NoConfidence,
+            seeded_drep(REREGISTERED),
+            seeded_drep(RETIRED),
+            seeded_drep(UNKNOWN),
+        ]
+    }
+
+    /// Seven delegators for each of [`mixed_dreps`], two of them in one tx,
+    /// with the keys in another order than the delegations.
+    fn seed_mixed(domain: &ToyDomain, slot: BlockSlot) {
+        for (i, drep) in mixed_dreps().into_iter().enumerate() {
+            for n in 0..7u8 {
+                let seed = 0x10 * (i as u8 + 1) + (n * 3) % 7;
+                let at = (slot + u64::from(n / 2), usize::from(n % 2) * 300);
+                let at = if n == 6 { (slot + 2, 0) } else { at };
+                seed_delegator(domain, seed, drep.clone(), at, 1_000 + u64::from(seed));
             }
         }
+
+        let reregistered = Some((slot + 1, 300));
+        seed_drep_state(domain, &seeded_drep(REREGISTERED), reregistered, None);
+
+        let (registered, retired) = (Some((slot, 0)), Some((slot + 3, 0)));
+        seed_drep_state(domain, &seeded_drep(RETIRED), registered, retired);
+    }
+
+    fn mixed_app(fault: Option<TestFault>) -> TestApp {
+        let cfg = SyntheticBlockConfig {
+            block_count: 5,
+            txs_per_block: 3,
+            ..Default::default()
+        };
+
+        let builder = TestApp::builder()
+            .with_cfg(cfg)
+            .with_setup(|domain, vectors| {
+                let (slot, _) = last_vote_delegation(vectors);
+                seed_mixed(domain, slot);
+            });
+
+        match fault {
+            Some(fault) => builder.with_fault(fault).build(),
+            None => builder.build(),
+        }
+    }
+
+    fn path_of(drep: &DRep) -> String {
+        let id = match drep {
+            DRep::Abstain => "drep_always_abstain".to_string(),
+            DRep::NoConfidence => "drep_always_no_confidence".to_string(),
+            drep => bech32_drep(drep).expect("failed to encode drep id"),
+        };
+        drep_delegators_path(&id)
+    }
+
+    async fn ok_body(app: &TestApp, path: &str) -> Vec<u8> {
+        let (status, body) = app.get_bytes(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        body
+    }
+
+    fn account_scans(app: &TestApp) -> usize {
+        app.facade().inner.entity_scans_of(AccountState::NS)
+    }
+
+    #[tokio::test]
+    async fn the_bodies_equal_a_scan_in_both_orders_and_across_pages() {
+        let app = mixed_app(None);
+        let rows = |drep: &DRep| -> Vec<DrepDelegatorsInner> {
+            serde_json::from_slice(&scanned_body(&app, drep, false, 100, 1)).unwrap()
+        };
+
+        // the cases the DReps stand for are all there; the synthetic DRep
+        // registers again in the last block, after one of its seeded delegators
+        let counts: Vec<_> = mixed_dreps().iter().map(|drep| rows(drep).len()).collect();
+        assert_eq!(counts, [7, 7, 7, 4, 0, 0]);
+
+        for drep in mixed_dreps() {
+            for (order, desc) in [("asc", false), ("desc", true)] {
+                for count in [1, 3, 100] {
+                    for page in 1..=9 {
+                        let path = path_of(&drep);
+                        let path = format!("{path}?order={order}&count={count}&page={page}");
+                        let expected = scanned_body(&app, &drep, desc, count, page);
+                        assert_eq!(ok_body(&app, &path).await, expected, "{path}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_retired_drep_reads_no_index() {
+        let app = mixed_app(None);
+        let scans = account_scans(&app);
+
+        for drep in [RETIRED, UNKNOWN] {
+            assert_eq!(ok_body(&app, &path_of(&seeded_drep(drep))).await, b"[]");
+        }
+
+        assert_eq!(account_scans(&app), scans);
+    }
+
+    /// Requests every DRep's list at once, several times over, and returns
+    /// each answer with the DRep it is for.
+    async fn at_once(app: &Arc<TestApp>) -> Vec<(DRep, Vec<u8>)> {
+        let requests: Vec<_> = mixed_dreps()
+            .into_iter()
+            .cycle()
+            .take(24)
+            .map(|drep| {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let body = ok_body(&app, &path_of(&drep)).await;
+                    (drep, body)
+                })
+            })
+            .collect();
+
+        let mut answers = Vec::new();
+        for request in requests {
+            answers.push(request.await.unwrap());
+        }
+        answers
+    }
+
+    const SLOW_SCAN: Duration = Duration::from_millis(500);
+
+    #[tokio::test]
+    async fn concurrent_requests_for_different_dreps_run_one_account_scan() {
+        let app = Arc::new(mixed_app(Some(TestFault::SlowStateScans(SLOW_SCAN))));
+        let scans = account_scans(&app);
+
+        let cold = at_once(&app).await;
+        assert_eq!(account_scans(&app) - scans, 1, "cold");
+
+        let warm = at_once(&app).await;
+        assert_eq!(account_scans(&app) - scans, 1, "warm");
+        assert_eq!(cold, warm);
+
+        for (drep, body) in cold {
+            assert_eq!(body, scanned_body(&app, &drep, false, 100, 1));
+        }
+    }
+
+    /// An app holding an index built `age` ago, past the namespace's lifetime,
+    /// with one abstaining account more in state than in the index.
+    async fn app_with_aged_index(age: Duration) -> Arc<TestApp> {
+        let app = Arc::new(mixed_app(Some(TestFault::SlowStateScans(SLOW_SCAN))));
+        let facade = app.facade();
+        let cache = facade.cache();
+
+        ok_body(&app, &path_of(&DRep::Abstain)).await;
+
+        let mut account = facade
+            .read_cardano_entity::<AccountState>(&AccountKey(seeded_credential(0x20)))
+            .unwrap()
+            .expect("a seeded account");
+        account.credential = seeded_credential(0xee);
+        let writer = facade.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(&AccountKey(seeded_credential(0xee)), &account)
+            .unwrap();
+        writer.commit().unwrap();
+
+        // the same format version, so the entry is kept, and is stale at once
+        let stale = CacheNamespace::tip_scoped(CACHE.name, CACHE.version, Duration::ZERO);
+        cache.register(stale).unwrap();
+
+        let built = cache.peek(CACHE.name, KEY).expect("the index is cached");
+        cache
+            .replace(CACHE.name, KEY, aged(&built, age))
+            .expect("the index is aged");
+
+        app
+    }
+
+    fn abstaining(answers: Vec<(DRep, Vec<u8>)>) -> Vec<Vec<u8>> {
+        answers
+            .into_iter()
+            .filter(|(drep, _)| *drep == DRep::Abstain)
+            .map(|(_, body)| body)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_stale_index_is_served_while_one_build_replaces_it() {
+        let app = app_with_aged_index(Duration::from_secs(110)).await;
+        let cache = app.facade().cache().clone();
+        let old = cache.peek(CACHE.name, KEY).unwrap();
+        let new_body = scanned_body(&app, &DRep::Abstain, false, 100, 1);
+        let scans = account_scans(&app);
+
+        for body in abstaining(at_once(&app).await) {
+            let rows: Vec<DrepDelegatorsInner> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(rows.len(), 7, "the index before the new account");
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while cache.peek(CACHE.name, KEY).unwrap() == old {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the build never replaced the stale index");
+
+        assert_eq!(account_scans(&app) - scans, 1);
+
+        cache.register(CACHE).unwrap();
+        assert_eq!(ok_body(&app, &path_of(&DRep::Abstain)).await, new_body);
+        assert_eq!(account_scans(&app) - scans, 1);
+    }
+
+    #[tokio::test]
+    async fn requests_wait_for_one_build_past_the_age_bound() {
+        let app = app_with_aged_index(Duration::from_secs(121)).await;
+        let new_body = scanned_body(&app, &DRep::Abstain, false, 100, 1);
+        let scans = account_scans(&app);
+
+        let bodies = abstaining(at_once(&app).await);
+        assert!(bodies.len() > 1);
+
+        for body in bodies {
+            assert_eq!(body, new_body);
+        }
+
+        assert_eq!(account_scans(&app) - scans, 1);
+    }
+
+    #[tokio::test]
+    async fn an_account_gone_from_state_is_left_out() {
+        let app = mixed_app(None);
+        let path = path_of(&DRep::Abstain);
+        let before = get_drep_delegators(&app, &path).await;
+        let gone = seeded_stake_address(0x23);
+        assert!(before.iter().any(|row| row.address == gone));
+
+        let facade = app.facade();
+        let writer = facade.state().start_writer().unwrap();
+        let key = EntityKey::of(&AccountKey(seeded_credential(0x23)));
+        writer.delete_entity(AccountState::NS, &key).unwrap();
+        writer.commit().unwrap();
+
+        let expected: Vec<_> = before
+            .into_iter()
+            .filter(|row| row.address != gone)
+            .collect();
+        assert_eq!(get_drep_delegators(&app, &path).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_answers_500_and_caches_nothing() {
+        let app = mixed_app(Some(TestFault::StateNamespaceError(AccountState::NS)));
+        let cache = app.facade().cache().clone();
+
+        for _ in 0..2 {
+            let path = path_of(&synthetic_drep());
+            assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+            assert!(cache.peek(CACHE.name, KEY).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_account_fails_the_build() {
+        let app = mixed_app(None);
+        let facade = app.facade();
+
+        let key = EntityKey::of(&AccountKey(seeded_credential(0x23)));
+        let writer = facade.state().start_writer().unwrap();
+        writer
+            .write_entity(AccountState::NS, &key, &vec![0xff])
+            .unwrap();
+        writer.commit().unwrap();
+
+        let path = path_of(&DRep::NoConfidence);
+        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert!(facade.cache().peek(CACHE.name, KEY).is_none());
+    }
+
+    /// An app whose account reads and scans all fail, holding an index that a
+    /// healthy one built `age` ago, past the namespace's lifetime.
+    async fn failing_app_with_index(age: Duration) -> TestApp {
+        let healthy = mixed_app(None);
+        ok_body(&healthy, &path_of(&DRep::Abstain)).await;
+        let built = healthy.facade().cache().peek(CACHE.name, KEY).unwrap();
+
+        let app = mixed_app(Some(TestFault::StateNamespaceError(AccountState::NS)));
+        let facade = app.facade();
+        let stale = CacheNamespace::tip_scoped(CACHE.name, CACHE.version, Duration::ZERO);
+        facade.cache().register(stale).unwrap();
+        facade
+            .cache()
+            .replace(CACHE.name, KEY, aged(&built, age))
+            .unwrap();
+
+        app
+    }
+
+    /// A page past the end reads no account, so it answers from the index
+    /// alone.
+    #[tokio::test]
+    async fn an_index_past_the_age_bound_is_not_served_when_its_rebuild_fails() {
+        let past_the_end = format!("{}?page=9", path_of(&DRep::Abstain));
+
+        let app = failing_app_with_index(Duration::from_secs(60)).await;
+        assert_eq!(ok_body(&app, &past_the_end).await, b"[]");
+
+        let app = failing_app_with_index(Duration::from_secs(121)).await;
+        assert_status(&app, &past_the_end, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_listed_account_answers_500() {
+        let app = failing_app_with_index(Duration::from_secs(60)).await;
+        let path = path_of(&DRep::Abstain);
+        assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
     }
 }
