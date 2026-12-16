@@ -4,7 +4,7 @@ sidebar:
   order: 5
 ---
 
-Dolos keeps a cache of answers it derives from its other stores, so that an expensive read is computed once rather than on every request. The cache is disposable: it is not part of the WAL, the state or the archive, it is left out of snapshots and restores, and deleting it changes no answer the node derives, only how fast the first requests are served. Its entries are not tied to a chain, though: when the chain under the same `storage.path` changes, as when a devnet is reset, clear the cache before starting the node, or it serves the old chain's answers. The exception is off-chain metadata, which the node does not derive: a cleared body is fetched again from its host, and is gone if the host no longer serves it.
+Dolos keeps a cache of answers it derives from its other stores, so that an expensive read is computed once rather than on every request. The cache is disposable: it is not part of the WAL, the state or the archive, it is left out of snapshots and restores, and deleting it changes no answer the node derives, only how fast the first requests are served. Its entries are not tied to a chain, though: when the chain under the same `storage.path` changes, as when a devnet is reset, clear the cache before starting the node, or it serves the old chain's answers. The exception is off-chain metadata, which the node does not derive: a cleared body can be refilled from the `cardano.anchors` archive with `dolos cache warm`, or fetched again from its host, and is gone only if neither the archive nor the host serves it.
 
 ## What it holds
 
@@ -50,7 +50,7 @@ A verified body stays available during an upstream outage until a tier evicts it
 
 When a tier is full, it evicts the entries with the lowest build cost per byte first, and the least recently used among equals.
 
-An entry is kept only if building it cost at least its namespace's admission threshold, so cheap answers do not crowd out expensive ones. A `totals` entry's cost is the number of per-epoch unit sums its build read, and it is kept from 100,000. An `assets` entry is kept whatever it cost: a crawl of random assets reads each one once, so a threshold would serve it at the cost of the fold; its cost is the sealed chunks and blocks its build read. An off-chain metadata entry costs 0, as a DRep entry always has: the default threshold of 0 keeps it, and a full tier evicts it first. Set `[storage.cache.admission]` to change a threshold, for example `totals = 20000` to keep more credentials. The `offchain` and `offchain-failures` keys of earlier releases still set the thresholds of `drep-offchain` and `drep-offchain-failures`, with a warning at start to rename them; set both names and the old one is ignored. See the [`storage.cache`](../configuration/schema#storagecache) section for every setting. A `token-registry` or `token-registry-failures` entry counts 1,000 per byte of its key and value, about 100,000 for an unregistered unit, the cost a `totals` entry must have to be kept: it stands for a request to another host, and the entry is in no other tier, so the memory tier keeps it ahead of entries the disk tier also holds. Every such entry costs the same per byte, so in a full tier a new answer replaces the least recently used ones, whether they hold metadata or "not registered". A node asked for millions of distinct units can fill the memory tier with their answers, about 100 bytes for an unregistered unit; raise `storage.cache.memory_mb` if the other namespaces then read from disk too often. The `live-stake` entry ranks above every other entry, so a full tier never evicts it to make room: it is one entry that every read of its routes needs, it is in no other tier, and rebuilding it scans every account. The `drep-delegators` entry ranks right below it and above the rest, for the same reasons; on mainnet at epoch 673 it was 13.1 MB. When it does not fit `storage.cache.memory_mb`, it is not kept, and each request scans every account.
+An entry is kept only if building it cost at least its namespace's admission threshold, so cheap answers do not crowd out expensive ones. A `totals` entry's cost is the number of per-epoch unit sums its build read, and it is kept from 100,000. An `assets` entry is kept whatever it cost: a crawl of random assets reads each one once, so a threshold would serve it at the cost of the fold; its cost is the sealed chunks and blocks its build read. A verified off-chain metadata body (`pool-offchain`, `drep-offchain` or `proposal-offchain`), whether fetched from its host or loaded from the anchors archive, costs 1, with a default threshold of 0. Because eviction orders entries by cost per byte, a cost of 1 keeps a verified metadata body of any accepted size above cost-0 entries — such as `pool-offchain-failures`, `drep-offchain-failures` and `proposal-offchain-failures`, which still cost 0 and are evicted first — on both tiers, while keeping its per-byte rank as low as a positive cost allows (well below `token-registry` at 1,000 per byte). Set `[storage.cache.admission]` to change a threshold, for example `totals = 20000` to keep more credentials. The `offchain` and `offchain-failures` keys of earlier releases still set the thresholds of `drep-offchain` and `drep-offchain-failures`, with a warning at start to rename them; set both names and the old one is ignored. See the [`storage.cache`](../configuration/schema#storagecache) section for every setting. A `token-registry` or `token-registry-failures` entry counts 1,000 per byte of its key and value, about 100,000 for an unregistered unit, the cost a `totals` entry must have to be kept: it stands for a request to another host, and the entry is in no other tier, so the memory tier keeps it ahead of entries the disk tier also holds. Every such entry costs the same per byte, so in a full tier a new answer replaces the least recently used ones, whether they hold metadata or "not registered". A node asked for millions of distinct units can fill the memory tier with their answers, about 100 bytes for an unregistered unit; raise `storage.cache.memory_mb` if the other namespaces then read from disk too often. The `live-stake` entry ranks above every other entry, so a full tier never evicts it to make room: it is one entry that every read of its routes needs, it is in no other tier, and rebuilding it scans every account. The `drep-delegators` entry ranks right below it and above the rest, for the same reasons; on mainnet at epoch 673 it was 13.1 MB. When it does not fit `storage.cache.memory_mb`, it is not kept, and each request scans every account.
 
 ## Footprint
 
@@ -88,17 +88,113 @@ Mainnet listed 2,885 pools and 161 proposals, preview 731 pools and 1,583 propos
 
 The `dolos cache` commands work on the cache file directly, so they run with the node stopped. While a running node, or another `dolos` command, holds the cache file, they exit with an error asking you to stop it first. They print the cache's warnings, such as a cache file found corrupt and recreated empty, on stderr.
 
-- `dolos cache warm --namespace <ns>` builds entries ahead of the requests that would miss them, keeping those at or above the admission threshold, and prints how many it kept, their bytes on disk and the time taken. It also counts the entries the disk budget refused or evicted, including entries already current that a later one evicted. It takes one source of keys, and builds a key listed twice once:
-  - `--keys <file>`: one key per line. For `totals`, a key is an address, a payment credential (`addr_vkh…` or `script…`) or a stake address. For `assets`, a key is an asset's subject in hex, its policy id followed by its name, as `/assets/{subject}` takes it.
+- `dolos cache warm --namespace <ns>` fills entries ahead of the requests that would miss them, keeping those at or above the admission threshold, and prints how many it kept, their bytes on disk and the time taken. It also counts the entries the disk budget refused or evicted, including entries already current that a later one evicted. Each namespace has one fixed content source: `totals` and `assets` build entries from the node's own state and archive; `pool-offchain`, `drep-offchain` and `proposal-offchain` read verified bodies from the `cardano.anchors` archive (see [Warming off-chain metadata](#warming-off-chain-metadata)). `warm` takes one source of keys, and builds a key listed twice once:
+  - `--keys <file>`: one key per line. For `totals`, a key is an address, a payment credential (`addr_vkh…` or `script…`) or a stake address. For `assets`, a key is an asset's subject in hex, its policy id followed by its name, as `/assets/{subject}` takes it. For `pool-offchain`, `drep-offchain` and `proposal-offchain`, a key is a 32-byte blake2b-256 content hash in hex (64 hex digits).
   - `--previous`: the keys the namespace held when it was last cleared, to restore a cache after `clear`.
-  - `--scan`: the keys the namespace finds worth warming. For `totals`, every credential whose rows in a single sealed epoch reach 4,096 unit sums. For `assets`, every asset a sealed epoch first minted: the whole namespace. It refuses an archive whose seals listed assets without indexing their first mint, as seals before the asset index did, and names `dolos data rebuild --rewrite-logs` (an in-place rebuild, so run it with `--yes`).
+  - `--scan`: the keys the namespace finds worth warming. For `totals`, every credential whose rows in a single sealed epoch reach 4,096 unit sums. For `assets`, every asset a sealed epoch first minted: the whole namespace. It refuses an archive whose seals listed assets without indexing their first mint, as seals before the asset index did, and names `dolos data rebuild --rewrite-logs` (an in-place rebuild, so run it with `--yes`). For `pool-offchain`, `drep-offchain` and `proposal-offchain`, the candidate metadata anchor hashes derived from the node's ledger state alone: non-retired pools, registered DReps and unresolved governance proposals.
 
-  `warm` makes its entries durable every 30 seconds. If it is interrupted, run it again: it skips the entries already current. An `assets` entry is current at the watermark only if it starts at the asset's first mint, so after `dolos data rebuild --rewrite-logs --yes` moves a first mint, `warm` builds that entry again.
+  `warm` makes its entries durable every 30 seconds. If it is interrupted, run it again: it skips the entries already current. An `assets` entry is current at the watermark only if it starts at the asset's first mint, so after `dolos data rebuild --rewrite-logs --yes` moves a first mint, `warm` builds that entry again. A wiped cache (`clear`, a deleted or recreated cache file) or a namespace format version bump on upgrade is repaired by the next `warm` run.
 - `dolos cache clear --namespace <ns>` wipes one namespace, and `--all` every one. The keys they held are recorded for `warm --previous`.
 - `dolos cache stats` prints each namespace's entries, bytes on disk, format version, and oldest and newest watermark. Hit rates are not kept on disk; read them from the metrics below.
-- `dolos cache verify` rebuilds a random sample of entries without the cache, each up to its own watermark, and compares what they answer by digest. For `assets` that leaves out the entry's cost: an entry extended across a CIP-68 reference token's update counts the blocks of both walks, where one built afresh counts the last. It prints each mismatch and exits non-zero on any. `--namespace` checks one namespace, and `--sample` sets how many entries it rebuilds per namespace (100 by default).
+- `dolos cache verify` rebuilds a random sample of entries without the cache, each up to its own watermark, and compares what they answer by digest. For `assets` that leaves out the entry's cost: an entry extended across a CIP-68 reference token's update counts the blocks of both walks, where one built afresh counts the last. For `pool-offchain`, `drep-offchain` and `proposal-offchain`, it checks each sampled stored body by re-hashing it (blake2b-256) against its key without opening the anchors archive. It prints each mismatch and exits non-zero on any. `--namespace` checks one namespace, and `--sample` sets how many entries it rebuilds per namespace (100 by default).
 
-`warm` and `verify` work on the namespaces that know how to build their entries offline, for now `totals` and `assets`; given another, they name the ones they support.
+`warm` and `verify` work on `totals`, `assets`, `pool-offchain`, `drep-offchain` and `proposal-offchain` (the three metadata namespaces require the default `minibf` feature); given another, they name the ones they support.
+
+## Warming off-chain metadata
+
+`dolos cache warm` fills `pool-offchain`, `drep-offchain` and `proposal-offchain` from the `cardano.anchors` Stelae archive. It never fetches anchor URLs over HTTP or IPFS: live host fetches stay with the running node on demand, and a running daemon never contacts the anchors registry.
+
+By default, a known network (`mainnet`, `preprod` or `preview`) reads the `anchors` repository under its official Stelae root (for example `oci://oci.stelae.store/cardano/mainnet/anchors`) as the published read-only user. Pass `--source` to point at another anchors repository directly (`oci://HOST/PATH`, `file://DIR`, or a directory path holding an OCI image layout — the repository itself, not a network root), with `--insecure`, `--registry-user` or `--registry-credentials-file` when a private or in-cluster registry needs them. See the [CLI reference](../reference/cli#dolos-cache-warm) for every flag.
+
+`warm` opens the archive lazily: if every candidate key is already stored and valid on disk, it opens no source and makes no registry request. When a custom network has no `--source`, or a known network's default official anchors repository holds no snapshot yet, `warm` reports `no anchors repository` and exits `0`. An explicit `--source` holding no snapshot is an error and exits `1`.
+
+### Verification, limits and report counts
+
+Every body loaded from the archive passes the same checks as a live fetch:
+
+- **Snapshot and layer verification.** `warm` checks the snapshot's `cardano.anchors` inscription and network magic against the node's genesis, then reads each needed `(kind, shard)` layer whole — checking its network magic, shard placement, ascending hash order, every record's blake2b-256 hash, uncompressed size, record count and layer digest — before admitting any record from it.
+- **Size limits.** `pool-offchain` accepts bodies up to 512 bytes; `drep-offchain` and `proposal-offchain` accept bodies up to 3,000,000 bytes (3 MB).
+
+In addition to the standard `warm` counts, the report for the three metadata namespaces includes two archive-specific counts:
+
+- **`not in the archive`**: candidate keys absent from the latest anchors snapshot. Nothing is stored and no `-failures` entry is written, so the running node still fetches the anchor's URL on demand. This does not fail the run.
+- **`over the limit`**: archive bodies larger than the namespace's size limit. Those bodies are dropped and not stored while the rest of the layer remains usable. This does not fail the run.
+
+If a layer fails verification (for example, a body hash mismatch, wrong network magic, truncated blob, or digest or record-count mismatch), that whole layer is refused: none of its records are stored, even valid bodies in the same shard, every candidate key in that shard is reported as failed on stderr, and `warm` exits `1`. Other valid layers in the same run are still read, stored and flushed to disk. If a registry read exhausts its transport retries, `warm` stops fetching further uncached layers, fails the keys in those shards with that transport error, keeps the layers already flushed, and exits `1`.
+
+### What the archive holds and does not hold
+
+The archive holds what publishers obtained from on-chain URLs (and initial backfill): every body in it is **valid** (its blake2b-256 hash matches the on-chain anchor hash), **not complete** — an anchor whose host was unreachable or served mismatched bytes when published may be missing.
+
+`warm` reads the **latest snapshot** for the candidate anchor hashes derived from the node's ledger state alone. Under `--scan`, that covers non-retired pools, registered (non-retired) DReps and unresolved governance proposals, so a retired DRep's (or retired pool's or resolved proposal's) metadata file is not filled by `--scan`, nor is any anchor no longer carried in the latest snapshot. Because `--scan` reads state alone (so rolling-history nodes do not need archive history), the DRep set is a candidate superset: a registered DRep that later cleared its anchor or re-registered without one can still retain its earlier observation hash as a candidate, which may appear under `not in the archive` if the latest snapshot no longer carries it. To warm specific historical hashes that are present in a snapshot, list their 64-digit hex hashes in a file and pass `--keys <file>`.
+
+### Running `warm` at startup
+
+Because the cache commands work on the cache file directly while the node is stopped, in Kubernetes they typically run in an init container after the snapshot restore, before `dolos daemon` starts.
+
+**Full history (`history.mode = "full"`, the default):** warm `totals` beside the three metadata namespaces:
+
+```yaml
+initContainers:
+  - name: bootstrap-and-warm
+    image: ghcr.io/txpipe/dolos:<version>
+    workingDir: /data
+    command: ["/bin/sh", "-ec"]
+    args:
+      - |
+        dolos --config /etc/dolos/dolos.toml bootstrap --skip-if-data stelae
+        dolos --config /etc/dolos/dolos.toml cache warm --namespace totals --scan
+        for ns in pool-offchain drep-offchain proposal-offchain; do
+          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
+        done
+```
+
+**Rolling history (`history.mode = "rolling"`):** omit the `totals` line. On a rolling-history node, `totals` is off (see [Pruned nodes](#pruned-nodes)) and `cache warm --namespace totals --scan` exits `1`, which would abort the `sh -e` script before any metadata warm runs. Run only the restore and the three metadata namespaces:
+
+```yaml
+initContainers:
+  - name: bootstrap-and-warm
+    image: ghcr.io/txpipe/dolos:<version>
+    workingDir: /data
+    command: ["/bin/sh", "-ec"]
+    args:
+      - |
+        dolos --config /etc/dolos/dolos.toml bootstrap --skip-if-data stelae
+        for ns in pool-offchain drep-offchain proposal-offchain; do
+          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
+        done
+```
+
+Run the `warm` steps with **no marker file**: `warm` skips entries already current on disk, opens no anchors source when every candidate anchor is already cached, picks up newly registered anchors from newer snapshots, and automatically repairs a wiped cache or a namespace format version bump after an upgrade.
+
+Note when init containers run in Kubernetes: regular `initContainers` run on every **Pod initialization** (a fresh Pod, Pod recreation, rollout, or reschedule), **not** when Kubernetes restarts only the `dolos daemon` application container inside an existing Pod after a crash. If you want archive warming to run on **every daemon start** — including in-place container restarts after a crash or cache wipe — keep `bootstrap --skip-if-data stelae` in the init container and run the offline `warm` sequence in the main container's startup command before `exec dolos daemon`:
+
+```yaml
+containers:
+  - name: dolos
+    image: ghcr.io/txpipe/dolos:<version>
+    workingDir: /data
+    command: ["/bin/sh", "-ec"]
+    args:
+      - |
+        for ns in pool-offchain drep-offchain proposal-offchain; do
+          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
+        done
+        exec dolos --config /etc/dolos/dolos.toml daemon
+```
+
+On full-history nodes, you can place `dolos --config /etc/dolos/dolos.toml cache warm --namespace totals --scan` before the metadata loop here as well, or keep it in the init container.
+
+Whether a failed metadata `warm` stops the node is the startup script's choice:
+
+- **Stop on failure** (as above, under `sh -e`): a registry outage or refused layer fails the startup step — holding the Pod in init, or preventing `dolos daemon` from starting in the main-container pattern — until the problem is resolved, ensuring the node does not start without archive warming.
+- **Start anyway**: append `|| true` only to the metadata `warm` calls — leaving `bootstrap` (and, on full-history nodes, `totals`) under `sh -e` — so a temporary archive or registry failure does not block startup; bodies already on disk remain cached, missing ones are fetched on demand by the running node, and the next Pod initialization (for the init-container pattern) or next daemon start (for the main-container startup pattern) tries the archive again:
+
+```sh
+for ns in pool-offchain drep-offchain proposal-offchain; do
+  dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan || true
+done
+```
 
 ## Metrics
 
@@ -131,4 +227,4 @@ That makes the pool lists slower with the cache off, since `/pools` and `/pools/
 
 The `/pools/extended` row was measured before pool metadata was cached, so it shows a page whose metadata is not cached yet. The cost grows with the number of pools, so on mainnet it is several times larger. `/pools/{pool_id}` reads only its own pool and is not affected.
 
-The off-chain metadata namespaces, `drep-offchain`, `proposal-offchain` and `pool-offchain` with their failures, read neither the archive nor the state, so they stay on in rolling history. They stay on while `storage.cache.enabled = false` too, as `totals` does: nothing is kept, so each request fetches again, within the same fetch limits.
+Serving the off-chain metadata namespaces (`drep-offchain`, `proposal-offchain`, `pool-offchain` and their failures) reads neither the archive nor the state, and `dolos cache warm --scan` for the three body namespaces reads the state store alone, so they stay on and can be warmed in rolling history. They stay on while `storage.cache.enabled = false` too, as `totals` does: nothing is kept, so each request fetches again, within the same fetch limits (though `dolos cache warm` requires the cache to be enabled).

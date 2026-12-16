@@ -482,16 +482,23 @@ Fills, clears, inspects and checks the cache.
 
 ### `dolos cache warm`
 
-Builds a namespace's entries ahead of the reads that would miss them, keeping those at or above the admission threshold, and prints how many it kept. Interrupted, it is run again and skips what is current.
+Builds or fills a namespace's entries ahead of the reads that would miss them, keeping those at or above the admission threshold, and prints a summary report. `totals` and `assets` build entries from the node's own data; `pool-offchain`, `drep-offchain` and `proposal-offchain` (default `minibf` feature) fill entries from the `cardano.anchors` archive and never fetch anchor URLs. Interrupted, it is run again and skips what is current.
 
-| flag | meaning |
-| ---- | ------- |
-| `--namespace NAME` | required: the namespace |
-| `--keys FILE` | the keys in a file, one per line |
-| `--previous` | the keys the namespace held when it was last cleared |
-| `--scan` | the keys the namespace finds worth warming |
+| flag | environment | meaning |
+| ---- | ----------- | ------- |
+| `--namespace NAME` | | required: `totals`, `assets`, `pool-offchain`, `drep-offchain` or `proposal-offchain` |
+| `--keys FILE` | | the keys in a file, one per line, in the namespace's text form (for the three off-chain namespaces, a 64-digit hex blake2b-256 content hash) |
+| `--previous` | | the keys the namespace held when it was last cleared |
+| `--scan` | | the keys the namespace finds worth warming (for the three off-chain namespaces, the candidate anchor hashes derived from the node's ledger state alone: non-retired pools, unresolved proposals and registered DReps, which may retain an earlier DRep observation hash after the DRep clears its anchor) |
+| `--source SOURCE` | | override the anchors repository itself (not a network root): `oci://HOST/PATH`, `file://DIR`, or a directory path holding an OCI image layout. Accepted only by `pool-offchain`, `drep-offchain` and `proposal-offchain`; defaults to `<official Stelae root>/anchors` on a known network |
+| `--insecure` | | talk to the registry over plaintext HTTP rather than HTTPS, for a loopback or in-cluster mirror only. Accepted only by `pool-offchain`, `drep-offchain` and `proposal-offchain` |
+| `--registry-user USER` | `DOLOS_STELAE_USER` | the registry user; defaults to the published read-only user when reading the configured network's official anchors repository |
+| `--registry-credentials-file PATH` | | a TOML file naming `password` or `token`, instead of `DOLOS_STELAE_PASSWORD` / `DOLOS_STELAE_TOKEN`. A secret is never a command-line argument |
 
-Exactly one of `--keys`, `--previous` and `--scan` (exit `2` otherwise).
+Exactly one of `--keys`, `--previous` and `--scan` is required (exit `2` otherwise).
+
+- **Prints:** one summary line on stdout (no `--format json`): for `totals` and `assets`, distinct keys, watermark, elapsed time, kept count and bytes on disk, below-admission count, refused or evicted count, already-current count and failed count; for `pool-offchain`, `drep-offchain` and `proposal-offchain`, the same counts plus `not in the archive` and `over the limit`. When a custom network has no `--source` or a known network's default official anchors repository holds no snapshot yet, it prints `<namespace>: no anchors repository: <reason>` instead. Per-key and layer errors go to stderr.
+- **Exits:** `0` completed with no failed keys (including entries skipped as already current, `not in the archive`, `over the limit`, below admission or evicted, and a custom or default official network with no published anchors repository yet); `1` on an error — a locked store, cache disabled, an unsupported or off namespace, `--source` or `--insecure` passed for `totals` or `assets`, an explicit `--source` holding no snapshot or a snapshot for another network, a refused archive layer, an exhausted registry transport, or any key that failed to build; `2` on a malformed command line (missing `--namespace`, missing or conflicting `--keys`/`--previous`/`--scan`, invalid `--source` value, or an unknown flag).
 
 ### `dolos cache clear`
 
@@ -512,7 +519,7 @@ Each namespace's entries, bytes on disk, format version and watermarks.
 
 ### `dolos cache verify`
 
-Rebuilds a random sample of entries without the cache and compares the answers.
+Rebuilds a random sample of entries without the cache and compares the answers; for `pool-offchain`, `drep-offchain` and `proposal-offchain`, checks each sampled stored body against its blake2b-256 content hash without opening the anchors archive.
 
 | flag | meaning |
 | ---- | ------- |
