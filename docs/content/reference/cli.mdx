@@ -489,7 +489,7 @@ Builds or fills a namespace's entries ahead of the reads that would miss them, k
 | `--namespace NAME` | | required: `totals`, `assets`, `pool-offchain`, `drep-offchain` or `proposal-offchain` |
 | `--keys FILE` | | the keys in a file, one per line, in the namespace's text form (for the three off-chain namespaces, a 64-digit hex blake2b-256 content hash) |
 | `--previous` | | the keys the namespace held when it was last cleared |
-| `--scan` | | the keys the namespace finds worth warming (for the three off-chain namespaces, the active anchor hashes in the node's ledger state, reading state alone) |
+| `--scan` | | the keys the namespace finds worth warming (for the three off-chain namespaces, the candidate anchor hashes derived from the node's ledger state alone: non-retired pools, unresolved proposals and registered DReps, which may retain an earlier DRep observation hash after the DRep clears its anchor) |
 | `--source SOURCE` | | override the anchors repository itself (not a network root): `oci://HOST/PATH`, `file://DIR`, or a directory path holding an OCI image layout. Accepted only by `pool-offchain`, `drep-offchain` and `proposal-offchain`; defaults to `<official Stelae root>/anchors` on a known network |
 | `--insecure` | | talk to the registry over plaintext HTTP rather than HTTPS, for a loopback or in-cluster mirror only. Accepted only by `pool-offchain`, `drep-offchain` and `proposal-offchain` |
 | `--registry-user USER` | `DOLOS_STELAE_USER` | the registry user; defaults to the published read-only user when reading the configured network's official anchors repository |

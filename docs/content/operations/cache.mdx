@@ -91,7 +91,7 @@ The `dolos cache` commands work on the cache file directly, so they run with the
 - `dolos cache warm --namespace <ns>` fills entries ahead of the requests that would miss them, keeping those at or above the admission threshold, and prints how many it kept, their bytes on disk and the time taken. It also counts the entries the disk budget refused or evicted, including entries already current that a later one evicted. Each namespace has one fixed content source: `totals` and `assets` build entries from the node's own state and archive; `pool-offchain`, `drep-offchain` and `proposal-offchain` read verified bodies from the `cardano.anchors` archive (see [Warming off-chain metadata](#warming-off-chain-metadata)). `warm` takes one source of keys, and builds a key listed twice once:
   - `--keys <file>`: one key per line. For `totals`, a key is an address, a payment credential (`addr_vkh…` or `script…`) or a stake address. For `assets`, a key is an asset's subject in hex, its policy id followed by its name, as `/assets/{subject}` takes it. For `pool-offchain`, `drep-offchain` and `proposal-offchain`, a key is a 32-byte blake2b-256 content hash in hex (64 hex digits).
   - `--previous`: the keys the namespace held when it was last cleared, to restore a cache after `clear`.
-  - `--scan`: the keys the namespace finds worth warming. For `totals`, every credential whose rows in a single sealed epoch reach 4,096 unit sums. For `assets`, every asset a sealed epoch first minted: the whole namespace. It refuses an archive whose seals listed assets without indexing their first mint, as seals before the asset index did, and names `dolos data rebuild --rewrite-logs` (an in-place rebuild, so run it with `--yes`). For `pool-offchain`, `drep-offchain` and `proposal-offchain`, the metadata anchor hashes the node's ledger state currently holds: non-retired pools, registered DReps and unresolved governance proposals.
+  - `--scan`: the keys the namespace finds worth warming. For `totals`, every credential whose rows in a single sealed epoch reach 4,096 unit sums. For `assets`, every asset a sealed epoch first minted: the whole namespace. It refuses an archive whose seals listed assets without indexing their first mint, as seals before the asset index did, and names `dolos data rebuild --rewrite-logs` (an in-place rebuild, so run it with `--yes`). For `pool-offchain`, `drep-offchain` and `proposal-offchain`, the candidate metadata anchor hashes derived from the node's ledger state alone: non-retired pools, registered DReps and unresolved governance proposals.
 
   `warm` makes its entries durable every 30 seconds. If it is interrupted, run it again: it skips the entries already current. An `assets` entry is current at the watermark only if it starts at the asset's first mint, so after `dolos data rebuild --rewrite-logs --yes` moves a first mint, `warm` builds that entry again. A wiped cache (`clear`, a deleted or recreated cache file) or a namespace format version bump on upgrade is repaired by the next `warm` run.
 - `dolos cache clear --namespace <ns>` wipes one namespace, and `--all` every one. The keys they held are recorded for `warm --previous`.
@@ -126,11 +126,13 @@ If a layer fails verification (for example, a body hash mismatch, wrong network 
 
 The archive holds what publishers obtained from on-chain URLs (and initial backfill): every body in it is **valid** (its blake2b-256 hash matches the on-chain anchor hash), **not complete** — an anchor whose host was unreachable or served mismatched bytes when published may be missing.
 
-`warm` reads the **latest snapshot** for the anchors the node's ledger state holds. Under `--scan`, that means active (non-retired) pools, registered (non-retired) DReps and unresolved governance proposals, so a retired DRep's (or retired pool's or resolved proposal's) metadata file is not filled by `--scan`, nor is any anchor no longer carried in the latest snapshot. To warm specific historical hashes that are present in a snapshot, list their 64-digit hex hashes in a file and pass `--keys <file>`.
+`warm` reads the **latest snapshot** for the candidate anchor hashes derived from the node's ledger state alone. Under `--scan`, that covers non-retired pools, registered (non-retired) DReps and unresolved governance proposals, so a retired DRep's (or retired pool's or resolved proposal's) metadata file is not filled by `--scan`, nor is any anchor no longer carried in the latest snapshot. Because `--scan` reads state alone (so rolling-history nodes do not need archive history), the DRep set is a candidate superset: a registered DRep that later cleared its anchor or re-registered without one can still retain its earlier observation hash as a candidate, which may appear under `not in the archive` if the latest snapshot no longer carries it. To warm specific historical hashes that are present in a snapshot, list their 64-digit hex hashes in a file and pass `--keys <file>`.
 
 ### Running `warm` at startup
 
-Because the cache commands run offline while the node is stopped, the typical pattern in a container deployment is an init container that runs after the snapshot restore, before `dolos daemon` starts:
+Because the cache commands work on the cache file directly while the node is stopped, in Kubernetes they typically run in an init container after the snapshot restore, before `dolos daemon` starts.
+
+**Full history (`history.mode = "full"`, the default):** warm `totals` beside the three metadata namespaces:
 
 ```yaml
 initContainers:
@@ -147,12 +149,46 @@ initContainers:
         done
 ```
 
-Run the `warm` steps on every start with **no marker file**: `warm` skips entries already current on disk, opens no anchors source when every metadata anchor is already cached, picks up newly registered anchors from newer snapshots after a restart, and automatically repairs a wiped cache or a namespace format version bump after an upgrade.
+**Rolling history (`history.mode = "rolling"`):** omit the `totals` line. On a rolling-history node, `totals` is off (see [Pruned nodes](#pruned-nodes)) and `cache warm --namespace totals --scan` exits `1`, which would abort the `sh -e` script before any metadata warm runs. Run only the restore and the three metadata namespaces:
 
-Whether a failed metadata `warm` stops the node is the init script's choice:
+```yaml
+initContainers:
+  - name: bootstrap-and-warm
+    image: ghcr.io/txpipe/dolos:<version>
+    workingDir: /data
+    command: ["/bin/sh", "-ec"]
+    args:
+      - |
+        dolos --config /etc/dolos/dolos.toml bootstrap --skip-if-data stelae
+        for ns in pool-offchain drep-offchain proposal-offchain; do
+          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
+        done
+```
 
-- **Stop on failure** (as above, under `sh -e`): a registry outage or refused layer holds the pod in init until the problem is resolved, ensuring the node does not start without archive warming.
-- **Start anyway**: append `|| true` to the metadata `warm` calls so a temporary archive or registry failure does not block startup; bodies already on disk remain cached, missing ones are fetched on demand by the running node, and the next restart tries the archive again:
+Run the `warm` steps with **no marker file**: `warm` skips entries already current on disk, opens no anchors source when every candidate anchor is already cached, picks up newly registered anchors from newer snapshots, and automatically repairs a wiped cache or a namespace format version bump after an upgrade.
+
+Note when init containers run in Kubernetes: regular `initContainers` run on every **Pod initialization** (a fresh Pod, Pod recreation, rollout, or reschedule), **not** when Kubernetes restarts only the `dolos daemon` application container inside an existing Pod after a crash. If you want archive warming to run on **every daemon start** — including in-place container restarts after a crash or cache wipe — keep `bootstrap --skip-if-data stelae` in the init container and run the offline `warm` sequence in the main container's startup command before `exec dolos daemon`:
+
+```yaml
+containers:
+  - name: dolos
+    image: ghcr.io/txpipe/dolos:<version>
+    workingDir: /data
+    command: ["/bin/sh", "-ec"]
+    args:
+      - |
+        for ns in pool-offchain drep-offchain proposal-offchain; do
+          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
+        done
+        exec dolos --config /etc/dolos/dolos.toml daemon
+```
+
+On full-history nodes, you can place `dolos --config /etc/dolos/dolos.toml cache warm --namespace totals --scan` before the metadata loop here as well, or keep it in the init container.
+
+Whether a failed metadata `warm` stops the node is the startup script's choice:
+
+- **Stop on failure** (as above, under `sh -e`): a registry outage or refused layer fails the startup step — holding the Pod in init, or preventing `dolos daemon` from starting in the main-container pattern — until the problem is resolved, ensuring the node does not start without archive warming.
+- **Start anyway**: append `|| true` only to the metadata `warm` calls — leaving `bootstrap` (and, on full-history nodes, `totals`) under `sh -e` — so a temporary archive or registry failure does not block startup; bodies already on disk remain cached, missing ones are fetched on demand by the running node, and the next Pod initialization (for the init-container pattern) or next daemon start (for the main-container startup pattern) tries the archive again:
 
 ```sh
 for ns in pool-offchain drep-offchain proposal-offchain; do
