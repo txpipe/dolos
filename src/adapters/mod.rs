@@ -1,7 +1,6 @@
 pub mod metrics;
 pub mod storage;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use dolos_cardano::CardanoLogic;
@@ -206,65 +205,21 @@ impl pallas::interop::utxorpc::LedgerContext for DomainAdapter {
         &self,
         refs: &[pallas::interop::utxorpc::TxoRef],
     ) -> Option<pallas::interop::utxorpc::UtxoMap> {
-        let dolos_refs: Vec<TxoRef> = refs.iter().map(|x| TxoRef::from(*x)).collect();
-        let mut result: pallas::interop::utxorpc::UtxoMap =
-            dolos_core::StateStore::get_utxos(self.state(), dolos_refs)
-                .ok()?
+        let refs: Vec<TxoRef> = refs.iter().map(|x| (*x).into()).collect();
+        let utxos = dolos_cardano::utxoset::resolve_utxos(self, &refs)?;
+
+        Some(
+            utxos
                 .into_iter()
-                .map(|(k, v)| {
-                    let era = v.era().try_into().expect("era out of range");
-                    (k.into(), (era, v.cbor().to_vec()))
+                .map(|(k, EraCbor(era, cbor))| {
+                    let era = era.try_into().expect("era out of range");
+                    (k.into(), (era, cbor))
                 })
-                .collect();
-
-        let missing: Vec<_> = refs.iter().filter(|r| !result.contains_key(r)).collect();
-        if missing.is_empty() {
-            return Some(result);
-        }
-
-        let mut by_tx: HashMap<Vec<u8>, Vec<&pallas::interop::utxorpc::TxoRef>> = HashMap::new();
-        for txo_ref in &missing {
-            by_tx.entry(txo_ref.0.to_vec()).or_default().push(txo_ref);
-        }
-
-        for (tx_hash_bytes, txo_refs) in by_tx {
-            let Ok(Some(slot)) = self.archive().slot_by_tx_hash(&tx_hash_bytes) else {
-                continue;
-            };
-            let Ok(Some(block_bytes)) = self.archive().get_block_by_slot(&slot) else {
-                continue;
-            };
-            let Ok(block) = MultiEraBlock::decode(&block_bytes) else {
-                continue;
-            };
-
-            let block_txs = block.txs();
-            let Some(tx) = block_txs
-                .iter()
-                .find(|tx| tx.hash().as_ref() == tx_hash_bytes.as_slice())
-            else {
-                continue;
-            };
-
-            let outputs = tx.outputs();
-            let era = block.era();
-
-            for txo_ref in txo_refs {
-                let Some(output) = outputs.get(txo_ref.1 as usize) else {
-                    continue;
-                };
-                result.insert(*txo_ref, (era, output.encode()));
-            }
-        }
-
-        Some(result)
+                .collect(),
+        )
     }
 
     fn get_slot_timestamp(&self, slot: u64) -> Option<u64> {
-        let time = dolos_cardano::eras::load_era_summary::<Self>(self.state())
-            .ok()?
-            .slot_time(slot);
-
-        Some(time)
+        dolos_cardano::eras::slot_timestamp(self, slot)
     }
 }

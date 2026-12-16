@@ -469,6 +469,13 @@ pub fn load_active_era<D: Domain>(state: &D::State) -> Result<(EraKey, EraState)
     }
 }
 
+/// The wall-clock time of `slot`, in UNIX seconds.
+pub fn slot_timestamp<D: Domain>(domain: &D, slot: BlockSlot) -> Option<u64> {
+    let eras = load_era_summary::<D>(domain.state()).ok()?;
+
+    Some(eras.slot_time(slot))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
