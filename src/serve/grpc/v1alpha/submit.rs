@@ -204,10 +204,15 @@ where
             _ => return Err(Status::invalid_argument("missing or unsupported tx type")),
         };
 
-        let chain = self.domain.read_chain();
+        let query = dolos_core::AsyncQueryFacade::new(self.domain.clone());
 
-        let result = self.domain.validate_tx(&chain, &tx_raw);
-        let result = tx_eval_to_u5c(result);
+        let result = query
+            .run_blocking(move |domain| {
+                let chain = domain.read_chain();
+                Ok(tx_eval_to_u5c(domain.validate_tx(&chain, &tx_raw)))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("failed to evaluate tx: {e}")))?;
 
         let report = AnyChainEval {
             chain: Some(Chain::Cardano(result)),

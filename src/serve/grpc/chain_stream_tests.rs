@@ -31,21 +31,21 @@ type MeasuredDomain = ToyDomain<MeasuredStores<MemoryStores>>;
 
 /// A domain that counts the ledger lookups made through it.
 #[derive(Clone)]
-struct CountingLedger {
+pub(super) struct CountingLedger {
     domain: MeasuredDomain,
     lookups: Arc<AtomicUsize>,
 }
 
 /// What mapping one event asked for.
 #[derive(Debug, PartialEq)]
-struct Cost {
-    lookups: usize,
-    mapped_txs: usize,
-    block_reads: u64,
+pub(super) struct Cost {
+    pub(super) lookups: usize,
+    pub(super) mapped_txs: usize,
+    pub(super) block_reads: u64,
 }
 
 impl CountingLedger {
-    fn over(blocks: &[RawBlock]) -> Self {
+    pub(super) fn over(blocks: &[RawBlock]) -> Self {
         let domain = MeasuredDomain::with_backend(
             Arc::new(dolos_cardano::include::devnet::load()),
             CardanoLogicConfig::default(),
@@ -60,7 +60,7 @@ impl CountingLedger {
         }
     }
 
-    fn cost_of(&self, work: impl FnOnce()) -> Cost {
+    pub(super) fn cost_of(&self, work: impl FnOnce()) -> Cost {
         self.lookups.store(0, Ordering::Relaxed);
         self.domain.archive().counters.reset();
         MAPPED_TXS.set(0);

@@ -1,7 +1,6 @@
 use futures_core::Stream;
 use futures_util::TryStreamExt as _;
 use itertools::Itertools;
-use pallas::interop::utxorpc::v1beta as interop;
 use pallas::interop::utxorpc::v1beta::spec::sync::BlockRef;
 use pallas::interop::utxorpc::v1beta::{spec as u5c, Mapper};
 use pallas::interop::utxorpc::LedgerContext;
@@ -11,6 +10,7 @@ use tonic::{Request, Response, Status};
 
 use crate::prelude::*;
 use crate::serve::grpc::block_ledger::{slot_timestamp_ms, BlockLedger};
+use crate::serve::grpc::block_lookup::{find_block_body, find_block_slot};
 use crate::serve::grpc::convert::chain_stream_status;
 use crate::serve::grpc::masking::BlockMask;
 use crate::serve::grpc::stream::ChainStream;
@@ -24,38 +24,92 @@ fn u5c_to_chain_point(block_ref: u5c::sync::BlockRef) -> Result<ChainPoint, Stat
     ))
 }
 
-fn raw_to_anychain<C: LedgerContext>(
-    mapper: &Mapper<C>,
-    body: &BlockBody,
+pub(crate) fn raw_to_anychain<L: LedgerContext>(
+    ledger: &L,
+    body: BlockBody,
     mask: BlockMask,
-) -> u5c::sync::AnyChainBlock {
-    u5c::sync::AnyChainBlock {
+) -> Result<u5c::sync::AnyChainBlock, DomainError> {
+    let chain = if mask.chain {
+        let block = MultiEraBlock::decode(&body).map_err(ArchiveError::from)?;
+        let mapped = Mapper::new(BlockLedger::resolve(ledger, &block))
+            .omit_absent_datums()
+            .map_block(&block);
+        Some(u5c::sync::any_chain_block::Chain::Cardano(mapped))
+    } else {
+        None
+    };
+
+    Ok(u5c::sync::AnyChainBlock {
         native_bytes: if mask.native_bytes {
-            body.to_vec().into()
+            body.into()
         } else {
             Default::default()
         },
-        chain: if mask.chain {
-            u5c::sync::any_chain_block::Chain::Cardano(mapper.map_block_cbor(body)).into()
-        } else {
-            None
-        },
-    }
+        chain,
+    })
 }
 
-fn raw_to_blockref<C: LedgerContext>(
-    mapper: &Mapper<C>,
+pub(crate) fn raw_to_blockref<L: LedgerContext>(
+    ledger: &L,
     body: &BlockBody,
-) -> Option<u5c::sync::BlockRef> {
-    let block = mapper.map_block_cbor(body);
-    let header = block.header?;
+) -> Result<u5c::sync::BlockRef, DomainError> {
+    let block = MultiEraBlock::decode(body).map_err(ArchiveError::from)?;
 
-    Some(u5c::sync::BlockRef {
-        slot: header.slot,
-        hash: header.hash,
-        height: header.height,
-        timestamp: block.timestamp,
+    Ok(BlockRef {
+        slot: block.slot(),
+        hash: block.hash().to_vec().into(),
+        height: block.number(),
+        timestamp: slot_timestamp_ms(ledger, block.slot()),
     })
+}
+
+fn read_history_page<D: Domain + LedgerContext>(
+    domain: &D,
+    start_token: Option<&u5c::sync::BlockRef>,
+    max_items: u32,
+) -> Result<(Vec<BlockBody>, Option<u5c::sync::BlockRef>), Status> {
+    let from = match start_token {
+        Some(br) => {
+            let slot = find_block_slot(domain, &br.hash, br.height, br.slot)
+                .map_err(|_| Status::internal("Failed to query chain service."))?;
+
+            match slot {
+                Some(s) => Some(s),
+                None if !br.hash.is_empty() || br.height != 0 || br.slot != 0 => {
+                    return Err(Status::not_found(format!(
+                        "Failed to find block for start_token: {br:?}"
+                    )));
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+
+    if max_items > MAX_DUMP_HISTORY_ITEMS {
+        return Err(Status::invalid_argument(format!(
+            "max_items must be less than or equal to {MAX_DUMP_HISTORY_ITEMS}"
+        )));
+    }
+
+    let mut range = domain
+        .archive()
+        .get_range(from, None)
+        .map_err(|_| Status::internal("cant query archive"))?;
+
+    let raw_items: Vec<BlockBody> = range
+        .by_ref()
+        .take(max_items as usize)
+        .map(|(_, body)| body)
+        .collect();
+
+    let next_token = range
+        .next()
+        .map(|(_, body)| raw_to_blockref(domain, &body))
+        .transpose()
+        .map_err(|e| Status::internal(format!("Failed to decode block: {e}")))?;
+
+    Ok((raw_items, next_token))
 }
 
 fn point_to_blockref(point: &ChainPoint, timestamp: u64) -> u5c::sync::BlockRef {
@@ -140,7 +194,6 @@ where
     C: CancelToken,
 {
     domain: D,
-    mapper: interop::Mapper<D>,
     cancel: C,
 }
 
@@ -150,13 +203,7 @@ where
     C: CancelToken,
 {
     pub fn new(domain: D, cancel: C) -> Self {
-        let mapper = Mapper::new(domain.clone()).omit_absent_datums();
-
-        Self {
-            domain,
-            mapper,
-            cancel,
-        }
+        Self { domain, cancel }
     }
 }
 
@@ -185,36 +232,28 @@ where
 
         let query = dolos_core::AsyncQueryFacade::new(self.domain.clone());
 
-        let mut out = Vec::new();
-        for br in message.r#ref.iter() {
-            let mut body: Option<BlockBody> = None;
+        let mut out = Vec::with_capacity(message.r#ref.len());
+        for br in &message.r#ref {
+            let hash = br.hash.to_vec();
+            let height = br.height;
+            let slot = br.slot;
 
-            if !br.hash.is_empty() {
-                body = query
-                    .block_by_hash(br.hash.to_vec())
-                    .await
-                    .map_err(|_| Status::internal("Failed to query chain service."))?;
-            }
+            let mapped = query
+                .run_blocking(move |domain| {
+                    let Some(body) = find_block_body(&domain, &hash, height, slot)? else {
+                        return Ok(None);
+                    };
 
-            if body.is_none() && br.height != 0 {
-                body = query
-                    .block_by_number(br.height)
-                    .await
-                    .map_err(|_| Status::internal("Failed to query chain service."))?;
-            }
+                    Ok(Some(raw_to_anychain(&domain, body, mask)?))
+                })
+                .await
+                .map_err(|_| Status::internal("Failed to query chain service."))?;
 
-            if body.is_none() && br.slot != 0 {
-                body = query
-                    .block_by_slot(br.slot)
-                    .await
-                    .map_err(|_| Status::internal("Failed to query chain service."))?;
-            }
-
-            let Some(body) = body else {
+            let Some(block) = mapped else {
                 return Err(Status::not_found(format!("Failed to find block: {br:?}")));
             };
 
-            out.push(raw_to_anychain(&self.mapper, &body, mask));
+            out.push(block);
         }
 
         let response = u5c::sync::FetchBlockResponse { block: out };
@@ -235,65 +274,46 @@ where
                 .unwrap_or_default(),
         );
 
-        let mut from = None;
-
-        if let Some(ref br) = msg.start_token {
-            let mut slot: Option<u64> = None;
-
-            if !br.hash.is_empty() {
-                slot = self
-                    .domain
-                    .archive()
-                    .slot_by_block_hash(&br.hash)
-                    .map_err(|_| Status::internal("Failed to query chain service."))?;
-            }
-
-            if slot.is_none() && br.height != 0 {
-                slot = self
-                    .domain
-                    .archive()
-                    .slot_by_block_number(br.height)
-                    .map_err(|_| Status::internal("Failed to query chain service."))?;
-            }
-
-            if slot.is_none() && br.slot != 0 {
-                slot = Some(br.slot);
-            }
-
-            from = match slot {
-                Some(s) => Some(s),
-                None if !br.hash.is_empty() || br.height != 0 || br.slot != 0 => {
-                    return Err(Status::not_found(format!(
-                        "Failed to find block for start_token: {br:?}"
-                    )));
-                }
-                None => None,
-            };
-        }
-
-        if msg.max_items > MAX_DUMP_HISTORY_ITEMS {
+        if msg.start_token.is_none() && msg.max_items > MAX_DUMP_HISTORY_ITEMS {
             return Err(Status::invalid_argument(format!(
                 "max_items must be less than or equal to {MAX_DUMP_HISTORY_ITEMS}"
             )));
         }
 
-        let len = msg.max_items as usize;
+        let query = dolos_core::AsyncQueryFacade::new(self.domain.clone());
 
-        let mut range = self
-            .domain
-            .archive()
-            .get_range(from, None)
-            .map_err(|_| Status::internal("cant query archive"))?;
+        let (raw_items, next_token) = query
+            .run_blocking(move |domain| {
+                Ok(read_history_page(
+                    &domain,
+                    msg.start_token.as_ref(),
+                    msg.max_items,
+                ))
+            })
+            .await
+            .map_err(|_| Status::internal("cant query archive"))??;
 
-        let items = range
-            .by_ref()
-            .take(len)
-            .map(|(_, body)| raw_to_anychain(&self.mapper, &body, mask))
-            .collect();
-
-        let next_token = range
-            .next()
-            .and_then(|(_, body)| raw_to_blockref(&self.mapper, &body));
+        let mut items = Vec::with_capacity(raw_items.len());
+        if mask.chain {
+            for body in raw_items {
+                let block = query
+                    .run_blocking(move |domain| raw_to_anychain(&domain, body, mask))
+                    .await
+                    .map_err(|e| Status::internal(format!("Failed to map block: {e}")))?;
+                items.push(block);
+            }
+        } else {
+            for body in raw_items {
+                items.push(u5c::sync::AnyChainBlock {
+                    native_bytes: if mask.native_bytes {
+                        body.into()
+                    } else {
+                        Default::default()
+                    },
+                    chain: None,
+                });
+            }
+        }
 
         let response = u5c::sync::DumpHistoryResponse {
             block: items,

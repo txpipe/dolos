@@ -169,7 +169,7 @@ pub(crate) mod tests {
 
     /// Hold a permit of `limiter` inside a running blocking closure until the
     /// returned sender fires (or drops).
-    async fn hold_permit(
+    pub(crate) async fn hold_permit(
         limiter: &dolos_core::QueryLimiter,
     ) -> (
         tokio::sync::oneshot::Sender<()>,

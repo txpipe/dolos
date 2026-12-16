@@ -11,6 +11,7 @@ pub(crate) mod block_refs;
 mod era_table_tests;
 
 mod block_ledger;
+mod block_lookup;
 #[cfg(test)]
 mod chain_stream_tests;
 mod convert;
@@ -19,6 +20,8 @@ mod fairness_tests;
 mod masking;
 mod metrics;
 mod stream;
+#[cfg(test)]
+mod unary_sync_tests;
 mod v1alpha;
 mod v1beta;
 
