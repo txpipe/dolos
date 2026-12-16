@@ -556,6 +556,9 @@ pub enum Error {
     #[error("chain error: {0}")]
     Chain(#[from] dolos_core::ChainError),
 
+    #[error("reading active anchors: {0}")]
+    Anchors(#[from] dolos_cardano::AnchorsError),
+
     /// A block the archive holds and this profile cannot read the header of.
     /// The `blocks` codec takes the hash as an input, so deriving it is the
     /// export driver's job and a failure to is export's error, not the codec's.
