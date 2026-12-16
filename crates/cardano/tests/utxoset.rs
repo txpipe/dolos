@@ -1,20 +1,23 @@
 //! Resolving outputs through the stores, live and spent.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use dolos_cardano::{
-    indexes::CardanoIndexDeltaBuilder, ledger_context::resolve_utxos, CardanoLogicConfig,
+    indexes::CardanoIndexDeltaBuilder, utxoset::resolve_utxos, CardanoLogicConfig,
 };
 use dolos_core::{
     ArchiveStore as _, ArchiveWriter as _, ChainPoint, Domain as _, EraCbor, StateStore as _,
-    StateWriter as _, UtxoSetDelta, UtxoValue,
+    StateWriter as _, TxoRef, UtxoSetDelta, UtxoValue,
 };
 use dolos_testing::{
     measured::MeasuredStores,
     synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
     toy_domain::{MemoryStores, ToyDomain},
 };
-use pallas::{interop::utxorpc::TxoRef, ledger::traverse::MultiEraBlock};
+use pallas::ledger::traverse::MultiEraBlock;
 
 #[test]
 fn spent_outputs_come_from_one_read_of_each_source_block() {
@@ -53,7 +56,7 @@ fn spent_outputs_come_from_one_read_of_each_source_block() {
     }
     writer.commit().unwrap();
 
-    let outputs: Vec<(TxoRef, _)> = blocks
+    let outputs: Vec<(TxoRef, EraCbor)> = blocks
         .iter()
         .flat_map(|(_, block)| {
             block.txs().into_iter().flat_map(|tx| {
@@ -61,7 +64,12 @@ fn spent_outputs_come_from_one_read_of_each_source_block() {
                 let encoded: Vec<_> = outputs
                     .iter()
                     .enumerate()
-                    .map(|(i, x)| ((tx.hash(), i as u32), (block.era(), x.encode())))
+                    .map(|(i, x)| {
+                        (
+                            TxoRef(tx.hash(), i as u32),
+                            EraCbor(block.era().into(), x.encode()),
+                        )
+                    })
                     .collect();
                 encoded
             })
@@ -71,11 +79,8 @@ fn spent_outputs_come_from_one_read_of_each_source_block() {
     let last: BTreeSet<_> = blocks[2].1.txs().iter().map(|tx| tx.hash()).collect();
     let live = outputs
         .iter()
-        .filter(|((hash, _), _)| last.contains(hash))
-        .map(|(txo, (era, cbor))| {
-            let output = EraCbor((*era).into(), cbor.clone());
-            ((*txo).into(), Arc::new(UtxoValue::new(output, None)))
-        })
+        .filter(|(txo, _)| last.contains(&txo.0))
+        .map(|(txo, output)| (txo.clone(), Arc::new(UtxoValue::new(output.clone(), None))))
         .collect();
 
     let writer = domain.state().start_writer().unwrap();
@@ -87,18 +92,21 @@ fn spent_outputs_come_from_one_read_of_each_source_block() {
         .unwrap();
     writer.commit().unwrap();
 
-    let no_such_output = (outputs[0].0 .0, 999);
-    let no_such_tx = ([0xff; 32].into(), 0);
+    let no_such_output = TxoRef(outputs[0].0 .0, 999);
+    let no_such_tx = TxoRef([0xff; 32].into(), 0);
 
     let refs: Vec<TxoRef> = outputs
         .iter()
-        .map(|(txo, _)| *txo)
+        .map(|(txo, _)| txo.clone())
         .chain([no_such_output, no_such_tx])
         .collect();
 
     domain.archive().counters.reset();
     let resolved = resolve_utxos(&domain, &refs).unwrap();
 
-    assert_eq!(resolved, outputs.into_iter().collect());
+    assert_eq!(
+        resolved,
+        outputs.into_iter().collect::<HashMap<TxoRef, EraCbor>>()
+    );
     assert_eq!(domain.archive().counters.snapshot().block_reads, 2);
 }

@@ -1,6 +1,6 @@
 use dolos_core::*;
 use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput, MultiEraTx};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::owned::OwnedMultiEraOutput;
@@ -196,6 +196,74 @@ pub fn build_custom_utxos_delta(
     }
 
     Ok(delta)
+}
+
+/// Resolve `refs` from the state store, and the ones it no longer holds from
+/// the archived blocks that produced them.
+///
+/// Each source block is read and decoded once per call, however many of the
+/// refs it produced. A ref neither store knows is left out; `None` means the
+/// state store failed.
+pub fn resolve_utxos<D: Domain>(domain: &D, refs: &[TxoRef]) -> Option<HashMap<TxoRef, EraCbor>> {
+    let live = domain.state().get_utxos(refs.to_vec()).ok()?;
+
+    let mut resolved: HashMap<TxoRef, EraCbor> = live
+        .into_iter()
+        .map(|(k, v)| (k, Arc::unwrap_or_clone(v).output))
+        .collect();
+
+    let mut spent: HashMap<TxHash, Vec<TxoIdx>> = HashMap::new();
+    for txo in refs.iter().filter(|x| !resolved.contains_key(x)) {
+        spent.entry(txo.0).or_default().push(txo.1);
+    }
+
+    let mut by_slot: BTreeMap<BlockSlot, HashMap<TxHash, Vec<TxoIdx>>> = BTreeMap::new();
+    for (tx_hash, indexes) in spent {
+        if let Ok(Some(slot)) = domain.archive().slot_by_tx_hash(tx_hash.as_ref()) {
+            by_slot.entry(slot).or_default().insert(tx_hash, indexes);
+        }
+    }
+
+    for (slot, wanted) in by_slot {
+        let Ok(Some(body)) = domain.archive().get_block_by_slot(&slot) else {
+            continue;
+        };
+        let Ok(block) = MultiEraBlock::decode(&body) else {
+            continue;
+        };
+
+        collect_outputs(&block, wanted, &mut resolved);
+    }
+
+    Some(resolved)
+}
+
+/// Add the `wanted` outputs of `block`'s transactions to `resolved`.
+fn collect_outputs(
+    block: &MultiEraBlock,
+    mut wanted: HashMap<TxHash, Vec<TxoIdx>>,
+    resolved: &mut HashMap<TxoRef, EraCbor>,
+) {
+    for tx in block.txs() {
+        if wanted.is_empty() {
+            return;
+        }
+
+        let tx_hash = tx.hash();
+        let Some(indexes) = wanted.remove(&tx_hash) else {
+            continue;
+        };
+
+        let outputs = tx.outputs();
+        for index in indexes {
+            if let Some(output) = outputs.get(index as usize) {
+                resolved.insert(
+                    TxoRef(tx_hash, index),
+                    EraCbor(block.era().into(), output.encode()),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
