@@ -16,5 +16,8 @@ mod query;
 
 pub use delta::{utxo_index_delta_from_utxo_delta, utxo_tags, CardanoIndexDeltaBuilder};
 pub use dimensions::{archive as archive_dimensions, utxo as utxo_dimensions};
-pub use ext::{pool_certs_in, CardanoArchiveIndexExt, CardanoStateIndexExt, PoolCert};
+pub(crate) use ext::drep_cert_of;
+pub use ext::{
+    drep_certs_in, pool_certs_in, CardanoArchiveIndexExt, CardanoStateIndexExt, DRepCert, PoolCert,
+};
 pub use query::{AsyncCardanoQueryExt, ScriptData, ScriptLanguage, SlotOrder};

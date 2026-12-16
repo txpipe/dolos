@@ -21,6 +21,7 @@ pub mod math_macros;
 pub mod pallas_extras;
 
 // machinery
+pub mod anchors;
 pub mod cip151;
 pub mod cip25;
 pub mod cip68;
@@ -57,6 +58,7 @@ pub mod include;
 #[cfg(feature = "include-genesis")]
 pub mod networks;
 
+pub use anchors::{active_anchors, candidate_anchors, ActiveAnchors, AnchorsError};
 pub use eras::*;
 pub use model::*;
 pub use utils::{mutable_slots, network_from_genesis};

@@ -4,10 +4,15 @@
 //! lookups to any `StateStore`, and `CardanoArchiveIndexExt`, which adds the
 //! history lookups to any `ArchiveStore`.
 
+use std::ops::Deref as _;
+
 use dolos_core::{keys, ArchiveError, ArchiveStore, BlockSlot, StateError, StateStore, UtxoSet};
 use pallas::ledger::{
-    primitives::{Epoch, StakeCredential},
-    traverse::MultiEraBlock,
+    primitives::{
+        conway::{Anchor, Certificate as ConwayCert, DRep},
+        Epoch, StakeCredential,
+    },
+    traverse::{MultiEraBlock, MultiEraCert},
 };
 
 use super::dimensions::{archive, utxo};
@@ -20,6 +25,17 @@ pub enum PoolCert {
     Registration,
     /// A retirement taking effect at the start of the epoch it names.
     Retirement(Epoch),
+}
+
+/// What a DRep lifecycle certificate did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DRepCert {
+    /// A registration, with the anchor it carried.
+    Registration(Option<Anchor>),
+    /// An update, with the anchor it carried.
+    Update(Option<Anchor>),
+    /// A deregistration.
+    Deregistration,
 }
 
 /// The certificates of `operator` in the valid transactions of `block`, in
@@ -50,6 +66,53 @@ pub fn pool_certs_in(block: &MultiEraBlock, operator: &PoolHash) -> Vec<(CertPos
     }
 
     out
+}
+
+/// The lifecycle certificates (registrations, updates and deregistrations) of
+/// `drep` in the valid transactions of `block`, in chain order.
+pub fn drep_certs_in(block: &MultiEraBlock, drep: &DRep) -> Vec<(CertPosition, DRepCert)> {
+    let mut out = Vec::new();
+
+    for (tx_index, tx) in block.txs().iter().enumerate() {
+        if !tx.is_valid() {
+            continue;
+        }
+
+        for (cert_index, cert) in tx.certs().iter().enumerate() {
+            let Some((subject, kind)) = drep_cert_of(cert) else {
+                continue;
+            };
+
+            if subject == *drep {
+                out.push(((block.slot(), tx_index, cert_index), kind));
+            }
+        }
+    }
+
+    out
+}
+
+/// Subject and kind of a Conway DRep lifecycle certificate.
+pub(crate) fn drep_cert_of(cert: &MultiEraCert) -> Option<(DRep, DRepCert)> {
+    let MultiEraCert::Conway(conway) = cert else {
+        return None;
+    };
+
+    match conway.deref().deref() {
+        ConwayCert::RegDRepCert(cred, _, anchor) => Some((
+            pallas_extras::stake_cred_to_drep(cred),
+            DRepCert::Registration(anchor.clone()),
+        )),
+        ConwayCert::UpdateDRepCert(cred, anchor) => Some((
+            pallas_extras::stake_cred_to_drep(cred),
+            DRepCert::Update(anchor.clone()),
+        )),
+        ConwayCert::UnRegDRepCert(cred, _) => Some((
+            pallas_extras::stake_cred_to_drep(cred),
+            DRepCert::Deregistration,
+        )),
+        _ => None,
+    }
 }
 
 /// Extension trait providing Cardano-specific live-UTxO queries.
