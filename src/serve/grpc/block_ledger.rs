@@ -101,16 +101,20 @@ pub(crate) mod tests {
         }
     }
 
-    fn input(tx: u8) -> TransactionInput {
+    fn input(tx: u8, index: u64) -> TransactionInput {
         TransactionInput {
             transaction_id: [tx; 32].into(),
-            index: 0,
+            index,
         }
     }
 
-    fn body(spent: u8, collateral: u8, referenced: u8) -> TransactionBody<'static> {
+    fn body(
+        spent: (u8, u64),
+        collateral: (u8, u64),
+        referenced: (u8, u64),
+    ) -> TransactionBody<'static> {
         TransactionBody {
-            inputs: vec![input(spent)].into(),
+            inputs: vec![input(spent.0, spent.1)].into(),
             outputs: vec![],
             fee: 0,
             ttl: None,
@@ -120,12 +124,12 @@ pub(crate) mod tests {
             validity_interval_start: None,
             mint: None,
             script_data_hash: None,
-            collateral: NonEmptySet::from_vec(vec![input(collateral)]),
+            collateral: NonEmptySet::from_vec(vec![input(collateral.0, collateral.1)]),
             required_signers: None,
             network_id: None,
             collateral_return: None,
             total_collateral: None,
-            reference_inputs: NonEmptySet::from_vec(vec![input(referenced)]),
+            reference_inputs: NonEmptySet::from_vec(vec![input(referenced.0, referenced.1)]),
             voting_procedures: None,
             proposal_procedures: None,
             treasury_value: None,
@@ -135,8 +139,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_block_resolves_each_ref_the_mapper_reads_once() {
-        // Both transactions reference the same output.
-        let txs = vec![(body(1, 2, 9), true), (body(3, 4, 9), true)];
+        // Two outputs of tx 1 (neither at index 0), and a reference input
+        // shared by both transactions.
+        let txs = vec![
+            (body((1, 1), (2, 2), (9, 3)), true),
+            (body((1, 2), (4, 5), (9, 3)), true),
+        ];
         let (_, raw) = make_conway_block_with_txs(10, txs, None);
         let block = MultiEraBlock::decode(&raw).unwrap();
 
@@ -146,6 +154,15 @@ pub(crate) mod tests {
         assert_eq!(asked.len(), 1);
 
         asked[0].sort();
-        assert_eq!(asked[0], [1, 2, 3, 4, 9].map(|x| ([x; 32].into(), 0)));
+        assert_eq!(
+            asked[0],
+            [
+                ([1; 32].into(), 1),
+                ([1; 32].into(), 2),
+                ([2; 32].into(), 2),
+                ([4; 32].into(), 5),
+                ([9; 32].into(), 3),
+            ]
+        );
     }
 }

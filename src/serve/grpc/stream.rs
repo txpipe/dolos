@@ -29,6 +29,30 @@ fn next_replayed<D: Domain>(
     }
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run one blocking step of a stream in its own task so that a permit granted
+/// while the stream is not being polled still enters its closure and is
+/// released when it ends. Dropping this future aborts the task.
+async fn run_event<D, T, F>(query: &AsyncQueryFacade<D>, f: F) -> Result<T, DomainError>
+where
+    D: Domain,
+    T: Send + 'static,
+    F: FnOnce(D) -> Result<T, DomainError> + Send + 'static,
+{
+    let query = query.clone();
+    let mut task = AbortOnDrop(tokio::spawn(async move { query.run_blocking(f).await }));
+    (&mut task.0)
+        .await
+        .map_err(|e| DomainError::ArchiveError(ArchiveError::InternalError(e.to_string())))?
+}
+
 pub struct ChainStream;
 
 impl ChainStream {
@@ -58,15 +82,14 @@ impl ChainStream {
         let map = Arc::new(map);
 
         let mapper = map.clone();
-        let started = query
-            .run_blocking(move |domain| {
-                let Some((crawler, point)) = ChainCrawler::start(&domain, &intersect)? else {
-                    return Ok(None);
-                };
-                let mark = mapper(&domain, TipEvent::Mark(point))?;
-                Ok(Some((crawler, mark)))
-            })
-            .await?;
+        let started = run_event(&query, move |domain| {
+            let Some((crawler, point)) = ChainCrawler::start(&domain, &intersect)? else {
+                return Ok(None);
+            };
+            let mark = mapper(&domain, TipEvent::Mark(point))?;
+            Ok(Some((crawler, mark)))
+        })
+        .await?;
 
         let Some((mut crawler, mark)) = started else {
             return Ok(None);
@@ -77,14 +100,13 @@ impl ChainStream {
 
             loop {
                 let mapper = map.clone();
-                let (next, item) = query
-                    .run_blocking(move |domain| {
-                        let item = next_replayed(&domain, &mut crawler)?
-                            .map(|(point, block)| mapper(&domain, TipEvent::Apply(point, block)))
-                            .transpose()?;
-                        Ok((crawler, item))
-                    })
-                    .await?;
+                let (next, item) = run_event(&query, move |domain| {
+                    let item = next_replayed(&domain, &mut crawler)?
+                        .map(|(point, block)| mapper(&domain, TipEvent::Apply(point, block)))
+                        .transpose()?;
+                    Ok((crawler, item))
+                })
+                .await?;
                 crawler = next;
 
                 match item {
@@ -100,9 +122,7 @@ impl ChainStream {
                 };
 
                 let mapper = map.clone();
-                yield query
-                    .run_blocking(move |domain| mapper(&domain, event))
-                    .await?;
+                yield run_event(&query, move |domain| mapper(&domain, event)).await?;
             }
         }))
     }
@@ -141,6 +161,32 @@ pub(crate) mod tests {
 
     fn event_itself(_: &ToyDomain, event: TipEvent) -> Result<TipEvent, DomainError> {
         Ok(event)
+    }
+
+    /// Hold a permit of `limiter` inside a running blocking closure until the
+    /// returned sender fires (or drops).
+    async fn hold_permit(
+        limiter: &dolos_core::QueryLimiter,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let limiter = limiter.clone();
+
+        let holder = tokio::spawn(async move {
+            limiter
+                .run_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.blocking_recv();
+                })
+                .await
+                .unwrap();
+        });
+
+        entered_rx.await.unwrap();
+        (release_tx, holder)
     }
 
     #[tokio::test]
@@ -402,5 +448,235 @@ pub(crate) mod tests {
         assert_eq!(status.code(), tonic::Code::Internal);
 
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_panic_while_mapping_at_the_tip_ends_the_stream_with_an_error() {
+        let domain = ToyDomain::new(None, None);
+        let (p1, b1) = make_conway_block(100);
+        let (p2, b2) = make_conway_block(110);
+        let (p3, b3) = make_conway_block(120);
+
+        use dolos_core::SyncExt as _;
+        domain.roll_forward(b1).unwrap();
+
+        let fail_at = p3.clone();
+        let stream = ChainStream::start(
+            domain.clone(),
+            vec![p1.clone()],
+            CancelTokenImpl::default(),
+            move |_, event| match event {
+                TipEvent::Apply(p, _) if p == fail_at => {
+                    panic!("a tip block the mapper can't take")
+                }
+                other => Ok(other),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the WAL covers the start point");
+
+        pin_mut!(stream);
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), TipEvent::Mark(p1));
+
+        // First tip event moves the stream out of the replay loop into the tip
+        // loop before the panicking tip event arrives.
+        domain.notify_tip(TipEvent::Apply(p2.clone(), b2));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            TipEvent::Apply(p, _) if p == p2
+        ));
+
+        domain.notify_tip(TipEvent::Apply(p3, b3));
+        let err = stream.next().await.unwrap().unwrap_err();
+        let status = crate::serve::grpc::convert::chain_stream_status("failed", &err);
+        assert_eq!(status.code(), tonic::Code::Internal);
+
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unpolled_stream_does_not_keep_a_limiter_permit() {
+        let domain =
+            ToyDomain::new(None, None).with_query_limiter(dolos_core::QueryLimiter::new(1));
+        let (p1, b1) = make_conway_block(100);
+        let (p2, b2) = make_conway_block(110);
+        let (p3, b3) = make_conway_block(120);
+        let (p4, b4) = make_conway_block(130);
+
+        use dolos_core::SyncExt as _;
+        domain.roll_forward(b1).unwrap();
+        domain.roll_forward(b2).unwrap();
+
+        let limiter = domain.query_limiter().clone();
+
+        // Replay phase: queue behind a held permit, release it and leave the
+        // stream unpolled. Another query must still run and the permit must
+        // return to 0 in use.
+        let replay = ChainStream::start(
+            domain.clone(),
+            vec![p1.clone()],
+            CancelTokenImpl::default(),
+            event_itself,
+        )
+        .await
+        .unwrap()
+        .expect("the start point is known");
+        pin_mut!(replay);
+
+        assert_eq!(replay.next().await.unwrap().unwrap(), TipEvent::Mark(p1));
+
+        let (release, holder) = hold_permit(&limiter).await;
+        assert!(futures_util::poll!(replay.next()).is_pending());
+        tokio::task::yield_now().await;
+        let _ = release.send(());
+        holder.await.unwrap();
+
+        timeout(Duration::from_secs(2), limiter.run_blocking(|| ()))
+            .await
+            .expect("unpolled replay stream kept the permit")
+            .unwrap();
+        assert_eq!(limiter.in_use(), 0);
+        assert!(matches!(
+            replay.next().await.unwrap().unwrap(),
+            TipEvent::Apply(p, _) if p == p2
+        ));
+
+        // Tip phase: start at the WAL tip, drain one tip event so the stream
+        // is inside the tip loop, then repeat the unpolled-waiter check.
+        let tip = ChainStream::start(
+            domain.clone(),
+            vec![p2.clone()],
+            CancelTokenImpl::default(),
+            event_itself,
+        )
+        .await
+        .unwrap()
+        .expect("the tip is known");
+        pin_mut!(tip);
+
+        assert_eq!(tip.next().await.unwrap().unwrap(), TipEvent::Mark(p2));
+
+        domain.notify_tip(TipEvent::Apply(p3.clone(), b3));
+        assert!(matches!(
+            tip.next().await.unwrap().unwrap(),
+            TipEvent::Apply(p, _) if p == p3
+        ));
+
+        let (release, holder) = hold_permit(&limiter).await;
+        domain.notify_tip(TipEvent::Apply(p4.clone(), b4));
+        assert!(futures_util::poll!(tip.next()).is_pending());
+        tokio::task::yield_now().await;
+        let _ = release.send(());
+        holder.await.unwrap();
+
+        timeout(Duration::from_secs(2), limiter.run_blocking(|| ()))
+            .await
+            .expect("unpolled tip stream kept the permit")
+            .unwrap();
+        assert_eq!(limiter.in_use(), 0);
+        assert!(matches!(
+            tip.next().await.unwrap().unwrap(),
+            TipEvent::Apply(p, _) if p == p4
+        ));
+    }
+
+    #[tokio::test]
+    async fn events_wait_for_the_domains_limiter_in_replay_and_at_the_tip() {
+        let domain =
+            ToyDomain::new(None, None).with_query_limiter(dolos_core::QueryLimiter::new(1));
+        let (p1, b1) = make_conway_block(100);
+        let (p2, b2) = make_conway_block(110);
+        let (p3, b3) = make_conway_block(120);
+        let (p4, b4) = make_conway_block(130);
+
+        use dolos_core::SyncExt as _;
+        domain.roll_forward(b1).unwrap();
+        domain.roll_forward(b2).unwrap();
+
+        let limiter = domain.query_limiter().clone();
+
+        // Replay phase.
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let counter = mapped.clone();
+        let replay = ChainStream::start(
+            domain.clone(),
+            vec![p1.clone()],
+            CancelTokenImpl::default(),
+            move |_, event| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(event)
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the start point is known");
+        pin_mut!(replay);
+
+        assert_eq!(replay.next().await.unwrap().unwrap(), TipEvent::Mark(p1));
+        assert_eq!(mapped.load(Ordering::SeqCst), 1);
+
+        let (release, holder) = hold_permit(&limiter).await;
+        assert!(timeout(Duration::from_millis(50), replay.next())
+            .await
+            .is_err());
+        assert_eq!(mapped.load(Ordering::SeqCst), 1);
+
+        let _ = release.send(());
+        holder.await.unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(2), replay.next())
+                .await
+                .expect("replay did not resume after permit release")
+                .unwrap()
+                .unwrap(),
+            TipEvent::Apply(p, _) if p == p2
+        ));
+        assert_eq!(mapped.load(Ordering::SeqCst), 2);
+
+        // Tip phase.
+        let mapped = Arc::new(AtomicUsize::new(0));
+        let counter = mapped.clone();
+        let tip = ChainStream::start(
+            domain.clone(),
+            vec![p2.clone()],
+            CancelTokenImpl::default(),
+            move |_, event| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(event)
+            },
+        )
+        .await
+        .unwrap()
+        .expect("the tip is known");
+        pin_mut!(tip);
+
+        assert_eq!(tip.next().await.unwrap().unwrap(), TipEvent::Mark(p2));
+        domain.notify_tip(TipEvent::Apply(p3.clone(), b3));
+        assert!(matches!(
+            tip.next().await.unwrap().unwrap(),
+            TipEvent::Apply(p, _) if p == p3
+        ));
+        assert_eq!(mapped.load(Ordering::SeqCst), 2);
+
+        let (release, holder) = hold_permit(&limiter).await;
+        domain.notify_tip(TipEvent::Apply(p4.clone(), b4));
+        assert!(timeout(Duration::from_millis(50), tip.next())
+            .await
+            .is_err());
+        assert_eq!(mapped.load(Ordering::SeqCst), 2);
+
+        let _ = release.send(());
+        holder.await.unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(2), tip.next())
+                .await
+                .expect("tip stream did not resume after permit release")
+                .unwrap()
+                .unwrap(),
+            TipEvent::Apply(p, _) if p == p4
+        ));
+        assert_eq!(mapped.load(Ordering::SeqCst), 3);
     }
 }

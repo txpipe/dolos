@@ -10,6 +10,7 @@ use dolos_cardano::CardanoLogicConfig;
 use dolos_core::{Domain as _, RawBlock, TipEvent};
 use dolos_testing::{
     measured::MeasuredStores,
+    synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
     toy_domain::{MemoryStores, ToyDomain},
 };
 use futures_util::StreamExt as _;
@@ -116,7 +117,7 @@ macro_rules! chain_stream_tests {
         mod $schema {
             use pallas::interop::utxorpc::$schema::{
                 spec::{
-                    cardano::{AddressPattern, TxOutputPattern, TxPattern},
+                    cardano::{AddressPattern, AssetPattern, TxOutputPattern, TxPattern},
                     sync::{self, sync_service_server::SyncService as _},
                     watch::{self, watch_service_server::WatchService as _, TxPredicate},
                 },
@@ -289,6 +290,30 @@ macro_rules! chain_stream_tests {
                 })
             }
 
+            fn asset_pattern(policy_id: &[u8], asset_name: &[u8]) -> AssetPattern {
+                AssetPattern {
+                    policy_id: policy_id.to_vec().into(),
+                    asset_name: asset_name.to_vec().into(),
+                }
+            }
+
+            fn moves_asset(policy_id: &[u8], asset_name: &[u8]) -> TxPredicate {
+                matching(TxPattern {
+                    moves_asset: Some(asset_pattern(policy_id, asset_name)),
+                    ..Default::default()
+                })
+            }
+
+            fn produces_asset(policy_id: &[u8], asset_name: &[u8]) -> TxPredicate {
+                matching(TxPattern {
+                    produces: Some(TxOutputPattern {
+                        asset: Some(asset_pattern(policy_id, asset_name)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            }
+
             /// Where the second transaction of `raw` pays. The third of the
             /// block before pays there too, and no other.
             fn paid_second(raw: &RawBlock) -> Vec<u8> {
@@ -301,12 +326,17 @@ macro_rules! chain_stream_tests {
 
             fn predicates(paid: &[u8]) -> Vec<(&'static str, Option<TxPredicate>)> {
                 let anything = TxPredicate::default();
+                let cfg = SyntheticBlockConfig::default();
 
                 vec![
                     ("none", None),
                     ("an output", Some(produces(paid))),
                     ("an input", Some(consumes(paid))),
                     ("either side", Some(touches(paid))),
+                    (
+                        "moves an asset",
+                        Some(moves_asset(&cfg.policy_id, cfg.asset_name.as_bytes())),
+                    ),
                     (
                         "not an output",
                         Some(TxPredicate {
@@ -341,7 +371,16 @@ macro_rules! chain_stream_tests {
 
             fn chain() -> (ToyDomain, Vec<RawBlock>) {
                 let domain = ToyDomain::new(None, None);
-                let blocks = spending_chain(6, TXS);
+                let blocks = build_synthetic_blocks(SyntheticBlockConfig {
+                    block_count: 6,
+                    txs_per_block: TXS,
+                    spend_previous_outputs: true,
+                    // Block 4 spends block 3's asset outputs and outputs
+                    // lovelace only; block 5 has no asset on either side.
+                    ada_only_by_block: vec![false, false, false, false, true, true],
+                    ..Default::default()
+                })
+                .0;
                 archive_chain(&domain, &blocks);
 
                 (domain, blocks)
@@ -385,7 +424,12 @@ macro_rules! chain_stream_tests {
                     publish(domain, events);
                 }
 
-                stream.take(count).map(Result::unwrap).collect().await
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.take(count).map(Result::unwrap).collect(),
+                )
+                .await
+                .expect("stream produced fewer WatchTx responses than expected")
             }
 
             async fn followed(
@@ -421,11 +465,12 @@ macro_rules! chain_stream_tests {
                     publish(domain, events);
                 }
 
-                stream
-                    .take(events.len())
-                    .map(Result::unwrap)
-                    .collect()
-                    .await
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.take(events.len()).map(Result::unwrap).collect(),
+                )
+                .await
+                .expect("stream produced fewer FollowTip responses than expected")
             }
 
             #[tokio::test]
@@ -473,6 +518,75 @@ macro_rules! chain_stream_tests {
 
                 assert_eq!(hits(produces(&paid)), [0, 1]);
                 assert_eq!(hits(consumes(&paid)), [1, 2]);
+
+                // Block 4 carries the synthetic asset on its inputs only:
+                // `moves_asset` must match it while `produces_asset` misses.
+                let cfg = SyntheticBlockConfig::default();
+                let asset_name = cfg.asset_name.as_bytes();
+                let block4 = [apply(&blocks[4])];
+                let produced_in_b4 = expected_watch(
+                    &domain,
+                    &block4,
+                    Some(&produces_asset(&cfg.policy_id, asset_name)),
+                );
+                assert!(matches!(
+                    produced_in_b4.as_slice(),
+                    [watch::WatchTxResponse {
+                        action: Some(Action::Idle(_))
+                    }]
+                ));
+
+                let moved_in_b4 = expected_watch(
+                    &domain,
+                    &block4,
+                    Some(&moves_asset(&cfg.policy_id, asset_name)),
+                );
+                assert_eq!(moved_in_b4.len(), TXS);
+                for resp in moved_in_b4 {
+                    let Some(Action::Apply(tx)) = resp.action else {
+                        panic!("expected Apply for block 4");
+                    };
+                    let Some(watch::any_chain_tx::Chain::Cardano(tx)) = tx.chain else {
+                        panic!("expected Cardano tx");
+                    };
+                    assert!(tx.inputs.iter().all(|x| x.as_output.is_some()));
+                    assert!(tx.outputs.iter().all(|o| o.assets.is_empty()));
+                }
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn watch_tx_maps_off_the_async_worker() {
+                let (domain, blocks) = chain();
+
+                for (events, replayed) in [(replay(&blocks), true), (rollback(&blocks), false)] {
+                    let count = expected_watch(&domain, &events, None).len();
+                    assert!(count > 0);
+
+                    MAPPED_TXS.set(0);
+                    let sent = watched(&domain, &events, replayed, None, count).await;
+                    assert_eq!(sent.len(), count);
+                    assert_eq!(
+                        MAPPED_TXS.get(),
+                        0,
+                        "WatchTx mapped transactions on the async worker (replayed: {replayed})"
+                    );
+                }
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn follow_tip_maps_off_the_async_worker() {
+                let (domain, blocks) = chain();
+
+                for (events, replayed) in [(replay(&blocks), true), (rollback(&blocks), false)] {
+                    MAPPED_TXS.set(0);
+                    let sent = followed(&domain, &events, replayed, &["chain"]).await;
+                    assert_eq!(sent.len(), events.len());
+                    assert_eq!(
+                        MAPPED_TXS.get(),
+                        0,
+                        "FollowTip mapped transactions on the async worker (replayed: {replayed})"
+                    );
+                }
             }
 
             #[tokio::test]
