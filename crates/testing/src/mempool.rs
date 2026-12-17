@@ -17,7 +17,14 @@ pub fn make_test_mempool_tx(hash: TxHash) -> MempoolTx {
 /// output of each of `parents`. `salt` tells apart transactions that spend the
 /// same.
 pub fn make_test_mempool_tx_spending(parents: &[TxHash], salt: u64) -> MempoolTx {
-    make_conway_tx(parents, &[], &[], salt)
+    make_conway_tx(parents, &[], &[], &[], salt)
+}
+
+/// Build a `MempoolTx` holding a real Conway transaction that spends nothing
+/// and produces `outputs` (each a Conway output, such as `utxo_with_value`
+/// builds), in order. `salt` tells apart transactions that produce the same.
+pub fn make_test_mempool_tx_producing(outputs: &[EraCbor], salt: u64) -> MempoolTx {
+    make_conway_tx(&[], &[], &[], outputs, salt)
 }
 
 /// Build a `MempoolTx` holding a real Conway transaction that uses the first
@@ -28,7 +35,7 @@ pub fn make_test_mempool_tx_requiring(
     collateral: &[TxHash],
     salt: u64,
 ) -> MempoolTx {
-    make_conway_tx(&[], reference_inputs, collateral, salt)
+    make_conway_tx(&[], reference_inputs, collateral, &[], salt)
 }
 
 fn first_outputs(parents: &[TxHash]) -> Vec<TransactionInput> {
@@ -45,11 +52,17 @@ fn make_conway_tx(
     inputs: &[TxHash],
     reference_inputs: &[TxHash],
     collateral: &[TxHash],
+    outputs: &[EraCbor],
     salt: u64,
 ) -> MempoolTx {
+    let outputs = outputs
+        .iter()
+        .map(|output| minicbor::decode(&output.1).unwrap())
+        .collect();
+
     let body = TransactionBody {
         inputs: Set::from(first_outputs(inputs)),
-        outputs: vec![],
+        outputs,
         fee: 200_000 + salt,
         ttl: None,
         validity_interval_start: None,
