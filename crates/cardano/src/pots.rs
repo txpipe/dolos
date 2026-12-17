@@ -363,9 +363,11 @@ pub fn apply_byron_delta(mut pots: Pots, _: &EpochIncentives, delta: &PotDelta) 
     pots.utxos = add!(pots.utxos, delta.produced_utxos);
     pots.utxos = sub!(pots.utxos, delta.consumed_utxos);
 
-    // we infer the reserves by looking at how the utxo pot changed
-    pots.reserves = sub!(pots.reserves, delta.produced_utxos);
+    // we infer the reserves by looking at how the utxo pot changed. What was
+    // consumed is added before what was produced is taken, so an epoch that
+    // moves more value than the reserves hold doesn't underflow on the way.
     pots.reserves = add!(pots.reserves, delta.consumed_utxos);
+    pots.reserves = sub!(pots.reserves, delta.produced_utxos);
 
     pots
 }
@@ -689,6 +691,277 @@ mod tests {
         assert_eq!(after.fees, pots.fees);
     }
 
-    // TODO: add property based testing that ensures that the pots are
-    // consistent (#1039)
+    /// The invariant the property tests check: whatever moves between pots,
+    /// their sum stays at the max supply, epoch after epoch.
+    mod invariant {
+        use super::*;
+        use proptest::prelude::*;
+
+        const DEPOSIT_PER_POOL: Lovelace = 500_000_000;
+        const DEPOSIT_PER_ACCOUNT: Lovelace = 2_000_000;
+
+        /// The part `share / u16::MAX` of `value`, rounded down, so a share
+        /// never takes more than the value it is a share of.
+        fn portion(value: u64, share: u16) -> u64 {
+            (value as u128 * share as u128 / u16::MAX as u128) as u64
+        }
+
+        /// The shares one epoch is built from. Each share is applied to what
+        /// the pots hold at that epoch, so every amount moved fits in the pot
+        /// it leaves.
+        #[derive(Debug, Clone)]
+        struct EpochShares {
+            fee_ss: u16,
+            rho: u16,
+            tau: u16,
+            eta: u16,
+            effective_rewards: u16,
+            unspendable_to_treasury: u16,
+            reserve_mirs: u16,
+            treasury_mirs: u16,
+            treasury_withdrawals: u16,
+            consumed_utxos: u16,
+            withdrawals: u16,
+            removed_accounts: u16,
+            drep_refunds: u16,
+            pool_refunds: u16,
+            pool_invalid_refunds: u16,
+            proposal_refunds: u16,
+            proposal_invalid_refunds: u16,
+            avvm_reclamation: u16,
+            gathered_fees: u16,
+            treasury_donations: u16,
+            pool_deposits: u16,
+            new_accounts: u16,
+            drep_deposits: u16,
+            proposal_deposits: u16,
+        }
+
+        prop_compose! {
+            fn any_epoch()(
+                a in any::<[u16; 12]>(),
+                b in any::<[u16; 12]>(),
+            ) -> EpochShares {
+                EpochShares {
+                    fee_ss: a[0],
+                    rho: a[1],
+                    tau: a[2],
+                    eta: a[3],
+                    effective_rewards: a[4],
+                    unspendable_to_treasury: a[5],
+                    reserve_mirs: a[6],
+                    treasury_mirs: a[7],
+                    treasury_withdrawals: a[8],
+                    consumed_utxos: a[9],
+                    withdrawals: a[10],
+                    removed_accounts: a[11],
+                    drep_refunds: b[0],
+                    pool_refunds: b[1],
+                    pool_invalid_refunds: b[2],
+                    proposal_refunds: b[3],
+                    proposal_invalid_refunds: b[4],
+                    avvm_reclamation: b[5],
+                    gathered_fees: b[6],
+                    treasury_donations: b[7],
+                    pool_deposits: b[8],
+                    new_accounts: b[9],
+                    drep_deposits: b[10],
+                    proposal_deposits: b[11],
+                }
+            }
+        }
+
+        /// Pots holding exactly the max supply, with deposits outstanding so
+        /// the refunds have something to return.
+        fn any_shelley_pots() -> impl Strategy<Value = Pots> {
+            (
+                0u64..1_000,
+                0u64..100_000,
+                0u64..1_000_000_000_000,
+                0u64..1_000_000_000_000,
+                any::<[u16; 4]>(),
+            )
+                .prop_map(|(pool_count, account_count, drep, proposal, shares)| {
+                    let mut pots = Pots {
+                        pool_count,
+                        account_count,
+                        deposit_per_pool: DEPOSIT_PER_POOL,
+                        deposit_per_account: DEPOSIT_PER_ACCOUNT,
+                        drep_deposits: drep,
+                        proposal_deposits: proposal,
+                        ..Pots::default()
+                    };
+
+                    let mut free = MAX_SUPPLY - pots.obligations();
+
+                    pots.treasury = portion(free, shares[0] / 4);
+                    free -= pots.treasury;
+                    pots.rewards = portion(free, shares[1] / 4);
+                    free -= pots.rewards;
+                    pots.fees = portion(free, shares[2] / 64);
+                    free -= pots.fees;
+                    pots.utxos = portion(free, shares[3]);
+                    pots.reserves = free - pots.utxos;
+
+                    pots
+                })
+        }
+
+        /// The incentives and the delta of one Shelley-era epoch, every flow
+        /// bounded by the pot it leaves.
+        ///
+        /// The value the transactions spend (inputs, withdrawals, refunds of
+        /// account and DRep deposits) is the value they produce (outputs,
+        /// fees, donations, new deposits): the ledger's preservation of value.
+        fn shelley_epoch(
+            pots: &Pots,
+            e: &EpochShares,
+            protocol: u16,
+        ) -> (EpochIncentives, PotDelta) {
+            let rho = ratio!(e.rho as u64, 10 * u16::MAX as u64);
+            let tau = ratio!(e.tau as u64, u16::MAX as u64);
+            let eta = ratio!(e.eta as u64, u16::MAX as u64);
+            let fee_ss = portion(pots.fees, e.fee_ss);
+
+            let incentives = epoch_incentives(pots.reserves, fee_ss, rho, tau, eta);
+
+            let effective_rewards = portion(incentives.available_rewards, e.effective_rewards);
+            let unspendable_to_treasury = portion(
+                incentives.available_rewards - effective_rewards,
+                e.unspendable_to_treasury,
+            );
+
+            let reserve_mirs = portion(pots.reserves - incentives.total, e.reserve_mirs);
+            let treasury_mirs = portion(pots.treasury, e.treasury_mirs);
+            let treasury_withdrawals =
+                portion(pots.treasury - treasury_mirs, e.treasury_withdrawals);
+
+            let pool_refund_count = portion(pots.pool_count, e.pool_refunds);
+            let pool_invalid_refund_count =
+                portion(pots.pool_count - pool_refund_count, e.pool_invalid_refunds);
+            let proposal_refunds = portion(pots.proposal_deposits, e.proposal_refunds);
+            let proposal_invalid_refunds = portion(
+                pots.proposal_deposits - proposal_refunds,
+                e.proposal_invalid_refunds,
+            );
+
+            // What the transactions spend.
+            let consumed_utxos = portion(pots.utxos, e.consumed_utxos);
+            let withdrawals = portion(pots.rewards, e.withdrawals);
+            let removed_accounts = portion(pots.account_count, e.removed_accounts);
+            let drep_refunds = portion(pots.drep_deposits, e.drep_refunds);
+
+            let mut spent = consumed_utxos
+                + withdrawals
+                + removed_accounts * DEPOSIT_PER_ACCOUNT
+                + drep_refunds;
+
+            // What they produce besides outputs, out of what they spend.
+            let gathered_fees = portion(spent, e.gathered_fees / 16);
+            spent -= gathered_fees;
+            let treasury_donations = portion(spent, e.treasury_donations / 16);
+            spent -= treasury_donations;
+            let pool_deposit_count = portion(spent / DEPOSIT_PER_POOL, e.pool_deposits);
+            spent -= pool_deposit_count * DEPOSIT_PER_POOL;
+            let new_accounts = portion(spent / DEPOSIT_PER_ACCOUNT, e.new_accounts);
+            spent -= new_accounts * DEPOSIT_PER_ACCOUNT;
+            let drep_deposits = portion(spent, e.drep_deposits / 16);
+            spent -= drep_deposits;
+            let proposal_deposits = portion(spent, e.proposal_deposits / 16);
+            spent -= proposal_deposits;
+            let produced_utxos = spent;
+
+            let avvm_reclamation = portion(
+                pots.utxos - consumed_utxos + produced_utxos,
+                e.avvm_reclamation / 64,
+            );
+
+            let delta = PotDelta {
+                produced_utxos,
+                consumed_utxos,
+                gathered_fees,
+                new_accounts,
+                removed_accounts,
+                pool_deposit_count,
+                pool_refund_count,
+                pool_invalid_refund_count,
+                withdrawals,
+                effective_rewards,
+                unspendable_to_treasury,
+                drep_deposits,
+                proposal_deposits,
+                drep_refunds,
+                proposal_refunds,
+                treasury_donations,
+                proposal_invalid_refunds,
+                deposit_per_account: Some(DEPOSIT_PER_ACCOUNT),
+                deposit_per_pool: Some(DEPOSIT_PER_POOL),
+                reserve_mirs,
+                avvm_reclamation,
+                treasury_mirs,
+                treasury_withdrawals,
+                ..PotDelta::neutral(protocol, protocol)
+            };
+
+            (incentives, delta)
+        }
+
+        proptest! {
+            /// Shelley onwards: rewards, MIRs, treasury withdrawals, deposits
+            /// and their refunds, fees and AVVM reclamation only move value
+            /// between pots.
+            #[test]
+            fn shelley_epochs_preserve_max_supply(
+                pots in any_shelley_pots(),
+                epochs in prop::collection::vec((any_epoch(), 2u16..=10), 1..8),
+            ) {
+                prop_assert!(pots.is_consistent(MAX_SUPPLY));
+
+                let mut pots = pots;
+
+                for (i, (epoch, protocol)) in epochs.iter().enumerate() {
+                    let (incentives, delta) = shelley_epoch(&pots, epoch, *protocol);
+
+                    pots = apply_delta(pots, &incentives, &delta);
+
+                    prop_assert!(
+                        pots.is_consistent(MAX_SUPPLY),
+                        "epoch {i} moves the supply to {} with {delta:?}",
+                        pots.max_supply(),
+                    );
+                }
+            }
+
+            /// Byron: the UTxO pot is the only one besides the reserves, and
+            /// what it gains the reserves lose.
+            #[test]
+            fn byron_epochs_preserve_max_supply(
+                utxos in 0u64..=MAX_SUPPLY,
+                epochs in prop::collection::vec((any::<u16>(), any::<u16>(), 0u16..=1), 1..8),
+            ) {
+                let mut pots = Pots {
+                    utxos,
+                    reserves: MAX_SUPPLY - utxos,
+                    ..Pots::default()
+                };
+
+                for (consumed, produced, protocol) in epochs {
+                    let consumed_utxos = portion(pots.utxos, consumed);
+                    // Byron tracks no fees: what the transactions spend and
+                    // do not produce returns to the reserves.
+                    let produced_utxos = portion(consumed_utxos, produced);
+
+                    let delta = PotDelta {
+                        consumed_utxos,
+                        produced_utxos,
+                        ..PotDelta::neutral(protocol, protocol)
+                    };
+
+                    pots = apply_delta(pots, &EpochIncentives::default(), &delta);
+
+                    prop_assert!(pots.is_consistent(MAX_SUPPLY));
+                }
+            }
+        }
+    }
 }
