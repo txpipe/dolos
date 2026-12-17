@@ -509,22 +509,6 @@ where
     }
 }
 
-pub fn epoch_boundary(
-    chain_summary: &ChainSummary,
-    prev_slot: BlockSlot,
-    next_slot: BlockSlot,
-) -> Option<(Epoch, BlockSlot, Epoch)> {
-    let (prev_epoch, _) = chain_summary.slot_epoch(prev_slot);
-    let (next_epoch, _) = chain_summary.slot_epoch(next_slot);
-
-    if prev_epoch != next_epoch {
-        let boundary = chain_summary.epoch_start(next_epoch);
-        Some((prev_epoch, boundary, next_epoch))
-    } else {
-        None
-    }
-}
-
 pub fn rupd_boundary(
     stability_window: u64,
     chain_summary: &ChainSummary,
