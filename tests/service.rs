@@ -2354,10 +2354,21 @@ mod command_line {
         let gone = sandbox.machine.root().join("gone");
         std::fs::create_dir(&gone).unwrap();
 
+        let path = std::env::var_os("PATH").expect("PATH is set");
+        let rmdir = std::env::split_paths(&path)
+            .map(|dir| dir.join("rmdir"))
+            .find(|path| {
+                path.metadata().is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+            .expect("rmdir is available on PATH");
+        let rmdir = std::path::absolute(rmdir).unwrap();
+
         let output = sandbox
             .shell(
                 &gone,
-                "/bin/rmdir \"$PWD\" && exec dolos \"$@\"",
+                "\"$RMDIR\" \"$PWD\" && exec dolos \"$@\"",
                 &[
                     "--config",
                     preview.file.to_str().unwrap(),
@@ -2367,6 +2378,7 @@ mod command_line {
                     "json",
                 ],
             )
+            .env("RMDIR", rmdir)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
