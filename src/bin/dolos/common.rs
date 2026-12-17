@@ -29,6 +29,14 @@ pub fn ensure_storage_path(config: &RootConfig) -> Result<PathBuf, Error> {
     storage::ensure_storage_path(config)
 }
 
+/// Point `storage.path` at a fresh temporary root when the configuration asks
+/// for `storage.temporary`; the root is removed when the returned guard drops.
+pub fn temporary_storage(config: &mut RootConfig) -> miette::Result<Option<tempfile::TempDir>> {
+    storage::temporary_storage(config)
+        .into_diagnostic()
+        .context("setting up temporary storage")
+}
+
 pub fn open_wal_store(
     config: &RootConfig,
 ) -> Result<storage::WalStoreBackend<dolos_cardano::CardanoDelta>, Error> {
