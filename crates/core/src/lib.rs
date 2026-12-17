@@ -467,6 +467,9 @@ pub enum BrokenInvariant {
         committed: Option<u32>,
         total: Option<u32>,
     },
+
+    #[error("CARDANO-008: in-flight {phase} boundary records {total} shards, which is not a valid shard count")]
+    InvalidShardCount { phase: &'static str, total: u32 },
 }
 
 pub type UtxoMap = HashMap<TxoRef, Arc<UtxoValue>>;

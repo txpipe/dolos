@@ -66,6 +66,18 @@ CARDANO-005: boundary half-closed at startup; resuming the remaining phase
 
 **What to do.** Nothing required; same caveat as `CARDANO-004` — watch the boundary for consistency.
 
+## CARDANO-008 — invalid boundary shard count
+
+```
+CARDANO-008: in-flight <phase> boundary records <total> shards, which is not a valid shard count
+```
+
+**Meaning.** A reward update (`rupd`), epoch close (`ewrap`) or epoch open (`estart`) was in flight when the node stopped, and the shard count it recorded is zero or does not divide 256. An in-flight boundary must finish with the count it started with (see `CARDANO-003`), and no sharded work can run with this one: zero shards would mark the phase complete without processing a single account.
+
+**Likely cause.** Corrupt on-disk state. No dolos release records such a count.
+
+**What to do.** The node stops rather than skip the boundary's work. Re-bootstrap from a trusted snapshot, and report the log line (phase and shard count).
+
 ## `dolos health` failures
 
 A failed [health check](./health) exits `3` and prints one line on stderr naming the first check that failed, after `not live:` or `not ready:` for the mode it checked. The checks on the lock, the file and its write age fail either mode, as can `--check-ports`. With `--format json` the same check is the verdict's `failure.check`, given here after each heading. The values in angle brackets are the ones the node reported.

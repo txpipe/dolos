@@ -168,7 +168,7 @@ fn drain_partial(
         <dolos_cardano::CardanoLogic as ChainLogic>::pop_work::<ToyDomain>(chain, domain)
     {
         WorkUnit::<ToyDomain>::initialize(&mut work, domain).unwrap();
-        let total_shards = WorkUnit::<ToyDomain>::total_shards(&work);
+        let total_shards = WorkUnit::<ToyDomain>::total_shards(&work).get();
         let start_shard = WorkUnit::<ToyDomain>::start_shard(&work);
         for shard in start_shard..total_shards {
             WorkUnit::<ToyDomain>::load(&mut work, domain, shard).unwrap();

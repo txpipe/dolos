@@ -25,6 +25,7 @@
 //! on replay — the invariant that makes skipping committed shards safe.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use dolos_core::{
@@ -34,7 +35,7 @@ use dolos_core::{
 use tracing::{debug, info};
 
 use crate::{
-    rewards::RewardMap, shard::ACCOUNT_SHARDS, AccountKey, CardanoLogic, EpochState,
+    rewards::RewardMap, shard::boundary_shards, AccountKey, CardanoLogic, EpochState,
     PendingRewardState, PoolEpochLog, PoolHash, PoolKey,
 };
 
@@ -78,7 +79,7 @@ pub struct RupdWorkUnit {
     /// Shard count for this RUPD pipeline. Resolved in `initialize()`
     /// from `EpochState.rupd_progress.total` if a RUPD is mid-flight,
     /// else `crate::shard::ACCOUNT_SHARDS` for a fresh RUPD.
-    total_shards: u32,
+    total_shards: NonZeroU32,
 
     /// First shard to run on this invocation. Populated in `initialize()`
     /// from `EpochState.rupd_progress.committed` so a restart after a
@@ -106,7 +107,7 @@ impl RupdWorkUnit {
         Self {
             slot,
             genesis,
-            total_shards: 0,
+            total_shards: NonZeroU32::MIN,
             start_shard: 0,
             work: None,
             rewards: None,
@@ -184,7 +185,7 @@ impl RupdWorkUnit {
         // delta's idempotency / ordering / total-mismatch guards make
         // this safe to repeat on crash recovery.
         let mut epoch_entity: Option<EpochState> = state.read_entity_typed::<EpochState>(&())?;
-        let mut progress_delta = crate::RupdProgress::new(shard_index, self.total_shards);
+        let mut progress_delta = crate::RupdProgress::new(shard_index, self.total_shards.get());
         progress_delta.apply(&mut epoch_entity);
         if let Some(epoch_state) = epoch_entity {
             writer.write_entity_typed(&(), &epoch_state)?;
@@ -265,7 +266,7 @@ where
         "rupd"
     }
 
-    fn total_shards(&self) -> u32 {
+    fn total_shards(&self) -> NonZeroU32 {
         self.total_shards
     }
 
@@ -284,7 +285,7 @@ where
         // back to a fresh RUPD's defaults.
         let epoch = crate::load_epoch::<D>(domain.state())?;
         let progress = epoch.rupd_progress.as_ref();
-        self.total_shards = progress.map(|p| p.total).unwrap_or(ACCOUNT_SHARDS);
+        self.total_shards = boundary_shards("rupd", progress.map(|p| p.total))?;
         self.start_shard = progress.map(|p| p.committed).unwrap_or(0);
 
         // Build the boundary-wide globals once. Per-shard maps stay
@@ -294,7 +295,7 @@ where
 
         debug!(
             slot = self.slot,
-            total = self.total_shards,
+            total = self.total_shards.get(),
             start = self.start_shard,
             current_epoch = work.current_epoch,
             "rupd initialize"
@@ -310,12 +311,12 @@ where
         // delegators.
         self.reset_for_next_shard();
 
-        let ranges = AccountKey::shard_ranges(shard_index, self.total_shards);
+        let ranges = AccountKey::shard_ranges(shard_index, self.total_shards.get());
 
         debug!(
             slot = self.slot,
             shard = shard_index,
-            total = self.total_shards,
+            total = self.total_shards.get(),
             "loading rupd shard"
         );
 
@@ -489,7 +490,7 @@ mod tests {
         let rewards = RewardMap::<RupdWork>::from_pending(Default::default(), Default::default());
 
         let mut unit = RupdWorkUnit::new(chain.epoch_start(CURRENT_EPOCH) + 1, genesis);
-        unit.total_shards = ACCOUNT_SHARDS;
+        unit.total_shards = boundary_shards("rupd", None).unwrap();
         unit.work = Some(work);
         unit.rewards = Some(rewards);
 
@@ -619,7 +620,7 @@ mod tests {
 
         let (mut unit, chain) = loaded_work_unit(domain.genesis(), snapshot);
         // Simulate the resume: every shard already committed, so none runs.
-        unit.start_shard = unit.total_shards;
+        unit.start_shard = unit.total_shards.get();
 
         unit.write_stake_logs(domain.state(), domain.archive())
             .expect("write_stake_logs");

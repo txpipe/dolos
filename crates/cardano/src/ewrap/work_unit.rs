@@ -13,14 +13,14 @@
 //! enactment, then assembles the final `EndStats` and emits a single
 //! `EpochWrapUp` delta that closes the boundary.
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use dolos_core::{BlockSlot, Domain, DomainError, Genesis, WorkUnit};
 use tracing::{debug, info};
 
 use crate::{ewrap::BoundaryWork, load_epoch, CardanoLogic};
 
-use crate::shard::ACCOUNT_SHARDS;
+use crate::shard::boundary_shards;
 
 pub struct EwrapWorkUnit {
     slot: BlockSlot,
@@ -32,7 +32,7 @@ pub struct EwrapWorkUnit {
     /// when a boundary is in flight (so a value change across versions
     /// can't disrupt the in-progress pipeline) or from
     /// `crate::shard::ACCOUNT_SHARDS` for a fresh boundary.
-    total_shards: u32,
+    total_shards: NonZeroU32,
 
     /// First shard to run on this invocation. Populated in `initialize()`
     /// from `EpochState.ewrap_progress.committed` so a restart after a
@@ -61,7 +61,7 @@ impl EwrapWorkUnit {
         Self {
             slot,
             genesis,
-            total_shards: 0,
+            total_shards: NonZeroU32::MIN,
             start_shard: 0,
             finalized: false,
             boundary: None,
@@ -91,7 +91,7 @@ impl EwrapWorkUnit {
     /// Precondition: `initialize()` has been called. None of the fields
     /// change after it returns.
     fn is_complete(&self) -> bool {
-        self.start_shard >= self.total_shards && self.finalized
+        self.start_shard >= self.total_shards.get() && self.finalized
     }
 }
 
@@ -103,7 +103,7 @@ where
         "ewrap"
     }
 
-    fn total_shards(&self) -> u32 {
+    fn total_shards(&self) -> NonZeroU32 {
         self.total_shards
     }
 
@@ -123,7 +123,7 @@ where
         // back to a fresh boundary's defaults.
         let epoch = load_epoch::<D>(domain.state())?;
         let progress = epoch.ewrap_progress.as_ref();
-        self.total_shards = progress.map(|p| p.total).unwrap_or(ACCOUNT_SHARDS);
+        self.total_shards = boundary_shards("ewrap", progress.map(|p| p.total))?;
         self.start_shard = progress.map(|p| p.committed).unwrap_or(0);
         self.finalized = epoch.ewrap_finalized;
 
@@ -137,16 +137,16 @@ where
             tracing::info!(
                 slot = self.slot,
                 committed = self.start_shard,
-                total = self.total_shards,
+                total = self.total_shards.get(),
                 "ewrap already completed in prior run; short-circuiting on replay"
             );
             return Ok(());
         }
 
-        if self.start_shard >= self.total_shards {
+        if self.start_shard >= self.total_shards.get() {
             tracing::info!(
                 slot = self.slot,
-                total = self.total_shards,
+                total = self.total_shards.get(),
                 "ewrap shards completed in prior run; resuming at finalize"
             );
             return Ok(());
@@ -154,7 +154,7 @@ where
 
         debug!(
             slot = self.slot,
-            total = self.total_shards,
+            total = self.total_shards.get(),
             start = self.start_shard,
             "ewrap initialize"
         );
@@ -162,12 +162,12 @@ where
     }
 
     fn load(&mut self, domain: &D, shard_index: u32) -> Result<(), DomainError> {
-        let ranges = crate::AccountKey::shard_ranges(shard_index, self.total_shards);
+        let ranges = crate::AccountKey::shard_ranges(shard_index, self.total_shards.get());
 
         debug!(
             slot = self.slot,
             shard = shard_index,
-            total = self.total_shards,
+            total = self.total_shards.get(),
             "loading ewrap context"
         );
 
@@ -175,7 +175,7 @@ where
             domain.state(),
             self.genesis.clone(),
             shard_index,
-            self.total_shards,
+            self.total_shards.get(),
             ranges,
         )?;
 
@@ -197,7 +197,7 @@ where
     }
 
     fn commit_state(&mut self, domain: &D, shard_index: u32) -> Result<(), DomainError> {
-        let ranges = crate::AccountKey::shard_ranges(shard_index, self.total_shards);
+        let ranges = crate::AccountKey::shard_ranges(shard_index, self.total_shards.get());
 
         let boundary = self
             .boundary
