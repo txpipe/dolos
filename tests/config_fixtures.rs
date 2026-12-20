@@ -414,6 +414,30 @@ fn each_rule_refuses_its_fixture() {
         ),
         ("unknown-field", "unknown field `version`"),
         ("moved-section", "[mithril] moved to"),
+        ("moved-stelae", "[stelae] is now `[bootstrap.stelae]`"),
+        ("bootstrap-unknown-namespace", "unknown cache namespace"),
+        (
+            "bootstrap-duplicate-namespace",
+            "both `bootstrap.cache.once` and `bootstrap.cache.every_start`",
+        ),
+        (
+            "bootstrap-cache-disabled",
+            "`storage.cache.enabled = false`",
+        ),
+        (
+            "bootstrap-archive-cache-no-history",
+            "`history.mode = \"none\"`",
+        ),
+        (
+            "bootstrap-archive-cache-rolling",
+            "`history.mode = \"rolling\"`",
+        ),
+        ("bootstrap-malformed-point", "`bootstrap.stelae.point"),
+        (
+            "bootstrap-custom-without-source",
+            "`bootstrap.stelae.source` is required on a custom network",
+        ),
+        ("bootstrap-invalid-source", "`bootstrap.stelae.source"),
     ] {
         let found = rejection(&fixture(&format!("reject/{name}.toml")));
         assert!(found.contains(message), "{name}: {found}");
@@ -2276,4 +2300,242 @@ fn config_check_prints_json_on_request() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+}
+
+#[test]
+#[serial]
+fn bootstrap_accepts_each_valid_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dolos.toml");
+    let minimal = std::fs::read_to_string(fixture("minimal.toml")).unwrap();
+
+    for extra in [
+        "\n[bootstrap]\n",
+        "\n[bootstrap.stelae]\n",
+        "\n[bootstrap.stelae]\nsource = \"oci://mirror.internal/cardano/preprod\"\npoint = \"epoch-12\"\ninsecure = true\nscratch_dir = \"/tmp/scratch\"\nskip_space_check = true\n\n[bootstrap.cache]\nonce = [\"totals\", \"assets\"]\nevery_start = [\"pool-offchain\", \"drep-offchain\", \"proposal-offchain\"]\n",
+        "\n[bootstrap.stelae]\nsource = \"file:///srv/snapshots/preprod\"\n",
+        "\n[history]\nmode = \"rolling\"\nwindow = { unit = \"slot\", value = 2592000 }\n\n[bootstrap.cache]\nevery_start = [\"pool-offchain\", \"drep-offchain\", \"proposal-offchain\"]\n",
+        "\n[history]\nmode = \"none\"\n\n[bootstrap.cache]\nonce = [\"pool-offchain\"]\nevery_start = [\"drep-offchain\", \"proposal-offchain\"]\n",
+        "\n[storage.cache]\nenabled = false\n\n[bootstrap.cache]\n",
+    ] {
+        std::fs::write(&path, format!("{minimal}{extra}")).unwrap();
+        check(&path).unwrap_or_else(|e| panic!("rejected valid config:\n{extra}\nerror: {e}"));
+    }
+
+    let (dir, custom_path) = beside_genesis("custom.toml", 42);
+    let custom = std::fs::read_to_string(&custom_path).unwrap();
+    for source in ["oci://mirror.internal/cardano/custom", "file:///srv/custom"] {
+        std::fs::write(
+            &custom_path,
+            format!("{custom}\n[bootstrap.stelae]\nsource = \"{source}\"\n"),
+        )
+        .unwrap();
+        check(&custom_path).unwrap_or_else(|e| panic!("rejected custom {source}: {e}"));
+    }
+    drop(dir);
+}
+
+#[test]
+#[serial]
+fn bootstrap_refuses_removed_and_secret_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dolos.toml");
+    let minimal = std::fs::read_to_string(fixture("minimal.toml")).unwrap();
+
+    for (section, key, value) in [
+        ("[bootstrap.stelae]", "read_ahead", "32"),
+        ("[bootstrap.stelae]", "user", "\"alice\""),
+        ("[bootstrap.stelae]", "password", "\"secret\""),
+        ("[bootstrap.stelae]", "token", "\"tok\""),
+        (
+            "[bootstrap.cache]",
+            "source",
+            "\"oci://mirror.internal/anchors\"",
+        ),
+        ("[bootstrap.cache]", "insecure", "true"),
+        ("[bootstrap.cache]", "once_on_error", "\"warn\""),
+        ("[bootstrap.cache]", "every_start_on_error", "\"fail\""),
+    ] {
+        std::fs::write(&path, format!("{minimal}\n{section}\n{key} = {value}\n")).unwrap();
+        let found = rejection(&path);
+        assert!(
+            found.contains(&format!("unknown field `{key}`")),
+            "{section}.{key}: {found}"
+        );
+    }
+}
+
+#[test]
+fn config_check_refuses_invalid_oci_sources_and_attributes_env_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let minimal = std::fs::read_to_string(fixture("minimal.toml")).unwrap();
+
+    for bad in ["oci://ghcr.io/TxPipe/mainnet", "oci://notahost/repo"] {
+        std::fs::write(
+            dir.path().join("dolos.toml"),
+            format!("{minimal}\n[bootstrap.stelae]\nsource = \"{bad}\"\n"),
+        )
+        .unwrap();
+        let output = run_dolos(dir.path(), &["config", "check"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{bad}: {stderr}");
+        assert!(
+            stderr.contains("bootstrap.stelae.source"),
+            "{bad}: {stderr}"
+        );
+    }
+
+    std::fs::write(
+        dir.path().join("dolos.toml"),
+        format!("{minimal}\n[bootstrap.stelae]\n"),
+    )
+    .unwrap();
+    for (var, value, key) in [
+        (
+            "DOLOS_BOOTSTRAP__STELAE__SOURCE",
+            "oci://ghcr.io/TxPipe/mainnet",
+            "bootstrap.stelae.source",
+        ),
+        (
+            "DOLOS_BOOTSTRAP__STELAE__POINT",
+            "epoch-bad",
+            "bootstrap.stelae.point",
+        ),
+    ] {
+        let output = run_dolos_with_env(dir.path(), &["config", "check"], &[(var, value)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{var}: {stderr}");
+        assert!(stderr.contains(var), "{var}: {stderr}");
+        assert!(stderr.contains(key), "{var}: {stderr}");
+    }
+}
+
+#[test]
+fn config_check_prints_resolved_bootstrap() {
+    // Known network with empty [bootstrap.stelae].
+    let dir = tempfile::tempdir().unwrap();
+    let minimal = std::fs::read_to_string(fixture("minimal.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("dolos.toml"),
+        format!("{minimal}\n[bootstrap.stelae]\n"),
+    )
+    .unwrap();
+
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: oci://oci.stelae.store/cardano/preprod (point latest)",
+            "bootstrap.anchors: oci://oci.stelae.store/cardano/preprod/anchors",
+            "bootstrap.cache.once: none",
+            "bootstrap.cache.every_start: none",
+        ],
+    );
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(json_out.status.success());
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://oci.stelae.store/cardano/preprod"
+    );
+    assert_eq!(
+        checked["bootstrap"]["anchors"]["source"],
+        "oci://oci.stelae.store/cardano/preprod/anchors"
+    );
+    assert_eq!(checked["bootstrap"]["anchors"]["insecure"], false);
+
+    // Custom oci:// source with point, insecure, once and every_start.
+    let (dir, custom_path) = beside_genesis("custom.toml", 42);
+    let custom = std::fs::read_to_string(&custom_path).unwrap();
+    std::fs::write(
+        &custom_path,
+        format!(
+            "{custom}\n[bootstrap.stelae]\nsource = \"oci://mirror.internal/cardano/custom\"\npoint = \"epoch-540\"\ninsecure = true\nskip_space_check = true\n\n[bootstrap.cache]\nonce = [\"totals\", \"assets\"]\nevery_start = [\"pool-offchain\", \"drep-offchain\"]\n"
+        ),
+    )
+    .unwrap();
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: oci://mirror.internal/cardano/custom (point epoch-540, insecure, skip_space_check)",
+            "bootstrap.anchors: oci://mirror.internal/cardano/custom/anchors (insecure)",
+            "bootstrap.cache.once: totals, assets",
+            "bootstrap.cache.every_start: pool-offchain, drep-offchain",
+        ],
+    );
+
+    // file:// source on custom network.
+    std::fs::write(
+        &custom_path,
+        format!("{custom}\n[bootstrap.stelae]\nsource = \"file:///srv/custom\"\n"),
+    )
+    .unwrap();
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: file:///srv/custom (point latest)",
+            &format!(
+                "bootstrap.anchors: file://{}",
+                Path::new("/srv/custom").join("anchors").display()
+            ),
+        ],
+    );
+
+    // [bootstrap.cache] only on custom network has no anchors source.
+    std::fs::write(
+        &custom_path,
+        format!("{custom}\n[bootstrap.cache]\nevery_start = [\"pool-offchain\"]\n"),
+    )
+    .unwrap();
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: none",
+            "bootstrap.anchors: none",
+            "bootstrap.cache.every_start: pool-offchain",
+        ],
+    );
+
+    // [bootstrap.cache] only on known network uses the official anchors registry.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("dolos.toml"),
+        format!("{minimal}\n[bootstrap.cache]\nevery_start = [\"drep-offchain\"]\n"),
+    )
+    .unwrap();
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: none",
+            "bootstrap.anchors: oci://oci.stelae.store/cardano/preprod/anchors",
+            "bootstrap.cache.every_start: drep-offchain",
+        ],
+    );
+
+    // examples/full/dolos.toml (history.mode = "rolling") with [bootstrap]
+    // appended.
+    let dir = tempfile::tempdir().unwrap();
+    let full = std::fs::read_to_string(repo_path("examples/full/dolos.toml")).unwrap();
+    std::fs::write(
+        dir.path().join("dolos.toml"),
+        format!(
+            "{full}\n[bootstrap.stelae]\n\n[bootstrap.cache]\nevery_start = [\"pool-offchain\", \"drep-offchain\", \"proposal-offchain\"]\n"
+        ),
+    )
+    .unwrap();
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: oci://oci.stelae.store/cardano/mainnet (point latest)",
+            "bootstrap.anchors: oci://oci.stelae.store/cardano/mainnet/anchors",
+            "bootstrap.cache.once: none",
+            "bootstrap.cache.every_start: pool-offchain, drep-offchain, proposal-offchain",
+        ],
+    );
 }

@@ -79,6 +79,36 @@ struct Checked {
     cache: Option<PathBuf>,
     /// `None` while the mempool is kept in memory.
     mempool: Option<PathBuf>,
+    /// `None` when `[bootstrap]` is absent.
+    bootstrap: Option<Bootstrap>,
+}
+
+#[derive(Debug, Serialize)]
+struct Bootstrap {
+    stelae: Option<BootstrapStelae>,
+    anchors: Option<BootstrapAnchors>,
+    cache: BootstrapCache,
+}
+
+#[derive(Debug, Serialize)]
+struct BootstrapStelae {
+    source: String,
+    point: String,
+    insecure: bool,
+    scratch_dir: Option<PathBuf>,
+    skip_space_check: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BootstrapAnchors {
+    source: String,
+    insecure: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BootstrapCache {
+    once: Vec<String>,
+    every_start: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,10 +187,111 @@ impl fmt::Display for Checked {
         }
 
         match &self.mempool {
-            Some(path) => write!(f, "mempool: {}", path.display()),
-            None => write!(f, "mempool: in memory"),
+            Some(path) => write!(f, "mempool: {}", path.display())?,
+            None => write!(f, "mempool: in memory")?,
         }
+
+        let Some(bootstrap) = &self.bootstrap else {
+            return Ok(());
+        };
+
+        writeln!(f)?;
+        match &bootstrap.stelae {
+            Some(stelae) => {
+                let mut details = vec![format!("point {}", stelae.point)];
+                if stelae.insecure {
+                    details.push("insecure".to_string());
+                }
+                if stelae.skip_space_check {
+                    details.push("skip_space_check".to_string());
+                }
+                if let Some(scratch) = &stelae.scratch_dir {
+                    details.push(format!("scratch {}", scratch.display()));
+                }
+                writeln!(
+                    f,
+                    "bootstrap.stelae: {} ({})",
+                    stelae.source,
+                    details.join(", ")
+                )?;
+            }
+            None => writeln!(f, "bootstrap.stelae: none")?,
+        }
+
+        match &bootstrap.anchors {
+            Some(anchors) if anchors.insecure => {
+                writeln!(f, "bootstrap.anchors: {} (insecure)", anchors.source)?;
+            }
+            Some(anchors) => writeln!(f, "bootstrap.anchors: {}", anchors.source)?,
+            None => writeln!(f, "bootstrap.anchors: none")?,
+        }
+
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                "none".to_string()
+            } else {
+                items.join(", ")
+            }
+        };
+
+        writeln!(f, "bootstrap.cache.once: {}", list(&bootstrap.cache.once))?;
+        write!(
+            f,
+            "bootstrap.cache.every_start: {}",
+            list(&bootstrap.cache.every_start)
+        )
     }
+}
+
+fn resolve_bootstrap(
+    config: &RootConfig,
+    network: &ResolvedNetwork<'_>,
+) -> miette::Result<Option<Bootstrap>> {
+    let Some(bootstrap) = &config.bootstrap else {
+        return Ok(None);
+    };
+
+    let official = network.known().map(|known| known.stelae.registry);
+
+    let stelae = match &bootstrap.stelae {
+        Some(stelae) => {
+            let source = dolos_snapshot::node::stelae_source(stelae, official)
+                .map_err(|error| miette::miette!("resolving bootstrap.stelae.source: {error}"))?
+                .ok_or_else(|| miette::miette!("bootstrap.stelae.source is required"))?;
+            Some(BootstrapStelae {
+                source: source.to_string(),
+                point: stelae.point.clone(),
+                insecure: stelae.insecure,
+                scratch_dir: stelae.scratch_dir.clone(),
+                skip_space_check: stelae.skip_space_check,
+            })
+        }
+        None => None,
+    };
+
+    let anchors = dolos_snapshot::node::anchors_source(Some(bootstrap), official)
+        .map_err(|error| miette::miette!("resolving bootstrap.anchors: {error}"))?
+        .map(|anchors| BootstrapAnchors {
+            source: anchors.source.to_string(),
+            insecure: anchors.insecure,
+        });
+
+    let cache = match &bootstrap.cache {
+        Some(cache) => BootstrapCache {
+            once: cache.once.clone(),
+            every_start: cache.every_start.clone(),
+        },
+        None => BootstrapCache {
+            once: Vec::new(),
+            every_start: Vec::new(),
+        },
+    };
+
+    Ok(Some(Bootstrap {
+        stelae,
+        anchors,
+        cache,
+    }))
 }
 
 fn check(config: &RootConfig, config_file: &Path, args: &CheckArgs) -> miette::Result<()> {
@@ -188,6 +319,7 @@ fn check(config: &RootConfig, config_file: &Path, args: &CheckArgs) -> miette::R
             .filter(|_| keeps_archive),
         cache: storage.cache_path(),
         mempool: config.mempool_path(),
+        bootstrap: resolve_bootstrap(config, &network)?,
     };
 
     crate::output::emit(&checked, &args.format)

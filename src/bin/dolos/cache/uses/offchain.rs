@@ -31,7 +31,7 @@ use dolos_snapshot::{
     inscription::{Inscription, LayerDescriptor},
     node::scratch_dir,
     registry::{self, Auth, Repository, Tuning},
-    restore::profile_repository,
+    restore::{profile_repository, ANCHORS_REPOSITORY},
     stelae_anchors::{self, AnchorsProfile, Kind, ShardScope},
     transport::BlobIndex,
     SnapshotReader, StelaeError,
@@ -40,8 +40,6 @@ use miette::miette;
 use pallas::crypto::hash::Hasher;
 
 use super::{AnchorsOrigin, Built, CacheUse, OutsideSource, Watermark};
-
-const ANCHORS_REPOSITORY: &str = "anchors";
 
 enum StoredRecord {
     Body(Bytes),

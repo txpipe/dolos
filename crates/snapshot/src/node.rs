@@ -7,7 +7,55 @@
 
 use std::path::{Path, PathBuf};
 
-use dolos_core::config::StorageConfig;
+use dolos_core::config::{BootstrapConfig, StelaeBootstrapConfig, StorageConfig};
+
+use crate::restore::{Source, ANCHORS_REPOSITORY};
+
+/// Where an off-chain anchors archive is read from, with its transport flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAnchors {
+    pub source: Source,
+    pub insecure: bool,
+}
+
+/// Resolves the Stelae network root from `[bootstrap.stelae]`, falling back to
+/// the known network's official registry when unset.
+pub fn stelae_source(
+    stelae: &StelaeBootstrapConfig,
+    official_registry: Option<&str>,
+) -> Result<Option<Source>, String> {
+    let raw = stelae
+        .source
+        .as_deref()
+        .or_else(|| official_registry.filter(|s| !s.is_empty()));
+
+    raw.map(str::parse).transpose()
+}
+
+/// Resolves the anchors repository from `[bootstrap.stelae].source` (or the
+/// known network's official registry) as `<root>/anchors`, inheriting
+/// `insecure`.
+pub fn anchors_source(
+    bootstrap: Option<&BootstrapConfig>,
+    official_registry: Option<&str>,
+) -> Result<Option<ResolvedAnchors>, String> {
+    let stelae = bootstrap.and_then(|b| b.stelae.as_ref());
+    let raw = stelae
+        .and_then(|s| s.source.as_deref())
+        .or_else(|| official_registry.filter(|s| !s.is_empty()));
+
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+
+    let root: Source = raw.parse()?;
+    let source = root
+        .profile(ANCHORS_REPOSITORY)
+        .map_err(|e| e.to_string())?;
+    let insecure = stelae.is_some_and(|s| s.insecure);
+
+    Ok(Some(ResolvedAnchors { source, insecure }))
+}
 
 /// The directory a registry transfer stages in when the operator names none.
 ///
@@ -249,5 +297,82 @@ mod tests {
             assert!(!printed.contains("full-access"), "{printed}");
             assert!(!printed.contains("ghp_x"), "{printed}");
         }
+    }
+
+    #[test]
+    fn stelae_and_anchors_sources_resolve_from_config_or_official_registry() {
+        let official = "oci://oci.stelae.store/cardano/mainnet";
+
+        let empty = StelaeBootstrapConfig::default();
+        assert_eq!(
+            stelae_source(&empty, Some(official))
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            official
+        );
+        assert_eq!(stelae_source(&empty, None).unwrap(), None);
+
+        let bootstrap_default = BootstrapConfig {
+            stelae: Some(empty),
+            cache: None,
+        };
+        assert_eq!(
+            anchors_source(Some(&bootstrap_default), Some(official)).unwrap(),
+            Some(ResolvedAnchors {
+                source: "oci://oci.stelae.store/cardano/mainnet/anchors"
+                    .parse()
+                    .unwrap(),
+                insecure: false,
+            })
+        );
+
+        let custom_oci = BootstrapConfig {
+            stelae: Some(StelaeBootstrapConfig {
+                source: Some("oci://mirror.internal/cardano/mainnet".into()),
+                insecure: true,
+                ..Default::default()
+            }),
+            cache: None,
+        };
+        assert_eq!(
+            anchors_source(Some(&custom_oci), Some(official)).unwrap(),
+            Some(ResolvedAnchors {
+                source: "oci://mirror.internal/cardano/mainnet/anchors"
+                    .parse()
+                    .unwrap(),
+                insecure: true,
+            })
+        );
+
+        let file_root = BootstrapConfig {
+            stelae: Some(StelaeBootstrapConfig {
+                source: Some("file:///srv/snap".into()),
+                ..Default::default()
+            }),
+            cache: None,
+        };
+        let resolved_file = anchors_source(Some(&file_root), Some(official))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved_file.source,
+            Source::Dir(PathBuf::from("/srv/snap").join("anchors"))
+        );
+        assert!(!resolved_file.insecure);
+
+        // Cache-only [bootstrap] falls back to official registry on known networks,
+        // and to None on custom networks.
+        let cache_only = BootstrapConfig::default();
+        assert_eq!(
+            anchors_source(Some(&cache_only), Some(official))
+                .unwrap()
+                .unwrap()
+                .source
+                .to_string(),
+            "oci://oci.stelae.store/cardano/mainnet/anchors"
+        );
+        assert_eq!(anchors_source(Some(&cache_only), None).unwrap(), None);
+        assert_eq!(anchors_source(None, None).unwrap(), None);
     }
 }
