@@ -7,7 +7,7 @@
 {{- $data := printf "/var/data/%s" $network -}}
 {{- $stele := include "dolos.steleFlags" . -}}
 {{- $store := include "dolos.storagePath" $config -}}
-{{- include "dolos.checkCacheWarm" (dict "config" $config "namespaces" .Values.cacheWarm.namespaces) -}}
+{{- include "dolos.checkCacheWarm" (dict "config" $config "namespaces" .Values.cacheWarm.namespaces "eachStart" .Values.cacheWarm.eachStart) -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -102,6 +102,13 @@ spec:
                 dolos -c "$CONFIG" cache warm --namespace {{ . }} --scan
                 touch "$DATA/.cache-warmed-{{ . }}"
               fi
+              {{- end }}
+              {{- range .Values.cacheWarm.eachStart }}
+              {{- if not (regexMatch "^[a-z0-9_-]+$" .) }}
+              {{- fail (printf "cacheWarm.eachStart: %q is not a namespace name" .) }}
+              {{- end }}
+              dolos -c "$CONFIG" cache warm --namespace {{ . }} --scan \
+                || echo "warm of {{ . }} from the anchors archive failed (exit $?); the cell starts without it and tries at its next start"
               {{- end }}
               dolos -c "$CONFIG" sync status || true
           workingDir: /var/data

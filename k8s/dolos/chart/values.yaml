@@ -110,6 +110,11 @@ stele:
 # refuses a non-empty list then, since `cache warm` would fail.
 cacheWarm:
   namespaces: [totals, assets]
+  # Namespaces warmed at every start of the init container, with no marker,
+  # after the restore and the `namespaces` warms and before `sync status`.
+  # A failed warm logs a warning and the node starts without it, e.g.
+  # [pool-offchain, drep-offchain, proposal-offchain].
+  eachStart: []
 
 probes:
   # The readiness lag bound, in slots. Empty: 300 on mainnet, 600 elsewhere.

@@ -6,7 +6,7 @@ type: application
 # There is no appVersion on purpose: the build a release runs is image.digest
 # (or image.tag) in its values, and any Dolos v2 build the configuration's
 # `compatibility` admits can run under this chart.
-version: 0.1.0
+version: 0.2.0
 home: https://github.com/txpipe/dolos
 sources:
   - https://github.com/txpipe/dolos/tree/main/k8s/dolos/chart

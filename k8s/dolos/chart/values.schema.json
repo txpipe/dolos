@@ -88,6 +88,11 @@
           "type": "array",
           "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
           "uniqueItems": true
+        },
+        "eachStart": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false
