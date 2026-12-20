@@ -49,6 +49,13 @@ spec:
         {{- end }}
     spec:
       automountServiceAccountToken: false
+      {{- with (include "dolos.serviceAccountName" .) }}
+      serviceAccountName: {{ . }}
+      {{- end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       terminationGracePeriodSeconds: {{ int .Values.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -121,6 +128,10 @@ spec:
               {{- end }}
               dolos -c "$CONFIG" sync status || true
           workingDir: /var/data
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- $initEnv := concat (.Values.extraEnv | default list) (.Values.bootstrapEnv | default list) }}
           {{- with $initEnv }}
           env:
@@ -141,6 +152,8 @@ spec:
             - name: config
               mountPath: /etc/config
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: dolos
           image: {{ $image }}
@@ -148,6 +161,10 @@ spec:
           command: [dolos]
           args: [-c, /etc/config/dolos.toml, daemon]
           workingDir: /var/data
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -188,10 +205,14 @@ spec:
             - name: config
               mountPath: /etc/config
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: config
           configMap:
             name: {{ include "dolos.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: data

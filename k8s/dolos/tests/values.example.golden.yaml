@@ -204,6 +204,14 @@ spec:
         checksum/config: ad2530b1172404e37795745de49702544e1c93e000da2df9f6ee6f6925c28e12
     spec:
       automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
       terminationGracePeriodSeconds: 180
       initContainers:
         - name: bootstrap
@@ -244,6 +252,12 @@ spec:
               fi
               dolos -c "$CONFIG" sync status || true
           workingDir: /var/data
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
           resources:
             limits:
               memory: 8Gi
@@ -256,6 +270,8 @@ spec:
             - name: config
               mountPath: /etc/config
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       containers:
         - name: dolos
           image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
@@ -263,6 +279,12 @@ spec:
           command: [dolos]
           args: [-c, /etc/config/dolos.toml, daemon]
           workingDir: /var/data
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
           ports:
             - name: grpc
               containerPort: 50051
@@ -323,10 +345,14 @@ spec:
             - name: config
               mountPath: /etc/config
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: config
           configMap:
             name: dolos-mainnet-config
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: data
