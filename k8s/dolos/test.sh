@@ -535,6 +535,323 @@ TMP_REAL=$(cd "$OUT/tmp" && pwd -P)
 
 # Kernel-enforced write boundary: allow writes only inside DATA_REAL, TMP_REAL,
 # and /dev/null. Fails loudly if confinement cannot be applied on this host.
+command -v python3 >/dev/null 2>&1 || fail "python3 is required to verify Landlock ABI gating and write-boundary controls"
+cat >"$OUT/confine.py" <<'EOF'
+import ctypes
+import os
+import sys
+
+SYS_LANDLOCK_CREATE_RULESET = 444
+SYS_LANDLOCK_ADD_RULE = 445
+SYS_LANDLOCK_RESTRICT_SELF = 446
+LANDLOCK_CREATE_RULESET_VERSION = 1
+LANDLOCK_RULE_PATH_BENEATH = 1
+PR_SET_NO_NEW_PRIVS = 38
+MIN_LANDLOCK_ABI = 3
+
+WRITE_FILE = 1 << 1
+REMOVE_DIR = 1 << 4
+REMOVE_FILE = 1 << 5
+MAKE_CHAR = 1 << 6
+MAKE_DIR = 1 << 7
+MAKE_REG = 1 << 8
+MAKE_SOCK = 1 << 9
+MAKE_FIFO = 1 << 10
+MAKE_BLOCK = 1 << 11
+MAKE_SYM = 1 << 12
+REFER = 1 << 13
+TRUNCATE = 1 << 14
+
+HANDLED_DIR_RIGHTS = (
+    WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR
+    | MAKE_REG | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM
+    | REFER | TRUNCATE
+)
+ALLOWED_FILE_RIGHTS = WRITE_FILE | TRUNCATE
+
+class RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+class PathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+class ConfinementError(RuntimeError):
+    pass
+
+def die(msg):
+    sys.stderr.write(f"landlock confinement failed: {msg}\n")
+    sys.exit(99)
+
+def required_rights_for_abi(abi, err=0):
+    if abi < 1:
+        detail = f"abi={abi}"
+        if err:
+            detail += f", errno={err}: {os.strerror(err)}"
+        raise ConfinementError(
+            f"Landlock unsupported ({detail}); ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.2) is required to enforce write and truncation boundaries"
+        )
+    if abi < MIN_LANDLOCK_ABI:
+        raise ConfinementError(
+            f"Landlock ABI {abi} is insufficient; ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.2) is required for file truncation enforcement (LANDLOCK_ACCESS_FS_TRUNCATE)"
+        )
+    return HANDLED_DIR_RIGHTS, ALLOWED_FILE_RIGHTS
+
+def apply_landlock(
+    data_dir,
+    tmp_dir,
+    *,
+    syscall_fn=None,
+    prctl_fn=None,
+    get_errno_fn=None,
+    open_fn=os.open,
+    close_fn=os.close,
+):
+    if syscall_fn is None or prctl_fn is None or get_errno_fn is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if syscall_fn is None:
+            syscall_fn = libc.syscall
+            syscall_fn.restype = ctypes.c_long
+        if prctl_fn is None:
+            prctl_fn = libc.prctl
+            prctl_fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+            prctl_fn.restype = ctypes.c_int
+        if get_errno_fn is None:
+            get_errno_fn = ctypes.get_errno
+
+    abi = syscall_fn(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.c_void_p(0),
+        ctypes.c_size_t(0),
+        ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION),
+    )
+    handled, file_rights = required_rights_for_abi(abi, get_errno_fn() if abi < 0 else 0)
+
+    attr = RulesetAttr(handled_access_fs=handled)
+    ruleset_fd = syscall_fn(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.byref(attr),
+        ctypes.c_size_t(ctypes.sizeof(attr)),
+        ctypes.c_uint32(0),
+    )
+    if ruleset_fd < 0:
+        err = get_errno_fn()
+        raise ConfinementError(f"landlock_create_ruleset failed (errno={err}: {os.strerror(err)})")
+
+    try:
+        open_flags = getattr(os, "O_PATH", 0x200000) | getattr(os, "O_CLOEXEC", 0x80000)
+        for path, rights in ((data_dir, handled), (tmp_dir, handled), ("/dev/null", file_rights)):
+            try:
+                fd = open_fn(path, open_flags)
+            except OSError as e:
+                raise ConfinementError(f"open({path}) failed: {e}") from e
+            try:
+                rule = PathBeneathAttr(allowed_access=rights, parent_fd=fd)
+                rc = syscall_fn(
+                    ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
+                    ctypes.c_int(ruleset_fd),
+                    ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH),
+                    ctypes.byref(rule),
+                    ctypes.c_uint32(0),
+                )
+                if rc != 0:
+                    err = get_errno_fn()
+                    raise ConfinementError(f"landlock_add_rule({path}) failed (errno={err}: {os.strerror(err)})")
+            finally:
+                close_fn(fd)
+
+        if prctl_fn(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            err = get_errno_fn()
+            raise ConfinementError(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno={err}: {os.strerror(err)})")
+
+        rc = syscall_fn(
+            ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
+            ctypes.c_int(ruleset_fd),
+            ctypes.c_uint32(0),
+        )
+        if rc != 0:
+            err = get_errno_fn()
+            raise ConfinementError(f"landlock_restrict_self failed (errno={err}: {os.strerror(err)})")
+    finally:
+        close_fn(ruleset_fd)
+
+def main():
+    if len(sys.argv) < 5 or sys.argv[3] != "--":
+        die("usage: confine.py <data_dir> <tmp_dir> -- <cmd> [args...]")
+    data_dir, tmp_dir = sys.argv[1], sys.argv[2]
+    cmd = sys.argv[4:]
+    try:
+        apply_landlock(data_dir, tmp_dir)
+    except ConfinementError as e:
+        die(str(e))
+    os.execv(cmd[0], cmd)
+
+if __name__ == "__main__":
+    main()
+EOF
+python3 -B - "$OUT" <<'EOF' || fail "Landlock helper ABI-gate self-test failed"
+import ctypes
+import errno
+import io
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import confine
+
+# Insufficient ABIs must fail closed before creating a ruleset, opening paths,
+# setting NO_NEW_PRIVS, or calling restrict_self.
+for abi, err, expected in (
+    (-1, errno.ENOSYS, ("Landlock unsupported", "ABI >= 3")),
+    (0, 0, ("Landlock unsupported", "ABI >= 3")),
+    (1, 0, ("Landlock ABI 1 is insufficient", "ABI >= 3", "LANDLOCK_ACCESS_FS_TRUNCATE")),
+    (2, 0, ("Landlock ABI 2 is insufficient", "ABI >= 3", "LANDLOCK_ACCESS_FS_TRUNCATE")),
+):
+    calls = []
+
+    def fake_syscall(nr, *args, _abi=abi):
+        calls.append(nr.value)
+        if len(calls) != 1 or nr.value != confine.SYS_LANDLOCK_CREATE_RULESET:
+            raise AssertionError(f"unexpected syscall after ABI check: {nr.value}")
+        return _abi
+
+    def fail_if_called(name):
+        def inner(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called for ABI {abi}")
+        return inner
+
+    try:
+        confine.apply_landlock(
+            "/fake/data",
+            "/fake/tmp",
+            syscall_fn=fake_syscall,
+            prctl_fn=fail_if_called("prctl"),
+            get_errno_fn=lambda _err=err: _err,
+            open_fn=fail_if_called("open"),
+            close_fn=fail_if_called("close"),
+        )
+    except confine.ConfinementError as exc:
+        msg = str(exc)
+        for part in expected:
+            assert part in msg, f"ABI {abi}: missing {part!r} in {msg!r}"
+    else:
+        raise AssertionError(f"ABI {abi} was unexpectedly accepted")
+
+    assert calls == [confine.SYS_LANDLOCK_CREATE_RULESET], f"ABI {abi}: unexpected syscalls {calls}"
+
+# Sufficient ABIs (>= 3) must create a ruleset requiring REFER and TRUNCATE,
+# allow only WRITE_FILE | TRUNCATE on /dev/null, restrict self, and close fds.
+for abi in (3, 4, 5):
+    events = []
+    opened_fds = []
+    closed_fds = []
+    fd_to_path = {}
+    next_fd = [100]
+
+    def fake_open(path, flags):
+        fd = next_fd[0]
+        next_fd[0] += 1
+        opened_fds.append(fd)
+        fd_to_path[fd] = path
+        events.append(("open", path, fd))
+        return fd
+
+    def fake_close(fd):
+        closed_fds.append(fd)
+        events.append(("close", fd))
+
+    def fake_prctl(*args):
+        events.append(("prctl",) + args)
+        return 0
+
+    def fake_syscall(nr, *args, _abi=abi):
+        if nr.value == confine.SYS_LANDLOCK_CREATE_RULESET and args[2].value == confine.LANDLOCK_CREATE_RULESET_VERSION:
+            events.append(("version",))
+            return _abi
+        if nr.value == confine.SYS_LANDLOCK_CREATE_RULESET and args[2].value == 0:
+            handled = args[0]._obj.handled_access_fs
+            assert handled == confine.HANDLED_DIR_RIGHTS, f"ABI {abi}: wrong handled rights {handled:#x}"
+            assert handled & confine.REFER, f"ABI {abi}: REFER missing"
+            assert handled & confine.TRUNCATE, f"ABI {abi}: TRUNCATE missing"
+            assert args[1].value == ctypes.sizeof(confine.RulesetAttr), f"ABI {abi}: wrong RulesetAttr size"
+            opened_fds.append(77)
+            events.append(("create", handled))
+            return 77
+        if nr.value == confine.SYS_LANDLOCK_ADD_RULE:
+            assert args[0].value == 77
+            assert args[1].value == confine.LANDLOCK_RULE_PATH_BENEATH
+            rule = args[2]._obj
+            events.append(("add_rule", fd_to_path[rule.parent_fd], rule.allowed_access))
+            return 0
+        if nr.value == confine.SYS_LANDLOCK_RESTRICT_SELF:
+            assert args[0].value == 77
+            events.append(("restrict", args[0].value))
+            return 0
+        raise AssertionError(f"ABI {abi}: unexpected syscall {nr.value}")
+
+    confine.apply_landlock(
+        "/fake/data",
+        "/fake/tmp",
+        syscall_fn=fake_syscall,
+        prctl_fn=fake_prctl,
+        get_errno_fn=lambda: 0,
+        open_fn=fake_open,
+        close_fn=fake_close,
+    )
+    order = [e[0] for e in events]
+    assert order == [
+        "version",
+        "create",
+        "open", "add_rule", "close",
+        "open", "add_rule", "close",
+        "open", "add_rule", "close",
+        "prctl",
+        "restrict",
+        "close",
+    ], f"ABI {abi}: unexpected event order {order}"
+    rules = [(e[1], e[2]) for e in events if e[0] == "add_rule"]
+    assert rules == [
+        ("/fake/data", confine.HANDLED_DIR_RIGHTS),
+        ("/fake/tmp", confine.HANDLED_DIR_RIGHTS),
+        ("/dev/null", confine.WRITE_FILE | confine.TRUNCATE),
+    ], f"ABI {abi}: unexpected rules {rules}"
+    prctl_evt = next(e for e in events if e[0] == "prctl")
+    assert prctl_evt == ("prctl", confine.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), f"ABI {abi}: wrong prctl {prctl_evt}"
+    assert sorted(closed_fds) == sorted(opened_fds), f"ABI {abi}: unclosed fds {opened_fds} vs {closed_fds}"
+
+# CLI entrypoint must exit 99 and never exec when Landlock ABI is insufficient.
+orig_argv = sys.argv
+orig_stderr = sys.stderr
+orig_apply = confine.apply_landlock
+orig_execv = os.execv
+buf = io.StringIO()
+try:
+    sys.argv = ["confine.py", "/fake/data", "/fake/tmp", "--", "/bin/true"]
+    sys.stderr = buf
+    confine.apply_landlock = lambda data_dir, tmp_dir: confine.required_rights_for_abi(2)
+
+    def no_exec(*args):
+        raise AssertionError("os.execv must not run when confinement fails")
+
+    os.execv = no_exec
+    try:
+        confine.main()
+    except SystemExit as exc:
+        assert exc.code == 99, f"expected exit 99, got {exc.code}"
+    else:
+        raise AssertionError("confine.main() did not exit on insufficient ABI")
+finally:
+    sys.argv = orig_argv
+    sys.stderr = orig_stderr
+    confine.apply_landlock = orig_apply
+    os.execv = orig_execv
+
+assert "landlock confinement failed: Landlock ABI 2 is insufficient" in buf.getvalue(), buf.getvalue()
+EOF
+
 case "$(uname -s)" in
 Darwin)
     command -v sandbox-exec >/dev/null 2>&1 || fail "sandbox-exec is required on macOS to enforce init write boundary"
@@ -557,131 +874,6 @@ EOF
     }
     ;;
 Linux)
-    command -v python3 >/dev/null 2>&1 || fail "python3 is required on Linux to enforce init write boundary via Landlock"
-    cat >"$OUT/confine.py" <<'EOF'
-import ctypes
-import os
-import sys
-
-SYS_LANDLOCK_CREATE_RULESET = 444
-SYS_LANDLOCK_ADD_RULE = 445
-SYS_LANDLOCK_RESTRICT_SELF = 446
-LANDLOCK_CREATE_RULESET_VERSION = 1
-LANDLOCK_RULE_PATH_BENEATH = 1
-PR_SET_NO_NEW_PRIVS = 38
-
-WRITE_FILE = 1 << 1
-REMOVE_DIR = 1 << 4
-REMOVE_FILE = 1 << 5
-MAKE_CHAR = 1 << 6
-MAKE_DIR = 1 << 7
-MAKE_REG = 1 << 8
-MAKE_SOCK = 1 << 9
-MAKE_FIFO = 1 << 10
-MAKE_BLOCK = 1 << 11
-MAKE_SYM = 1 << 12
-REFER = 1 << 13
-TRUNCATE = 1 << 14
-
-class RulesetAttr(ctypes.Structure):
-    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
-
-class PathBeneathAttr(ctypes.Structure):
-    _pack_ = 1
-    _fields_ = [
-        ("allowed_access", ctypes.c_uint64),
-        ("parent_fd", ctypes.c_int32),
-    ]
-
-def die(msg):
-    sys.stderr.write(f"landlock confinement failed: {msg}\n")
-    sys.exit(99)
-
-def main():
-    if len(sys.argv) < 5 or sys.argv[3] != "--":
-        die("usage: confine.py <data_dir> <tmp_dir> -- <cmd> [args...]")
-    data_dir, tmp_dir = sys.argv[1], sys.argv[2]
-    cmd = sys.argv[4:]
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    syscall = libc.syscall
-    syscall.restype = ctypes.c_long
-    prctl = libc.prctl
-    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-    prctl.restype = ctypes.c_int
-
-    abi = syscall(
-        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
-        ctypes.c_void_p(0),
-        ctypes.c_size_t(0),
-        ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION),
-    )
-    if abi < 1:
-        err = ctypes.get_errno()
-        die(f"Landlock unsupported (abi={abi}, errno={err}: {os.strerror(err)})")
-
-    handled = (
-        WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR
-        | MAKE_REG | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM
-    )
-    file_rights = WRITE_FILE
-    if abi >= 2:
-        handled |= REFER
-    if abi >= 3:
-        handled |= TRUNCATE
-        file_rights |= TRUNCATE
-
-    attr = RulesetAttr(handled_access_fs=handled)
-    ruleset_fd = syscall(
-        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
-        ctypes.byref(attr),
-        ctypes.c_size_t(ctypes.sizeof(attr)),
-        ctypes.c_uint32(0),
-    )
-    if ruleset_fd < 0:
-        err = ctypes.get_errno()
-        die(f"landlock_create_ruleset failed (errno={err}: {os.strerror(err)})")
-
-    open_flags = getattr(os, "O_PATH", 0x200000) | getattr(os, "O_CLOEXEC", 0x80000)
-    for path, rights in ((data_dir, handled), (tmp_dir, handled), ("/dev/null", file_rights)):
-        try:
-            fd = os.open(path, open_flags)
-        except OSError as e:
-            die(f"open({path}) failed: {e}")
-        try:
-            rule = PathBeneathAttr(allowed_access=rights, parent_fd=fd)
-            rc = syscall(
-                ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
-                ctypes.c_int(ruleset_fd),
-                ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH),
-                ctypes.byref(rule),
-                ctypes.c_uint32(0),
-            )
-            if rc != 0:
-                err = ctypes.get_errno()
-                die(f"landlock_add_rule({path}) failed (errno={err}: {os.strerror(err)})")
-        finally:
-            os.close(fd)
-
-    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-        err = ctypes.get_errno()
-        die(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno={err}: {os.strerror(err)})")
-
-    rc = syscall(
-        ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
-        ctypes.c_int(ruleset_fd),
-        ctypes.c_uint32(0),
-    )
-    os.close(ruleset_fd)
-    if rc != 0:
-        err = ctypes.get_errno()
-        die(f"landlock_restrict_self failed (errno={err}: {os.strerror(err)})")
-
-    os.execv(cmd[0], cmd)
-
-if __name__ == "__main__":
-    main()
-EOF
     if ! python3 -B "$OUT/confine.py" "$DATA_REAL" "$TMP_REAL" -- /bin/sh -c 'exit 0' 2>"$OUT/confine-probe.err"; then
         fail "Landlock cannot enforce init write boundary: $(cat "$OUT/confine-probe.err")"
     fi
@@ -960,5 +1152,25 @@ EOF
 INIT="$OUT/neg-init.sh" exec_confined 0 1 1 && fail "negative control 6: init script write outside OUT succeeded"
 test -s "$OUT/init.err" || fail "negative control 6: expected stderr on denied init write"
 test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 6: outside sentinel was modified by init script"
+
+# Positive control: truncate(2) inside TMPDIR remains allowed.
+printf 'ok\n' >"$TMP_REAL/.truncate-ok"
+confine_exec python3 -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' "$TMP_REAL/.truncate-ok" ||
+    fail "positive control: truncate inside TMPDIR failed"
+test ! -s "$TMP_REAL/.truncate-ok" || fail "positive control: file inside TMPDIR was not truncated"
+rm -f "$TMP_REAL/.truncate-ok"
+
+# 7. truncate(2) on an existing file outside OUT must be rejected.
+unset INIT
+rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+python3 -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' '$OUTSIDE/existing'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 7: truncate outside OUT succeeded"
+grep -Fq 'PermissionError' "$OUT/init.err" || fail "negative control 7: expected PermissionError on denied truncate: $(cat "$OUT/init.err")"
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 7: outside sentinel was modified by truncate"
 
 echo "dolos chart: all checks passed"
