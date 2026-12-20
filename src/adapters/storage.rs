@@ -405,6 +405,10 @@ struct Found {
     wal_in_use: Option<PathBuf>,
     /// What the on-disk WAL holds.
     wal: WalState,
+    /// The WAL holds only the synthetic `Origin` reset entry from genesis.
+    wal_origin_only: bool,
+    /// The archive index or block segments hold data.
+    archive_held: bool,
     /// The first identity refusal.
     refused: Option<Error>,
     /// The WAL, state, archive and segment directories holding data: a store
@@ -486,13 +490,17 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
             match dolos_redb3::wal::probe(&path) {
                 Ok(WalProbe::Empty) => found.wal = WalState::Empty,
                 Ok(WalProbe::InUse) => found.wal_in_use = Some(path),
+                Ok(WalProbe::OriginOnly) => {
+                    found.wal = WalState::Populated;
+                    found.wal_origin_only = true;
+                    found.held.push(path);
+                }
                 Ok(WalProbe::Entries) => {
                     found.wal = WalState::Populated;
                     found.held.push(path);
                 }
                 Err(error) if is_uninitialised(&error) && is_empty(&path) => {
                     found.wal = WalState::Empty;
-                    found.held.push(path);
                 }
                 Err(error) if needs_repair(&error) => {
                     found.wal = WalState::Unclean;
@@ -533,6 +541,7 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
         };
 
         if holds_data || holds_segments(&path) {
+            found.archive_held = true;
             found.held.push(path);
         }
     }
@@ -542,6 +551,7 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
         .blocks_path()
         .filter(|path| holds_segments(path))
     {
+        found.archive_held = true;
         found.held.push(path);
     }
 
@@ -637,10 +647,11 @@ pub fn inspect_storage(config: &RootConfig) -> Result<StorageState, Error> {
 /// `bootstrap immutabledb`).
 ///
 /// Without `resume`, any store holding data is refused, naming `dolos data
-/// reset --yes` (and `--continue` when a committed cursor exists). With
-/// `resume`, empty storage or a node with a committed cursor proceeds; data
-/// without a committed cursor is refused. A store this release refuses is
-/// always an error.
+/// reset --yes` (and `--continue` when a committed cursor or an interrupted
+/// genesis checkpoint exists). With `resume`, empty storage, a node with a
+/// committed cursor, or an interrupted genesis (WAL holding only `Origin` and
+/// no archive data) proceeds; other cursorless data is refused. A store this
+/// release refuses is always an error.
 pub fn inspect_for_replay(config: &RootConfig, resume: bool) -> Result<(), Error> {
     let found = found_or_refused(config)?;
 
@@ -648,7 +659,8 @@ pub fn inspect_for_replay(config: &RootConfig, resume: bool) -> Result<(), Error
         return Ok(());
     }
 
-    if resume && found.cursor.is_some() {
+    let resumable = found.cursor.is_some() || (found.wal_origin_only && !found.archive_held);
+    if resume && resumable {
         return Ok(());
     }
 
@@ -666,7 +678,7 @@ pub fn inspect_for_replay(config: &RootConfig, resume: bool) -> Result<(), Error
         )));
     }
 
-    if found.cursor.is_some() {
+    if resumable {
         return Err(Error::message(format!(
             "{detected}. Pass `--continue` to resume, or run `dolos data reset --yes` to clear it"
         )));
@@ -1317,7 +1329,7 @@ where
 /// Whether the file at `path` is empty, as a crash during its creation
 /// leaves it: a writable open initialises it, a read-only one cannot.
 fn is_empty(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == 0)
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
 /// [`existing`] for a fjall database, which a directory without its marker
@@ -4514,18 +4526,32 @@ mod tests {
         }
     }
 
-    /// Storage inspection distinguishes empty stores, partial data without a
-    /// cursor, and a finished node, and replay inspection refuses data that is
-    /// not a resumable replay.
+    /// Storage inspection distinguishes empty stores, zero-byte WAL files,
+    /// interrupted genesis, partial data without a cursor, and a finished
+    /// node; replay inspection admits interrupted genesis on `--continue` and
+    /// refuses other cursorless data.
     #[test]
     fn inspecting_storage_and_replay_over_stores_this_release_opens() {
-        /// What a case writes, whether storage then holds data, and whether
-        /// it holds a node.
-        type Case = (fn(&RootConfig), bool, bool);
+        /// What a case writes, whether storage then holds data, whether it
+        /// holds a node, and whether `--continue` can resume a replay over it.
+        type Case = (&'static str, fn(&RootConfig), bool, bool, bool);
 
-        let writes: [Case; 6] = [
-            (|_| {}, false, false),
+        fn written_zero_byte_wal(config: &RootConfig) {
+            let wal = config.wal_path().unwrap();
+            std::fs::create_dir_all(wal.parent().unwrap()).unwrap();
+            std::fs::write(&wal, b"").unwrap();
+        }
+
+        fn written_wal_specific(config: &RootConfig) {
+            let wal = open_wal_store::<dolos_cardano::CardanoDelta>(config).unwrap();
+            wal.reset_to(&point_at(10)).unwrap();
+            wal.shutdown().unwrap();
+        }
+
+        let writes: [Case; 10] = [
+            ("empty", |_| {}, false, false, true),
             (
+                "empty wal",
                 |config| {
                     open_wal_store::<dolos_cardano::CardanoDelta>(config)
                         .unwrap()
@@ -4534,49 +4560,104 @@ mod tests {
                 },
                 false,
                 false,
+                true,
             ),
-            (written_wal, true, false),
+            ("zero-byte wal", written_zero_byte_wal, false, false, true),
+            ("origin-only wal", written_wal, true, false, true),
             (
+                "origin-only wal with partial genesis state",
+                |config| {
+                    written_wal(config);
+                    written_state_without_cursor(config);
+                },
+                true,
+                false,
+                true,
+            ),
+            (
+                "origin-only wal with archive",
+                |config| {
+                    written_wal(config);
+                    written_archive(config, current().as_deref());
+                },
+                true,
+                false,
+                false,
+            ),
+            (
+                "specific wal without cursor",
+                written_wal_specific,
+                true,
+                false,
+                false,
+            ),
+            (
+                "archive without cursor",
                 |config| written_archive(config, current().as_deref()),
                 true,
                 false,
+                false,
             ),
-            (written_state_without_cursor, true, false),
             (
+                "state without cursor",
+                written_state_without_cursor,
+                true,
+                false,
+                false,
+            ),
+            (
+                "finished node",
                 |config| written_state(config, current().as_deref()),
+                true,
                 true,
                 true,
             ),
         ];
 
-        for (write, held, node) in writes {
+        for (label, write, held, node, resumable_replay) in writes {
             let temp = tempfile::tempdir().unwrap();
             let config = config_over(&temp.path().join("data"));
             write(&config);
 
             let state = inspect_storage(&config).unwrap();
-            assert_eq!(!state.held.is_empty(), held);
-            assert_eq!(state.cursor.is_some(), node);
-            assert_eq!(has_existing_data(&config).unwrap(), node);
+            assert_eq!(!state.held.is_empty(), held, "{label}");
+            assert_eq!(state.cursor.is_some(), node, "{label}");
+            assert_eq!(has_existing_data(&config).unwrap(), node, "{label}");
 
             let fresh = inspect_for_replay(&config, false);
             if !held {
                 fresh.unwrap();
             } else {
                 let message = fresh.unwrap_err().to_string();
-                assert!(message.contains("existing data detected"), "{message}");
-                assert!(message.contains("dolos data reset --yes"), "{message}");
-                assert_eq!(message.contains("--continue"), node, "{message}");
+                assert!(
+                    message.contains("existing data detected"),
+                    "{label}: {message}"
+                );
+                assert!(
+                    message.contains("dolos data reset --yes"),
+                    "{label}: {message}"
+                );
+                assert_eq!(
+                    message.contains("--continue"),
+                    resumable_replay,
+                    "{label}: {message}"
+                );
             }
 
             let resumed = inspect_for_replay(&config, true);
-            if !held || node {
+            if resumable_replay {
                 resumed.unwrap();
             } else {
                 let message = resumed.unwrap_err().to_string();
-                assert!(message.contains("existing data detected"), "{message}");
-                assert!(message.contains("no node"), "{message}");
-                assert!(message.contains("dolos data reset --yes"), "{message}");
+                assert!(
+                    message.contains("existing data detected"),
+                    "{label}: {message}"
+                );
+                assert!(message.contains("no node"), "{label}: {message}");
+                assert!(
+                    message.contains("dolos data reset --yes"),
+                    "{label}: {message}"
+                );
             }
         }
     }
@@ -4664,6 +4745,13 @@ mod tests {
         std::fs::write(&zero, b"").unwrap();
         let state = inspect_storage(&with_wal(zero.clone())).unwrap();
         assert_eq!(state.wal, WalState::Empty);
+        assert!(state.held.is_empty(), "{state:?}");
+
+        let dir_wal = elsewhere.join("dir-wal");
+        std::fs::create_dir_all(&dir_wal).unwrap();
+        let state = inspect_storage(&with_wal(dir_wal.clone())).unwrap();
+        assert!(matches!(state.wal, WalState::Unreadable(_)), "{state:?}");
+        assert!(state.held.contains(&dir_wal));
 
         #[cfg(unix)]
         {

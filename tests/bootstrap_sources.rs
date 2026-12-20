@@ -524,6 +524,134 @@ fn continue_resumes_an_interrupted_immutabledb_replay() {
     assert_healthy_at(&node, &fixture.tip());
 }
 
+/// A replay interrupted after genesis wrote WAL `Origin` and before it
+/// committed its state cursor (either with empty state or partial genesis
+/// rows) resumes under `--continue`, while non-origin WAL entries and
+/// cursorless archive data remain refused.
+#[test]
+fn continue_resumes_an_interrupted_genesis_replay() {
+    use dolos_core::StateWriter as _;
+
+    let fixture = Fixture::new();
+
+    // 1. Crash right after `GenesisWorkUnit::commit_wal` (empty admitted state, WAL
+    //    at Origin).
+    let after_wal = fixture.node();
+    after_wal.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+        source: Some("file:///unused".to_owned()),
+        ..Default::default()
+    });
+    let state = dolos::storage::open_state_store(&after_wal.config).unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+    let wal =
+        dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&after_wal.config).unwrap();
+    wal.reset_to(&ChainPoint::Origin).unwrap();
+    drop(wal);
+
+    // Declarative `dolos bootstrap` still refuses it as foreign data.
+    let bare = after_wal.bootstrap();
+    assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+    assert!(
+        said(&bare).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&bare)
+    );
+
+    // Without `--continue`, replay refuses and offers `--continue`.
+    let fresh = immutabledb(&after_wal, &fixture.source(), &[]);
+    assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+    assert!(said(&fresh).contains("--continue"), "{}", stderr(&fresh));
+    assert!(
+        said(&fresh).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&fresh)
+    );
+
+    assert_ok(&immutabledb(&after_wal, &fixture.source(), &["--continue"]));
+    let resumed = contents(&after_wal);
+    assert_eq!(resumed.cursor, Some(fixture.tip()));
+    assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+    assert_healthy_at(&after_wal, &fixture.tip());
+
+    // 2. Crash mid-`genesis::execute` (WAL at Origin, partial genesis state written
+    //    before `set_cursor(Origin)`).
+    let mid_genesis = fixture.node();
+    let wal =
+        dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&mid_genesis.config).unwrap();
+    wal.reset_to(&ChainPoint::Origin).unwrap();
+    drop(wal);
+    let state = dolos::storage::open_state_store(&mid_genesis.config).unwrap();
+    let writer = state.start_writer().unwrap();
+    writer
+        .write_entity_typed(&(), &dolos_cardano::GovState::default())
+        .unwrap();
+    writer.commit().unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+
+    assert_ok(&immutabledb(
+        &mid_genesis,
+        &fixture.source(),
+        &["--continue"],
+    ));
+    let resumed = contents(&mid_genesis);
+    assert_eq!(resumed.cursor, Some(fixture.tip()));
+    assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+    assert_healthy_at(&mid_genesis, &fixture.tip());
+
+    #[cfg(feature = "mithril")]
+    {
+        let mithril_node = fixture.node();
+        let wal =
+            dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&mithril_node.config)
+                .unwrap();
+        wal.reset_to(&ChainPoint::Origin).unwrap();
+        drop(wal);
+
+        assert_ok(&mithril(
+            &mithril_node,
+            &fixture.source(),
+            &["--retain-snapshot", "--continue"],
+        ));
+        assert_eq!(contents(&mithril_node).cursor, Some(fixture.tip()));
+        assert_healthy_at(&mithril_node, &fixture.tip());
+    }
+
+    // 3. Negative cases: non-origin WAL without cursor, or archive blocks with
+    //    Origin WAL and no cursor, remain refused under `--continue`.
+    let specific_wal = fixture.node();
+    let wal = dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&specific_wal.config)
+        .unwrap();
+    wal.reset_to(&ChainPoint::Specific(1, [7u8; 32].into()))
+        .unwrap();
+    drop(wal);
+    let refused = immutabledb(&specific_wal, &fixture.source(), &["--continue"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        said(&refused).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let archive_with_origin_wal = fixture.node();
+    fixture.populate(&archive_with_origin_wal, 2);
+    std::fs::remove_dir_all(archive_with_origin_wal.config.storage.state_path().unwrap()).unwrap();
+    let wal = dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(
+        &archive_with_origin_wal.config,
+    )
+    .unwrap();
+    wal.reset_to(&ChainPoint::Origin).unwrap();
+    drop(wal);
+    let refused = immutabledb(&archive_with_origin_wal, &fixture.source(), &["--continue"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        said(&refused).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
 /// `--stop-epoch` stops the replay on the epoch's first block, and
 /// `--continue` carries on from there, to a later stop or to the tip. A stop
 /// the ledger already stands at or past is refused before anything is

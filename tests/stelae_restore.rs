@@ -713,6 +713,56 @@ fn bootstrap_refuses_foreign_data_naming_data_reset() {
     );
 }
 
+/// An empty zero-byte WAL file (left by a crash while creating the WAL) counts
+/// as empty storage rather than foreign data: bare `dolos bootstrap` restores
+/// over it on an empty node and seeds it on a finished node, while a non-empty
+/// unreadable file at the WAL path is still refused.
+#[test]
+fn bootstrap_restores_over_an_empty_zero_byte_wal() {
+    let published = Published::new(1, "net/blocks");
+
+    // 1. Empty node with only a zero-byte WAL restores cleanly.
+    let node = Node::new();
+    let wal = node.config.wal_path().unwrap();
+    std::fs::create_dir_all(wal.parent().unwrap()).unwrap();
+    std::fs::write(&wal, b"").unwrap();
+
+    let inspected = dolos::storage::inspect_storage(&node.config).unwrap();
+    assert_eq!(inspected.wal, dolos::storage::WalState::Empty);
+    assert!(inspected.held.is_empty(), "{inspected:?}");
+
+    let stdout = assert_ok(&published.restore_into(&node, "latest"));
+    assert!(stdout.contains("bootstrap: restored snapshot"), "{stdout}");
+    assert_eq!(Contents::read(&node), published.contents);
+    assert_eq!(wal_tip(&node), published.contents.cursor);
+    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+
+    // 2. Finished node whose WAL is a zero-byte file skips restore and seeds it.
+    std::fs::write(&wal, b"").unwrap();
+    let manifests_before = published.registry.manifest_gets();
+    let stdout = assert_ok(&node.bootstrap());
+    assert_eq!(published.registry.manifest_gets(), manifests_before);
+    assert!(
+        stdout.contains("bootstrap: skipped restore, seeded WAL (node at "),
+        "{stdout}"
+    );
+    assert_eq!(wal_tip(&node), published.contents.cursor);
+
+    // 3. Non-empty garbage at the WAL path on an empty node is still refused.
+    let garbage = Node::new();
+    let garbage_wal = garbage.config.wal_path().unwrap();
+    std::fs::create_dir_all(garbage_wal.parent().unwrap()).unwrap();
+    std::fs::write(&garbage_wal, b"not a wal").unwrap();
+
+    let output = published.restore_into(&garbage, "latest");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A manifest read retried during a registry restore is announced to the
 /// operator, and the restore completes whole.
 #[test]

@@ -201,10 +201,17 @@ const WAL_METADATA: TableDefinition<&str, u32> = TableDefinition::new("wal_metad
 
 const WAL_METADATA_VERSION_KEY: &str = "version";
 
+/// Serialized bytes of [`LogValue::origin()`]: three empty bincode collections,
+/// invariant across WAL delta types.
+const ORIGIN_LOG_VALUE: [u8; 24] = [0; 24];
+
 /// What [`probe`] found in a WAL file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalProbe {
     Empty,
+    /// Only the synthetic `Origin` reset entry, as an interrupted genesis
+    /// writes before committing the state cursor.
+    OriginOnly,
     Entries,
     /// Another process holds the file open, so what it holds can't be read.
     InUse,
@@ -216,7 +223,7 @@ pub enum WalProbe {
 /// this release can't read, so a caller deciding whether to touch the WAL at
 /// all reads it here instead. A file that needs repair is an error.
 pub fn probe(path: impl AsRef<Path>) -> Result<WalProbe, RedbWalError> {
-    use redb::ReadableDatabase as _;
+    use redb::{ReadableDatabase as _, ReadableTable as _};
 
     let db = match redb::ReadOnlyDatabase::open(path) {
         Ok(db) => db,
@@ -227,8 +234,17 @@ pub fn probe(path: impl AsRef<Path>) -> Result<WalProbe, RedbWalError> {
     let rx = db.begin_read()?;
 
     match rx.open_table(WAL) {
-        Ok(table) if table.is_empty()? => Ok(WalProbe::Empty),
-        Ok(_) => Ok(WalProbe::Entries),
+        Ok(table) => match table.len()? {
+            0 => Ok(WalProbe::Empty),
+            1 if table.first()?.is_some_and(|(key, value)| {
+                ChainPoint::from(key.value()) == ChainPoint::Origin
+                    && value.value() == ORIGIN_LOG_VALUE
+            }) =>
+            {
+                Ok(WalProbe::OriginOnly)
+            }
+            _ => Ok(WalProbe::Entries),
+        },
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(WalProbe::Empty),
         Err(error) => Err(error.into()),
     }
@@ -1525,6 +1541,51 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         assert_eq!(probe(&path).unwrap(), WalProbe::Entries);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn probe_distinguishes_origin_only_from_other_entries() {
+        assert_eq!(
+            to_raw_log_value(&LogValue::<TestDelta>::origin()),
+            ORIGIN_LOG_VALUE
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.redb");
+
+        let store = open_test_store(&path).unwrap();
+        store.reset_to(&ChainPoint::Origin).unwrap();
+        drop(store);
+
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(probe(&path).unwrap(), WalProbe::OriginOnly);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Origin plus another entry is ordinary Entries, not OriginOnly.
+        let store = open_test_store(&path).unwrap();
+        store
+            .append_entries(&[(
+                ChainPoint::Specific(10, [1u8; 32].into()),
+                LogValue::origin(),
+            )])
+            .unwrap();
+        drop(store);
+        assert_eq!(probe(&path).unwrap(), WalProbe::Entries);
+
+        // Origin key carrying non-origin bytes is Entries, not OriginOnly.
+        let corrupt_origin = dir.path().join("corrupt-origin.redb");
+        {
+            let db = open_raw_db(&corrupt_origin);
+            let wx = db.begin_write().unwrap();
+            {
+                let mut table = wx.open_table(WAL).unwrap();
+                table
+                    .insert(DbChainPoint::from(ChainPoint::Origin), vec![1, 2, 3])
+                    .unwrap();
+            }
+            wx.commit().unwrap();
+        }
+        assert_eq!(probe(&corrupt_origin).unwrap(), WalProbe::Entries);
     }
 
     /// A file with no WAL table, as a fresh redb file is, holds no entry.
