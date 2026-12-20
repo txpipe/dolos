@@ -289,6 +289,47 @@ helm template t "$CHART" --values "$VALUES" --set podDisruptionBudget.enabled=tr
 grep -Fxq 'apiVersion: policy/v1' "$OUT/pdb-max.yaml" || fail "PDB apiVersion"
 grep -Fxq 'kind: PodDisruptionBudget' "$OUT/pdb-max.yaml" || fail "PDB kind"
 grep -Fxq '  maxUnavailable: 1' "$OUT/pdb-max.yaml" || fail "PDB maxUnavailable"
+selector_of() {
+    awk -v target="$1" '
+        /^---/ { kind = ""; in_spec = 0; in_sel = 0; next }
+        /^kind: / { kind = $2; next }
+        kind == target && /^spec:$/ { in_spec = 1; next }
+        in_spec && /^[^ ]/ { in_spec = 0; in_sel = 0 }
+        in_spec && /^  selector:$/ { in_sel = 1; next }
+        in_sel && /^  [^ ]/ { in_sel = 0 }
+        in_sel && /^    / { print }
+    ' "$2"
+}
+pod_labels_of() {
+    awk '
+        /^---/ { sts = 0; in_spec = 0; in_tpl = 0; in_meta = 0; in_lbl = 0; next }
+        /^kind: / { sts = ($2 == "StatefulSet"); next }
+        sts && /^spec:$/ { in_spec = 1; next }
+        in_spec && /^[^ ]/ { in_spec = 0; in_tpl = 0; in_meta = 0; in_lbl = 0 }
+        in_spec && /^  template:$/ { in_tpl = 1; next }
+        in_tpl && /^  [^ ]/ { in_tpl = 0; in_meta = 0; in_lbl = 0 }
+        in_tpl && /^    metadata:$/ { in_meta = 1; next }
+        in_meta && /^    [^ ]/ { in_meta = 0; in_lbl = 0 }
+        in_meta && /^      labels:$/ { in_lbl = 1; next }
+        in_lbl && /^      [^ ]/ { in_lbl = 0 }
+        in_lbl && /^        [^ ]/ { sub(/^        /, ""); print }
+    ' "$1"
+}
+pdb_selector=$(selector_of PodDisruptionBudget "$OUT/pdb-max.yaml")
+sts_selector=$(selector_of StatefulSet "$OUT/pdb-max.yaml")
+test -n "$pdb_selector" || fail "PDB selector missing"
+test "$pdb_selector" = "$sts_selector" || fail "PDB selector does not match StatefulSet selector"
+printf '%s\n' "$pdb_selector" | awk '
+    /^    matchLabels:$/ { in_ml = 1; next }
+    in_ml && /^    [^ ]/ { in_ml = 0 }
+    in_ml && /^      [^ ]/ { sub(/^      /, ""); print }
+' >"$OUT/pdb-match-labels"
+test -s "$OUT/pdb-match-labels" || fail "PDB selector has no matchLabels"
+pod_labels_of "$OUT/pdb-max.yaml" >"$OUT/pod-labels"
+while IFS= read -r label; do
+    grep -Fxq -- "$label" "$OUT/pod-labels" ||
+        fail "PDB selector label '$label' missing from StatefulSet pod template labels"
+done <"$OUT/pdb-match-labels"
 helm template t "$CHART" --values "$VALUES" \
     --set podDisruptionBudget.enabled=true \
     --set podDisruptionBudget.maxUnavailable=null \
