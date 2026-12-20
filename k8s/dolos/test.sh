@@ -11,7 +11,8 @@ VALUES="$ROOT/tests/values.yaml"
 EXAMPLE="$CHART/values.example.yaml"
 GOLDEN="$ROOT/tests/values.example.golden.yaml"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/dolos-chart.XXXXXX")
-[ -n "${KEEP_OUT:-}" ] || trap 'chmod -R u+w "$OUT" 2>/dev/null || true; rm -rf "$OUT"' EXIT
+OUTSIDE=$(mktemp -d "${TMPDIR:-/tmp}/dolos-chart-outside.XXXXXX")
+[ -n "${KEEP_OUT:-}" ] || trap 'chmod -R u+w "$OUT" "$OUTSIDE" 2>/dev/null || true; rm -rf "$OUT" "$OUTSIDE"' EXIT
 
 fail() {
     echo "FAIL: $*" >&2
@@ -527,6 +528,172 @@ test "$(sum "$OUT/default.yaml")" = "$(sum "$OUT/labels.yaml")" || fail "a label
 # The init script against a stub dolos over a scratch data dir: the restore
 # and each warm run once, `sync status` every time, a failed restore leaves no
 # marker, and a finished node the restore's resume refuses is kept.
+mkdir -p "$OUT/bin" "$OUT/data" "$OUT/tmp" "$OUT/ro-home"
+chmod 555 "$OUT/ro-home"
+DATA_REAL=$(cd "$OUT/data" && pwd -P)
+TMP_REAL=$(cd "$OUT/tmp" && pwd -P)
+
+# Kernel-enforced write boundary: allow writes only inside DATA_REAL, TMP_REAL,
+# and /dev/null. Fails loudly if confinement cannot be applied on this host.
+case "$(uname -s)" in
+Darwin)
+    command -v sandbox-exec >/dev/null 2>&1 || fail "sandbox-exec is required on macOS to enforce init write boundary"
+    data_sb=$(printf '%s' "$DATA_REAL" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    tmp_sb=$(printf '%s' "$TMP_REAL" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    cat >"$OUT/sandbox.sb" <<EOF
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath "$data_sb")
+  (subpath "$tmp_sb")
+  (literal "/dev/null"))
+EOF
+    if ! sandbox-exec -f "$OUT/sandbox.sb" /bin/sh -c 'exit 0' 2>"$OUT/confine-probe.err"; then
+        fail "sandbox-exec cannot enforce init write boundary (nested macOS sandbox?): $(cat "$OUT/confine-probe.err")"
+    fi
+    confine_exec() {
+        sandbox-exec -f "$OUT/sandbox.sb" "$@"
+    }
+    ;;
+Linux)
+    command -v python3 >/dev/null 2>&1 || fail "python3 is required on Linux to enforce init write boundary via Landlock"
+    cat >"$OUT/confine.py" <<'EOF'
+import ctypes
+import os
+import sys
+
+SYS_LANDLOCK_CREATE_RULESET = 444
+SYS_LANDLOCK_ADD_RULE = 445
+SYS_LANDLOCK_RESTRICT_SELF = 446
+LANDLOCK_CREATE_RULESET_VERSION = 1
+LANDLOCK_RULE_PATH_BENEATH = 1
+PR_SET_NO_NEW_PRIVS = 38
+
+WRITE_FILE = 1 << 1
+REMOVE_DIR = 1 << 4
+REMOVE_FILE = 1 << 5
+MAKE_CHAR = 1 << 6
+MAKE_DIR = 1 << 7
+MAKE_REG = 1 << 8
+MAKE_SOCK = 1 << 9
+MAKE_FIFO = 1 << 10
+MAKE_BLOCK = 1 << 11
+MAKE_SYM = 1 << 12
+REFER = 1 << 13
+TRUNCATE = 1 << 14
+
+class RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+class PathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+def die(msg):
+    sys.stderr.write(f"landlock confinement failed: {msg}\n")
+    sys.exit(99)
+
+def main():
+    if len(sys.argv) < 5 or sys.argv[3] != "--":
+        die("usage: confine.py <data_dir> <tmp_dir> -- <cmd> [args...]")
+    data_dir, tmp_dir = sys.argv[1], sys.argv[2]
+    cmd = sys.argv[4:]
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    syscall = libc.syscall
+    syscall.restype = ctypes.c_long
+    prctl = libc.prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    prctl.restype = ctypes.c_int
+
+    abi = syscall(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.c_void_p(0),
+        ctypes.c_size_t(0),
+        ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION),
+    )
+    if abi < 1:
+        err = ctypes.get_errno()
+        die(f"Landlock unsupported (abi={abi}, errno={err}: {os.strerror(err)})")
+
+    handled = (
+        WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR
+        | MAKE_REG | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM
+    )
+    file_rights = WRITE_FILE
+    if abi >= 2:
+        handled |= REFER
+    if abi >= 3:
+        handled |= TRUNCATE
+        file_rights |= TRUNCATE
+
+    attr = RulesetAttr(handled_access_fs=handled)
+    ruleset_fd = syscall(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.byref(attr),
+        ctypes.c_size_t(ctypes.sizeof(attr)),
+        ctypes.c_uint32(0),
+    )
+    if ruleset_fd < 0:
+        err = ctypes.get_errno()
+        die(f"landlock_create_ruleset failed (errno={err}: {os.strerror(err)})")
+
+    open_flags = getattr(os, "O_PATH", 0x200000) | getattr(os, "O_CLOEXEC", 0x80000)
+    for path, rights in ((data_dir, handled), (tmp_dir, handled), ("/dev/null", file_rights)):
+        try:
+            fd = os.open(path, open_flags)
+        except OSError as e:
+            die(f"open({path}) failed: {e}")
+        try:
+            rule = PathBeneathAttr(allowed_access=rights, parent_fd=fd)
+            rc = syscall(
+                ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
+                ctypes.c_int(ruleset_fd),
+                ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH),
+                ctypes.byref(rule),
+                ctypes.c_uint32(0),
+            )
+            if rc != 0:
+                err = ctypes.get_errno()
+                die(f"landlock_add_rule({path}) failed (errno={err}: {os.strerror(err)})")
+        finally:
+            os.close(fd)
+
+    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        die(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno={err}: {os.strerror(err)})")
+
+    rc = syscall(
+        ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
+        ctypes.c_int(ruleset_fd),
+        ctypes.c_uint32(0),
+    )
+    os.close(ruleset_fd)
+    if rc != 0:
+        err = ctypes.get_errno()
+        die(f"landlock_restrict_self failed (errno={err}: {os.strerror(err)})")
+
+    os.execv(cmd[0], cmd)
+
+if __name__ == "__main__":
+    main()
+EOF
+    if ! python3 -B "$OUT/confine.py" "$DATA_REAL" "$TMP_REAL" -- /bin/sh -c 'exit 0' 2>"$OUT/confine-probe.err"; then
+        fail "Landlock cannot enforce init write boundary: $(cat "$OUT/confine-probe.err")"
+    fi
+    confine_exec() {
+        python3 -B "$OUT/confine.py" "$DATA_REAL" "$TMP_REAL" -- "$@"
+    }
+    ;;
+*)
+    fail "unsupported OS for init write confinement: $(uname -s)"
+    ;;
+esac
+
 # init_of <render> <script>: the init script, pointed at the scratch data dir.
 init_of() {
     awk '
@@ -534,16 +701,15 @@ init_of() {
         inside && /^            - \|$/ { body = 1; next }
         body && /^          [a-zA-Z]/ { exit }
         body { sub(/^              /, ""); print }
-    ' "$1" | sed "s#/var/data#$OUT/data#g" >"$2"
+    ' "$1" | sed "s#/var/data#$DATA_REAL#g" >"$2"
     grep -Fq 'bootstrap stelae' "$2" || fail "could not extract the init script from $1"
 }
 init_of "$OUT/example.yaml" "$OUT/init.local.sh"
-mkdir -p "$OUT/bin" "$OUT/data" "$OUT/tmp" "$OUT/ro-home"
-chmod 555 "$OUT/ro-home"
 cat >"$OUT/bin/dolos" <<'EOF'
 #!/bin/sh
+set -e
 shift 2
-echo "$*" >>"$STUB_LOG"
+printf '%s\n' "$*" >&3
 case "$(pwd -P)" in
 "$STUB_DATA") ;;
 *) echo "stub ran in unexpected dir: $(pwd -P) (expected $STUB_DATA)" >&2; exit 98 ;;
@@ -551,7 +717,7 @@ esac
 probe="$TMPDIR/.dolos-stub-probe.$$"
 : >"$probe"
 rm -f "$probe"
-if [ "$(id -u)" -ne 0 ] && touch "$HOME/.dolos-stub-probe.$$" 2>/dev/null; then
+if touch "$HOME/.dolos-stub-probe.$$" 2>/dev/null; then
     echo "stub wrote into HOME ($HOME)" >&2
     exit 97
 fi
@@ -565,26 +731,35 @@ case "$*" in
 esac
 EOF
 chmod +x "$OUT/bin/dolos"
-# run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
-run_init() {
+# exec_confined <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
+exec_confined() {
     : >"$OUT/calls"
     : >"$OUT/init.log"
-    find "$OUT" -path "$OUT/data" -prune -o -path "$OUT/tmp" -prune -o -print | LC_ALL=C sort >"$OUT/tmp/before"
-    rc=0
+    : >"$OUT/init.err"
     (
-        cd "$OUT/data"
-        data_real=$(pwd -P)
-        HOME="$OUT/ro-home" TMPDIR="$OUT/tmp" \
-            STUB_DATA="$data_real" STUB_LOG="$OUT/calls" \
-            STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 STUB_EACH_START_EXIT=${4:-0} \
-            PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")" >"$OUT/init.log"
-    ) || rc=$?
-    find "$OUT" -path "$OUT/data" -prune -o -path "$OUT/tmp" -prune -o -print | LC_ALL=C sort >"$OUT/tmp/after"
-    diff -u "$OUT/tmp/before" "$OUT/tmp/after" || fail "init wrote outside data dir and TMPDIR"
+        cd "$DATA_REAL"
+        export HOME="$OUT/ro-home"
+        export TMPDIR="$TMP_REAL"
+        export STUB_DATA="$DATA_REAL"
+        export STUB_CONTINUE_EXIT="$1"
+        export STUB_SKIP_EXIT="$2"
+        export STUB_RECOVER_EXIT="$3"
+        export STUB_EACH_START_EXIT="${4:-0}"
+        export PATH="${STUB_BIN_PREFIX:+${STUB_BIN_PREFIX}:}$OUT/bin:$PATH"
+        confine_exec /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")"
+    ) >"$OUT/init.log" 2>"$OUT/init.err" 3>"$OUT/calls"
+}
+# run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
+run_init() {
+    rc=0
+    exec_confined "$@" || rc=$?
+    if [ -s "$OUT/init.err" ]; then
+        fail "init or stub produced unexpected stderr: $(cat "$OUT/init.err")"
+    fi
     test -z "$(ls -A "$OUT/ro-home")" || fail "init wrote into read-only HOME"
     return "$rc"
 }
-restored="$OUT/data/mainnet/.stele-restored"
+restored="$DATA_REAL/mainnet/.stele-restored"
 
 # A restore that neither resumes nor holds a node, and a node whose WAL
 # recovery refuses: no marker, and nothing warmed.
@@ -609,7 +784,7 @@ diff -u "$OUT/second" "$OUT/calls" || fail "second init run repeated a step"
 
 # A restore that finished before its marker: --continue refuses it, the
 # fallback keeps the node and recovers its WAL, and the warms follow.
-rm -f "$OUT/data/mainnet/".stele-restored "$OUT/data/mainnet/".cache-warmed-*
+rm -f "$DATA_REAL/mainnet/".stele-restored "$DATA_REAL/mainnet/".cache-warmed-*
 run_init 1 0 0
 cat >"$OUT/finished" <<'EOF'
 bootstrap stelae --continue --point latest
@@ -624,7 +799,7 @@ test -e "$restored" || fail "the kept node got no marker"
 
 # A restore that stopped part-way leaves its records: a failed --continue over
 # them stops the run, never reaching --skip-if-data and its advice to --force.
-store="$OUT/data/mainnet/db"
+store="$DATA_REAL/mainnet/db"
 echo "bootstrap stelae --continue --point latest" >"$OUT/partial"
 for record in .snapshot-restore-source.json .snapshot-restore.json; do
     rm -f "$restored" "$OUT/data/mainnet/".cache-warmed-*
@@ -678,7 +853,7 @@ for ns in pool-offchain drep-offchain proposal-offchain; do
     grep -Fq ".cache-warmed-$ns" "$OUT/each-start.yaml" && fail "eachStart created marker for $ns"
 done
 
-rm -rf "$OUT/data/preview"
+rm -rf "$DATA_REAL/preview"
 INIT="$OUT/each-start.local.sh" run_init 0 1 1 0
 cat >"$OUT/each-start-first" <<'EOF'
 bootstrap stelae --continue --point latest
@@ -706,5 +881,84 @@ for ns in pool-offchain drep-offchain proposal-offchain; do
     grep -Fxq "warm of $ns from the anchors archive failed (exit 42); the cell starts without it and tries at its next start" "$OUT/init.log" ||
         fail "missing failure warning for $ns"
 done
+
+# Negative controls: kernel confinement must reject forbidden writes across
+# pre-existing files (outside and inside OUT), the call-log path itself,
+# transient files, silenced appends, and direct writes from the init script.
+# Clear INIT/STUB_BIN_PREFIX since POSIX sh persists prefix assignments on functions.
+unset INIT STUB_BIN_PREFIX
+mkdir -p "$OUT/neg-bin"
+rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
+printf 'unchanged\n' >"$OUTSIDE/existing"
+printf 'unchanged\n' >"$OUT/existing"
+
+write_neg_stub() {
+    cat >"$OUT/neg-bin/dolos"
+    chmod +x "$OUT/neg-bin/dolos"
+}
+
+# 1. Pre-existing file outside OUT.
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+printf 'forbidden' >>'$OUTSIDE/existing'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 1: write to existing file outside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 1: expected stderr on denied write"
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 1: outside sentinel was modified"
+
+# 2. Pre-existing file inside OUT (outside data and tmp).
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+printf 'forbidden' >>'$OUT/existing'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 2: write to existing file inside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 2: expected stderr on denied write"
+test "$(cat "$OUT/existing")" = "unchanged" || fail "negative control 2: inside sentinel was modified"
+
+# 3. Call-log file opened by pathname (fd 3 logging must not weaken confinement).
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+printf 'bypass' >>'$OUT/calls'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 3: write to call-log pathname succeeded"
+test -s "$OUT/init.err" || fail "negative control 3: expected stderr on denied call-log write"
+test ! -s "$OUT/calls" || fail "negative control 3: call-log file was written by pathname"
+
+# 4. Transient file created and removed outside OUT.
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+: >'$OUTSIDE/transient'
+rm -f '$OUTSIDE/transient'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 4: transient write outside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 4: expected stderr on denied transient write"
+test ! -e "$OUTSIDE/transient" || fail "negative control 4: transient file was created outside OUT"
+
+# 5. Silenced write outside OUT must still leave the target untouched.
+rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+{ printf 'forbidden' >>'$OUTSIDE/existing'; } 2>/dev/null || true
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" run_init 0 1 1
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 5: silenced write modified outside sentinel"
+
+# 6. Direct write outside OUT from the init script itself.
+cat >"$OUT/neg-init.sh" <<EOF
+printf 'forbidden' >>'$OUTSIDE/existing'
+EOF
+INIT="$OUT/neg-init.sh" exec_confined 0 1 1 && fail "negative control 6: init script write outside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 6: expected stderr on denied init write"
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 6: outside sentinel was modified by init script"
 
 echo "dolos chart: all checks passed"
