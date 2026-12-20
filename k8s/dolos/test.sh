@@ -11,7 +11,8 @@ VALUES="$ROOT/tests/values.yaml"
 EXAMPLE="$CHART/values.example.yaml"
 GOLDEN="$ROOT/tests/values.example.golden.yaml"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/dolos-chart.XXXXXX")
-[ -n "${KEEP_OUT:-}" ] || trap 'rm -rf "$OUT"' EXIT
+OUTSIDE=$(mktemp -d "${TMPDIR:-/tmp}/dolos-chart-outside.XXXXXX")
+[ -n "${KEEP_OUT:-}" ] || trap 'chmod -R u+w "$OUT" "$OUTSIDE" 2>/dev/null || true; rm -rf "$OUT" "$OUTSIDE"' EXIT
 
 fail() {
     echo "FAIL: $*" >&2
@@ -209,6 +210,8 @@ refuses "config.logLevel" --set-string 'config.extra=[logging]
 level = "debug"'
 refuses "config.health" --set-string 'config.extra=[health]
 max_stall_seconds = 900'
+refuses "telemetry.*" --set-string 'config.extra=[telemetry]
+otlp_endpoint = "http://localhost:4317"'
 refuses "not valid TOML" --set-string 'config.extra=[history'
 cat >"$OUT/extra-ok.yaml" <<'EOF'
 config:
@@ -227,6 +230,157 @@ helm template t "$CHART" --values "$VALUES" \
 network = "mainnet"' \
     --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim-ignores-extra.yaml" ||
     fail "verbatim dolosToml should ignore config.extra"
+
+# R14: telemetry renders [telemetry] with all five keys when enabled, requires
+# otlpEndpoint, renders nothing when disabled, and adds no ServiceMonitor.
+config_of "$OUT/default.yaml" | grep -Fq '[telemetry]' && fail "default render carries [telemetry]"
+grep -Fxq 'kind: ServiceMonitor' "$OUT/default.yaml" && fail "default render carries a ServiceMonitor"
+refuses "telemetry.otlpEndpoint" --set telemetry.enabled=true
+refuses "/telemetry/otlpProtocol" --set telemetry.enabled=true --set telemetry.otlpEndpoint=http://otel:4317 --set telemetry.otlpProtocol=http
+refuses "/telemetry/metricsIntervalSeconds" --set telemetry.enabled=true --set telemetry.otlpEndpoint=http://otel:4317 --set telemetry.metricsIntervalSeconds=0
+refuses "telemetry" --set telemetry.extra=x
+
+helm template t "$CHART" --values "$VALUES" \
+    --set telemetry.enabled=true \
+    --set telemetry.otlpEndpoint=http://otel-collector:4317 >"$OUT/telemetry-default.yaml"
+grep -Fxq 'kind: ServiceMonitor' "$OUT/telemetry-default.yaml" && fail "telemetry render carries a ServiceMonitor"
+cat >"$OUT/telemetry-default.toml" <<'EOF'
+[telemetry]
+otlp_endpoint = "http://otel-collector:4317"
+otlp_protocol = "grpc"
+service_name = "t"
+metrics = true
+metrics_interval_seconds = 60
+EOF
+config_of "$OUT/telemetry-default.yaml" | grep -A5 -Fx '[telemetry]' >"$OUT/telemetry-default.got"
+diff -u "$OUT/telemetry-default.toml" "$OUT/telemetry-default.got" || fail "default rendered [telemetry]"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set fullnameOverride=dolos-custom \
+    --set telemetry.enabled=true \
+    --set telemetry.otlpEndpoint=http://otel-collector:4317 >"$OUT/telemetry-fullname.yaml"
+config_of "$OUT/telemetry-fullname.yaml" | grep -A5 -Fx '[telemetry]' | grep -Fxq 'service_name = "dolos-custom"' ||
+    fail "telemetry service_name did not default to fullnameOverride"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set telemetry.enabled=true \
+    --set telemetry.otlpEndpoint=https://otel.example:4318 \
+    --set telemetry.otlpProtocol=http-protobuf \
+    --set telemetry.serviceName=my-dolos \
+    --set telemetry.metrics=false \
+    --set telemetry.metricsIntervalSeconds=15 >"$OUT/telemetry-custom.yaml"
+cat >"$OUT/telemetry-custom.toml" <<'EOF'
+[telemetry]
+otlp_endpoint = "https://otel.example:4318"
+otlp_protocol = "http-protobuf"
+service_name = "my-dolos"
+metrics = false
+metrics_interval_seconds = 15
+EOF
+config_of "$OUT/telemetry-custom.yaml" | grep -A5 -Fx '[telemetry]' >"$OUT/telemetry-custom.got"
+diff -u "$OUT/telemetry-custom.toml" "$OUT/telemetry-custom.got" || fail "custom rendered [telemetry]"
+
+# Verbatim dolosToml ignores telemetry.enabled=true without otlpEndpoint.
+helm template t "$CHART" --values "$VALUES" \
+    --set telemetry.enabled=true \
+    --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim-ignores-telemetry.yaml" ||
+    fail "verbatim dolosToml should ignore telemetry"
+
+# R15: default pod/container hardening, tmp emptyDir volume and mounts on both
+# containers, null opt-out, and serviceAccount options.
+pod_header_of() {
+    awk '/^    spec:$/{s=1; next} s && /^      initContainers:$/{exit} s' "$1"
+}
+container_section_of() {
+    awk -v start="$1" -v end="$2" '$0 == start {s=1; next} s && $0 == end {exit} s' "$3"
+}
+volumes_section_of() {
+    awk '/^      volumes:$/{s=1; next} s && /^  volumeClaimTemplates:$/{exit} s' "$1"
+}
+default_pod=$(pod_header_of "$OUT/default.yaml")
+printf '%s\n' "$default_pod" | grep -Fxq '      automountServiceAccountToken: false' || fail "default automountServiceAccountToken"
+printf '%s\n' "$default_pod" | grep -Fq 'serviceAccountName:' && fail "default render set serviceAccountName"
+grep -Fxq 'kind: ServiceAccount' "$OUT/default.yaml" && fail "default render created a ServiceAccount"
+printf '%s\n' "$default_pod" | awk '
+    /^      securityContext:$/ { s = 1; print; next }
+    s && /^        / { print; next }
+    s { exit }
+' >"$OUT/pod-sc.got"
+cat >"$OUT/pod-sc.expected" <<'EOF'
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+EOF
+diff -u "$OUT/pod-sc.expected" "$OUT/pod-sc.got" || fail "default podSecurityContext"
+
+cat >"$OUT/container-sc.expected" <<'EOF'
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+EOF
+for cname in bootstrap dolos; do
+    if [ "$cname" = bootstrap ]; then
+        csec=$(container_section_of "        - name: bootstrap" "      containers:" "$OUT/default.yaml")
+    else
+        csec=$(container_section_of "        - name: dolos" "      volumes:" "$OUT/default.yaml")
+    fi
+    printf '%s\n' "$csec" | awk '
+        /^          securityContext:$/ { s = 1; print; next }
+        s && /^            / { print; next }
+        s { exit }
+    ' >"$OUT/container-sc-$cname.got"
+    diff -u "$OUT/container-sc.expected" "$OUT/container-sc-$cname.got" || fail "default securityContext on $cname"
+    printf '%s\n' "$csec" | grep -A2 -Fx '            - name: tmp' >"$OUT/tmp-mount-$cname.got"
+    grep -Fxq '              mountPath: /tmp' "$OUT/tmp-mount-$cname.got" || fail "tmp mountPath missing on $cname"
+    grep -Fq 'readOnly: true' "$OUT/tmp-mount-$cname.got" && fail "tmp mount must be writable on $cname"
+done
+volumes_section_of "$OUT/default.yaml" | grep -A1 -Fx '        - name: tmp' | grep -Fxq '          emptyDir: {}' ||
+    fail "tmp emptyDir volume missing"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set podSecurityContext=null --set securityContext=null >"$OUT/sc-null-set.yaml" ||
+    fail "null securityContext opt-out via --set failed"
+grep -Fq 'securityContext:' "$OUT/sc-null-set.yaml" && fail "null --set kept securityContext"
+
+cat >"$OUT/sc-null.yaml" <<'EOF'
+podSecurityContext: null
+securityContext: null
+EOF
+helm template t "$CHART" --values "$VALUES" --values "$OUT/sc-null.yaml" >"$OUT/sc-null-file.yaml" ||
+    fail "null securityContext opt-out via values file failed"
+grep -Fq 'securityContext:' "$OUT/sc-null-file.yaml" && fail "null values file kept securityContext"
+
+helm template t "$CHART" --values "$VALUES" --set serviceAccount.create=true >"$OUT/sa-default.yaml"
+sa_doc=$(awk '/^---/{s=0} /^kind: ServiceAccount$/{s=1} s' "$OUT/sa-default.yaml")
+test -n "$sa_doc" || fail "serviceAccount.create=true did not render a ServiceAccount"
+printf '%s\n' "$sa_doc" | grep -Fxq '  name: t' || fail "default created ServiceAccount name"
+printf '%s\n' "$sa_doc" | grep -Fxq 'automountServiceAccountToken: false' || fail "created ServiceAccount automountServiceAccountToken"
+printf '%s\n' "$sa_doc" | grep -Fq 'annotations:' && fail "default created ServiceAccount has annotations"
+pod_header_of "$OUT/sa-default.yaml" | grep -Fxq '      serviceAccountName: t' || fail "pod serviceAccountName for default SA"
+pod_header_of "$OUT/sa-default.yaml" | grep -Fxq '      automountServiceAccountToken: false' || fail "pod automountServiceAccountToken with created SA"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set serviceAccount.create=true \
+    --set serviceAccount.name=custom-sa \
+    --set 'serviceAccount.annotations.example\.org/role=arn:123' >"$OUT/sa-custom.yaml"
+sa_custom=$(awk '/^---/{s=0} /^kind: ServiceAccount$/{s=1} s' "$OUT/sa-custom.yaml")
+printf '%s\n' "$sa_custom" | grep -Fxq '  name: custom-sa' || fail "custom created ServiceAccount name"
+printf '%s\n' "$sa_custom" | grep -Fxq '    example.org/role: arn:123' || fail "custom ServiceAccount annotation"
+printf '%s\n' "$sa_custom" | grep -Fxq 'automountServiceAccountToken: false' || fail "custom created ServiceAccount automountServiceAccountToken"
+pod_header_of "$OUT/sa-custom.yaml" | grep -Fxq '      serviceAccountName: custom-sa' || fail "pod serviceAccountName for custom SA"
+
+helm template t "$CHART" --values "$VALUES" --set serviceAccount.name=existing-sa >"$OUT/sa-existing.yaml"
+grep -Fxq 'kind: ServiceAccount' "$OUT/sa-existing.yaml" && fail "create=false created a ServiceAccount"
+pod_header_of "$OUT/sa-existing.yaml" | grep -Fxq '      serviceAccountName: existing-sa' || fail "pod serviceAccountName for existing SA"
+pod_header_of "$OUT/sa-existing.yaml" | grep -Fxq '      automountServiceAccountToken: false' || fail "pod automountServiceAccountToken with existing SA"
 
 # R8: probes.maxLagSlots drives both the probe and [health] max_lag_slots;
 # config.health renders extra keys and refuses max_lag_slots; verbatim
@@ -374,6 +528,364 @@ test "$(sum "$OUT/default.yaml")" = "$(sum "$OUT/labels.yaml")" || fail "a label
 # The init script against a stub dolos over a scratch data dir: the restore
 # and each warm run once, `sync status` every time, a failed restore leaves no
 # marker, and a finished node the restore's resume refuses is kept.
+mkdir -p "$OUT/bin" "$OUT/data" "$OUT/tmp" "$OUT/ro-home"
+chmod 555 "$OUT/ro-home"
+DATA_REAL=$(cd "$OUT/data" && pwd -P)
+TMP_REAL=$(cd "$OUT/tmp" && pwd -P)
+
+# Kernel-enforced write boundary: allow writes only inside DATA_REAL, TMP_REAL,
+# and /dev/null. Fails loudly if confinement cannot be applied on this host.
+PYTHON_BIN=$(command -v python3) || fail "python3 is required to verify Landlock ABI gating and write-boundary controls"
+cat >"$OUT/confine.py" <<'EOF'
+import ctypes
+import os
+import sys
+
+SYS_LANDLOCK_CREATE_RULESET = 444
+SYS_LANDLOCK_ADD_RULE = 445
+SYS_LANDLOCK_RESTRICT_SELF = 446
+LANDLOCK_CREATE_RULESET_VERSION = 1
+LANDLOCK_RULE_PATH_BENEATH = 1
+PR_SET_NO_NEW_PRIVS = 38
+MIN_LANDLOCK_ABI = 3
+
+WRITE_FILE = 1 << 1
+REMOVE_DIR = 1 << 4
+REMOVE_FILE = 1 << 5
+MAKE_CHAR = 1 << 6
+MAKE_DIR = 1 << 7
+MAKE_REG = 1 << 8
+MAKE_SOCK = 1 << 9
+MAKE_FIFO = 1 << 10
+MAKE_BLOCK = 1 << 11
+MAKE_SYM = 1 << 12
+REFER = 1 << 13
+TRUNCATE = 1 << 14
+
+HANDLED_DIR_RIGHTS = (
+    WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_CHAR | MAKE_DIR
+    | MAKE_REG | MAKE_SOCK | MAKE_FIFO | MAKE_BLOCK | MAKE_SYM
+    | REFER | TRUNCATE
+)
+ALLOWED_FILE_RIGHTS = WRITE_FILE | TRUNCATE
+
+class RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+class PathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+class ConfinementError(RuntimeError):
+    pass
+
+def die(msg):
+    sys.stderr.write(f"landlock confinement failed: {msg}\n")
+    sys.exit(99)
+
+def required_rights_for_abi(abi, err=0):
+    if abi < 1:
+        detail = f"abi={abi}"
+        if err:
+            detail += f", errno={err}: {os.strerror(err)}"
+        raise ConfinementError(
+            f"Landlock unsupported ({detail}); ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.2) is required to enforce write and truncation boundaries"
+        )
+    if abi < MIN_LANDLOCK_ABI:
+        raise ConfinementError(
+            f"Landlock ABI {abi} is insufficient; ABI >= {MIN_LANDLOCK_ABI} (Linux >= 6.2) is required for file truncation enforcement (LANDLOCK_ACCESS_FS_TRUNCATE)"
+        )
+    return HANDLED_DIR_RIGHTS, ALLOWED_FILE_RIGHTS
+
+def apply_landlock(
+    data_dir,
+    tmp_dir,
+    *,
+    syscall_fn=None,
+    prctl_fn=None,
+    get_errno_fn=None,
+    open_fn=os.open,
+    close_fn=os.close,
+):
+    if syscall_fn is None or prctl_fn is None or get_errno_fn is None:
+        libc = ctypes.CDLL(None, use_errno=True)
+        if syscall_fn is None:
+            syscall_fn = libc.syscall
+            syscall_fn.restype = ctypes.c_long
+        if prctl_fn is None:
+            prctl_fn = libc.prctl
+            prctl_fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+            prctl_fn.restype = ctypes.c_int
+        if get_errno_fn is None:
+            get_errno_fn = ctypes.get_errno
+
+    abi = syscall_fn(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.c_void_p(0),
+        ctypes.c_size_t(0),
+        ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION),
+    )
+    handled, file_rights = required_rights_for_abi(abi, get_errno_fn() if abi < 0 else 0)
+
+    attr = RulesetAttr(handled_access_fs=handled)
+    ruleset_fd = syscall_fn(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        ctypes.byref(attr),
+        ctypes.c_size_t(ctypes.sizeof(attr)),
+        ctypes.c_uint32(0),
+    )
+    if ruleset_fd < 0:
+        err = get_errno_fn()
+        raise ConfinementError(f"landlock_create_ruleset failed (errno={err}: {os.strerror(err)})")
+
+    try:
+        open_flags = getattr(os, "O_PATH", 0x200000) | getattr(os, "O_CLOEXEC", 0x80000)
+        for path, rights in ((data_dir, handled), (tmp_dir, handled), ("/dev/null", file_rights)):
+            try:
+                fd = open_fn(path, open_flags)
+            except OSError as e:
+                raise ConfinementError(f"open({path}) failed: {e}") from e
+            try:
+                rule = PathBeneathAttr(allowed_access=rights, parent_fd=fd)
+                rc = syscall_fn(
+                    ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
+                    ctypes.c_int(ruleset_fd),
+                    ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH),
+                    ctypes.byref(rule),
+                    ctypes.c_uint32(0),
+                )
+                if rc != 0:
+                    err = get_errno_fn()
+                    raise ConfinementError(f"landlock_add_rule({path}) failed (errno={err}: {os.strerror(err)})")
+            finally:
+                close_fn(fd)
+
+        if prctl_fn(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            err = get_errno_fn()
+            raise ConfinementError(f"prctl(PR_SET_NO_NEW_PRIVS) failed (errno={err}: {os.strerror(err)})")
+
+        rc = syscall_fn(
+            ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
+            ctypes.c_int(ruleset_fd),
+            ctypes.c_uint32(0),
+        )
+        if rc != 0:
+            err = get_errno_fn()
+            raise ConfinementError(f"landlock_restrict_self failed (errno={err}: {os.strerror(err)})")
+    finally:
+        close_fn(ruleset_fd)
+
+def main():
+    if len(sys.argv) < 5 or sys.argv[3] != "--":
+        die("usage: confine.py <data_dir> <tmp_dir> -- <cmd> [args...]")
+    data_dir, tmp_dir = sys.argv[1], sys.argv[2]
+    cmd = sys.argv[4:]
+    try:
+        apply_landlock(data_dir, tmp_dir)
+    except ConfinementError as e:
+        die(str(e))
+    os.execv(cmd[0], cmd)
+
+if __name__ == "__main__":
+    main()
+EOF
+python3 -B - "$OUT" <<'EOF' || fail "Landlock helper ABI-gate self-test failed"
+import ctypes
+import errno
+import io
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import confine
+
+# Insufficient ABIs must fail closed before creating a ruleset, opening paths,
+# setting NO_NEW_PRIVS, or calling restrict_self.
+for abi, err, expected in (
+    (-1, errno.ENOSYS, ("Landlock unsupported", "ABI >= 3")),
+    (0, 0, ("Landlock unsupported", "ABI >= 3")),
+    (1, 0, ("Landlock ABI 1 is insufficient", "ABI >= 3", "LANDLOCK_ACCESS_FS_TRUNCATE")),
+    (2, 0, ("Landlock ABI 2 is insufficient", "ABI >= 3", "LANDLOCK_ACCESS_FS_TRUNCATE")),
+):
+    calls = []
+
+    def fake_syscall(nr, *args, _abi=abi):
+        calls.append(nr.value)
+        if len(calls) != 1 or nr.value != confine.SYS_LANDLOCK_CREATE_RULESET:
+            raise AssertionError(f"unexpected syscall after ABI check: {nr.value}")
+        return _abi
+
+    def fail_if_called(name):
+        def inner(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called for ABI {abi}")
+        return inner
+
+    try:
+        confine.apply_landlock(
+            "/fake/data",
+            "/fake/tmp",
+            syscall_fn=fake_syscall,
+            prctl_fn=fail_if_called("prctl"),
+            get_errno_fn=lambda _err=err: _err,
+            open_fn=fail_if_called("open"),
+            close_fn=fail_if_called("close"),
+        )
+    except confine.ConfinementError as exc:
+        msg = str(exc)
+        for part in expected:
+            assert part in msg, f"ABI {abi}: missing {part!r} in {msg!r}"
+    else:
+        raise AssertionError(f"ABI {abi} was unexpectedly accepted")
+
+    assert calls == [confine.SYS_LANDLOCK_CREATE_RULESET], f"ABI {abi}: unexpected syscalls {calls}"
+
+# Sufficient ABIs (>= 3) must create a ruleset requiring REFER and TRUNCATE,
+# allow only WRITE_FILE | TRUNCATE on /dev/null, restrict self, and close fds.
+for abi in (3, 4, 5):
+    events = []
+    opened_fds = []
+    closed_fds = []
+    fd_to_path = {}
+    next_fd = [100]
+
+    def fake_open(path, flags):
+        fd = next_fd[0]
+        next_fd[0] += 1
+        opened_fds.append(fd)
+        fd_to_path[fd] = path
+        events.append(("open", path, fd))
+        return fd
+
+    def fake_close(fd):
+        closed_fds.append(fd)
+        events.append(("close", fd))
+
+    def fake_prctl(*args):
+        events.append(("prctl",) + args)
+        return 0
+
+    def fake_syscall(nr, *args, _abi=abi):
+        if nr.value == confine.SYS_LANDLOCK_CREATE_RULESET and args[2].value == confine.LANDLOCK_CREATE_RULESET_VERSION:
+            events.append(("version",))
+            return _abi
+        if nr.value == confine.SYS_LANDLOCK_CREATE_RULESET and args[2].value == 0:
+            handled = args[0]._obj.handled_access_fs
+            assert handled == confine.HANDLED_DIR_RIGHTS, f"ABI {abi}: wrong handled rights {handled:#x}"
+            assert handled & confine.REFER, f"ABI {abi}: REFER missing"
+            assert handled & confine.TRUNCATE, f"ABI {abi}: TRUNCATE missing"
+            assert args[1].value == ctypes.sizeof(confine.RulesetAttr), f"ABI {abi}: wrong RulesetAttr size"
+            opened_fds.append(77)
+            events.append(("create", handled))
+            return 77
+        if nr.value == confine.SYS_LANDLOCK_ADD_RULE:
+            assert args[0].value == 77
+            assert args[1].value == confine.LANDLOCK_RULE_PATH_BENEATH
+            rule = args[2]._obj
+            events.append(("add_rule", fd_to_path[rule.parent_fd], rule.allowed_access))
+            return 0
+        if nr.value == confine.SYS_LANDLOCK_RESTRICT_SELF:
+            assert args[0].value == 77
+            events.append(("restrict", args[0].value))
+            return 0
+        raise AssertionError(f"ABI {abi}: unexpected syscall {nr.value}")
+
+    confine.apply_landlock(
+        "/fake/data",
+        "/fake/tmp",
+        syscall_fn=fake_syscall,
+        prctl_fn=fake_prctl,
+        get_errno_fn=lambda: 0,
+        open_fn=fake_open,
+        close_fn=fake_close,
+    )
+    order = [e[0] for e in events]
+    assert order == [
+        "version",
+        "create",
+        "open", "add_rule", "close",
+        "open", "add_rule", "close",
+        "open", "add_rule", "close",
+        "prctl",
+        "restrict",
+        "close",
+    ], f"ABI {abi}: unexpected event order {order}"
+    rules = [(e[1], e[2]) for e in events if e[0] == "add_rule"]
+    assert rules == [
+        ("/fake/data", confine.HANDLED_DIR_RIGHTS),
+        ("/fake/tmp", confine.HANDLED_DIR_RIGHTS),
+        ("/dev/null", confine.WRITE_FILE | confine.TRUNCATE),
+    ], f"ABI {abi}: unexpected rules {rules}"
+    prctl_evt = next(e for e in events if e[0] == "prctl")
+    assert prctl_evt == ("prctl", confine.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), f"ABI {abi}: wrong prctl {prctl_evt}"
+    assert sorted(closed_fds) == sorted(opened_fds), f"ABI {abi}: unclosed fds {opened_fds} vs {closed_fds}"
+
+# CLI entrypoint must exit 99 and never exec when Landlock ABI is insufficient.
+orig_argv = sys.argv
+orig_stderr = sys.stderr
+orig_apply = confine.apply_landlock
+orig_execv = os.execv
+buf = io.StringIO()
+try:
+    sys.argv = ["confine.py", "/fake/data", "/fake/tmp", "--", "/bin/true"]
+    sys.stderr = buf
+    confine.apply_landlock = lambda data_dir, tmp_dir: confine.required_rights_for_abi(2)
+
+    def no_exec(*args):
+        raise AssertionError("os.execv must not run when confinement fails")
+
+    os.execv = no_exec
+    try:
+        confine.main()
+    except SystemExit as exc:
+        assert exc.code == 99, f"expected exit 99, got {exc.code}"
+    else:
+        raise AssertionError("confine.main() did not exit on insufficient ABI")
+finally:
+    sys.argv = orig_argv
+    sys.stderr = orig_stderr
+    confine.apply_landlock = orig_apply
+    os.execv = orig_execv
+
+assert "landlock confinement failed: Landlock ABI 2 is insufficient" in buf.getvalue(), buf.getvalue()
+EOF
+
+case "$(uname -s)" in
+Darwin)
+    command -v sandbox-exec >/dev/null 2>&1 || fail "sandbox-exec is required on macOS to enforce init write boundary"
+    data_sb=$(printf '%s' "$DATA_REAL" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    tmp_sb=$(printf '%s' "$TMP_REAL" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    cat >"$OUT/sandbox.sb" <<EOF
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath "$data_sb")
+  (subpath "$tmp_sb")
+  (literal "/dev/null"))
+EOF
+    if ! sandbox-exec -f "$OUT/sandbox.sb" /bin/sh -c 'exit 0' 2>"$OUT/confine-probe.err"; then
+        fail "sandbox-exec cannot enforce init write boundary (nested macOS sandbox?): $(cat "$OUT/confine-probe.err")"
+    fi
+    confine_exec() {
+        sandbox-exec -f "$OUT/sandbox.sb" "$@"
+    }
+    ;;
+Linux)
+    if ! python3 -B "$OUT/confine.py" "$DATA_REAL" "$TMP_REAL" -- /bin/sh -c 'exit 0' 2>"$OUT/confine-probe.err"; then
+        fail "Landlock cannot enforce init write boundary: $(cat "$OUT/confine-probe.err")"
+    fi
+    confine_exec() {
+        python3 -B "$OUT/confine.py" "$DATA_REAL" "$TMP_REAL" -- "$@"
+    }
+    ;;
+*)
+    fail "unsupported OS for init write confinement: $(uname -s)"
+    ;;
+esac
+
 # init_of <render> <script>: the init script, pointed at the scratch data dir.
 init_of() {
     awk '
@@ -381,15 +893,26 @@ init_of() {
         inside && /^            - \|$/ { body = 1; next }
         body && /^          [a-zA-Z]/ { exit }
         body { sub(/^              /, ""); print }
-    ' "$1" | sed "s#/var/data#$OUT/data#g" >"$2"
+    ' "$1" | sed "s#/var/data#$DATA_REAL#g" >"$2"
     grep -Fq 'bootstrap stelae' "$2" || fail "could not extract the init script from $1"
 }
 init_of "$OUT/example.yaml" "$OUT/init.local.sh"
-mkdir -p "$OUT/bin" "$OUT/data"
 cat >"$OUT/bin/dolos" <<'EOF'
 #!/bin/sh
+set -e
 shift 2
-echo "$*" >>"$STUB_LOG"
+printf '%s\n' "$*" >&3
+case "$(pwd -P)" in
+"$STUB_DATA") ;;
+*) echo "stub ran in unexpected dir: $(pwd -P) (expected $STUB_DATA)" >&2; exit 98 ;;
+esac
+probe="$TMPDIR/.dolos-stub-probe.$$"
+: >"$probe"
+rm -f "$probe"
+if touch "$HOME/.dolos-stub-probe.$$" 2>/dev/null; then
+    echo "stub wrote into HOME ($HOME)" >&2
+    exit 97
+fi
 case "$*" in
 "bootstrap stelae --continue "*) exit "${STUB_CONTINUE_EXIT:-0}" ;;
 "bootstrap --skip-if-data stelae "*) exit "${STUB_SKIP_EXIT:-0}" ;;
@@ -400,13 +923,35 @@ case "$*" in
 esac
 EOF
 chmod +x "$OUT/bin/dolos"
+# exec_confined <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
+exec_confined() {
+    : >"$OUT/calls"
+    : >"$OUT/init.log"
+    : >"$OUT/init.err"
+    (
+        cd "$DATA_REAL"
+        export HOME="$OUT/ro-home"
+        export TMPDIR="$TMP_REAL"
+        export STUB_DATA="$DATA_REAL"
+        export STUB_CONTINUE_EXIT="$1"
+        export STUB_SKIP_EXIT="$2"
+        export STUB_RECOVER_EXIT="$3"
+        export STUB_EACH_START_EXIT="${4:-0}"
+        export PATH="${STUB_BIN_PREFIX:+${STUB_BIN_PREFIX}:}$OUT/bin:$PATH"
+        confine_exec /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")"
+    ) >"$OUT/init.log" 2>"$OUT/init.err" 3>"$OUT/calls"
+}
 # run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
 run_init() {
-    : >"$OUT/calls"
-    STUB_LOG="$OUT/calls" STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 STUB_EACH_START_EXIT=${4:-0} \
-        PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")" >"$OUT/init.log"
+    rc=0
+    exec_confined "$@" || rc=$?
+    if [ -s "$OUT/init.err" ]; then
+        fail "init or stub produced unexpected stderr: $(cat "$OUT/init.err")"
+    fi
+    test -z "$(ls -A "$OUT/ro-home")" || fail "init wrote into read-only HOME"
+    return "$rc"
 }
-restored="$OUT/data/mainnet/.stele-restored"
+restored="$DATA_REAL/mainnet/.stele-restored"
 
 # A restore that neither resumes nor holds a node, and a node whose WAL
 # recovery refuses: no marker, and nothing warmed.
@@ -431,7 +976,7 @@ diff -u "$OUT/second" "$OUT/calls" || fail "second init run repeated a step"
 
 # A restore that finished before its marker: --continue refuses it, the
 # fallback keeps the node and recovers its WAL, and the warms follow.
-rm -f "$OUT/data/mainnet/".stele-restored "$OUT/data/mainnet/".cache-warmed-*
+rm -f "$DATA_REAL/mainnet/".stele-restored "$DATA_REAL/mainnet/".cache-warmed-*
 run_init 1 0 0
 cat >"$OUT/finished" <<'EOF'
 bootstrap stelae --continue --point latest
@@ -446,7 +991,7 @@ test -e "$restored" || fail "the kept node got no marker"
 
 # A restore that stopped part-way leaves its records: a failed --continue over
 # them stops the run, never reaching --skip-if-data and its advice to --force.
-store="$OUT/data/mainnet/db"
+store="$DATA_REAL/mainnet/db"
 echo "bootstrap stelae --continue --point latest" >"$OUT/partial"
 for record in .snapshot-restore-source.json .snapshot-restore.json; do
     rm -f "$restored" "$OUT/data/mainnet/".cache-warmed-*
@@ -500,7 +1045,7 @@ for ns in pool-offchain drep-offchain proposal-offchain; do
     grep -Fq ".cache-warmed-$ns" "$OUT/each-start.yaml" && fail "eachStart created marker for $ns"
 done
 
-rm -rf "$OUT/data/preview"
+rm -rf "$DATA_REAL/preview"
 INIT="$OUT/each-start.local.sh" run_init 0 1 1 0
 cat >"$OUT/each-start-first" <<'EOF'
 bootstrap stelae --continue --point latest
@@ -528,5 +1073,104 @@ for ns in pool-offchain drep-offchain proposal-offchain; do
     grep -Fxq "warm of $ns from the anchors archive failed (exit 42); the cell starts without it and tries at its next start" "$OUT/init.log" ||
         fail "missing failure warning for $ns"
 done
+
+# Negative controls: kernel confinement must reject forbidden writes across
+# pre-existing files (outside and inside OUT), the call-log path itself,
+# transient files, silenced appends, and direct writes from the init script.
+# Clear INIT/STUB_BIN_PREFIX since POSIX sh persists prefix assignments on functions.
+unset INIT STUB_BIN_PREFIX
+mkdir -p "$OUT/neg-bin"
+rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
+printf 'unchanged\n' >"$OUTSIDE/existing"
+printf 'unchanged\n' >"$OUT/existing"
+
+write_neg_stub() {
+    cat >"$OUT/neg-bin/dolos"
+    chmod +x "$OUT/neg-bin/dolos"
+}
+
+# 1. Pre-existing file outside OUT.
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+printf 'forbidden' >>'$OUTSIDE/existing'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 1: write to existing file outside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 1: expected stderr on denied write"
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 1: outside sentinel was modified"
+
+# 2. Pre-existing file inside OUT (outside data and tmp).
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+printf 'forbidden' >>'$OUT/existing'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 2: write to existing file inside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 2: expected stderr on denied write"
+test "$(cat "$OUT/existing")" = "unchanged" || fail "negative control 2: inside sentinel was modified"
+
+# 3. Call-log file opened by pathname (fd 3 logging must not weaken confinement).
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+printf 'bypass' >>'$OUT/calls'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 3: write to call-log pathname succeeded"
+test -s "$OUT/init.err" || fail "negative control 3: expected stderr on denied call-log write"
+test ! -s "$OUT/calls" || fail "negative control 3: call-log file was written by pathname"
+
+# 4. Transient file created and removed outside OUT.
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+: >'$OUTSIDE/transient'
+rm -f '$OUTSIDE/transient'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 4: transient write outside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 4: expected stderr on denied transient write"
+test ! -e "$OUTSIDE/transient" || fail "negative control 4: transient file was created outside OUT"
+
+# 5. Silenced write outside OUT must still leave the target untouched.
+rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+{ printf 'forbidden' >>'$OUTSIDE/existing'; } 2>/dev/null || true
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" run_init 0 1 1
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 5: silenced write modified outside sentinel"
+
+# 6. Direct write outside OUT from the init script itself.
+cat >"$OUT/neg-init.sh" <<EOF
+printf 'forbidden' >>'$OUTSIDE/existing'
+EOF
+INIT="$OUT/neg-init.sh" exec_confined 0 1 1 && fail "negative control 6: init script write outside OUT succeeded"
+test -s "$OUT/init.err" || fail "negative control 6: expected stderr on denied init write"
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 6: outside sentinel was modified by init script"
+
+# Positive control: truncate(2) inside TMPDIR remains allowed.
+printf 'ok\n' >"$TMP_REAL/.truncate-ok"
+confine_exec "$PYTHON_BIN" -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' "$TMP_REAL/.truncate-ok" ||
+    fail "positive control: truncate inside TMPDIR failed"
+test ! -s "$TMP_REAL/.truncate-ok" || fail "positive control: file inside TMPDIR was not truncated"
+rm -f "$TMP_REAL/.truncate-ok"
+
+# 7. truncate(2) on an existing file outside OUT must be rejected.
+unset INIT
+rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
+write_neg_stub <<EOF
+#!/bin/sh
+set -e
+'$PYTHON_BIN' -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' '$OUTSIDE/existing'
+exec '$OUT/bin/dolos' "\$@"
+EOF
+STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 7: truncate outside OUT succeeded"
+grep -Fq 'PermissionError' "$OUT/init.err" || fail "negative control 7: expected PermissionError on denied truncate: $(cat "$OUT/init.err")"
+test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 7: outside sentinel was modified by truncate"
 
 echo "dolos chart: all checks passed"

@@ -17,6 +17,14 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{- define "dolos.serviceAccountName" -}}
+{{- if and .Values.serviceAccount .Values.serviceAccount.create -}}
+{{- .Values.serviceAccount.name | default (include "dolos.fullname" .) -}}
+{{- else if .Values.serviceAccount -}}
+{{- .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 repository@digest, repository:tag, or repository:tag@digest. With a digest
 the pod pulls exactly that build whatever the tag says.
@@ -86,6 +94,17 @@ max_lag_slots = {{ include "dolos.maxLagSlots" . }}
 {{- fail "config.health.max_lag_slots is set by probes.maxLagSlots" }}
 {{- end }}
 {{ $key }} = {{ include "dolos.tomlValue" $value }}
+{{- end }}
+{{- if and .Values.telemetry .Values.telemetry.enabled }}
+{{- $endpoint := required "telemetry.otlpEndpoint is required when telemetry.enabled is true" .Values.telemetry.otlpEndpoint }}
+{{- $serviceName := .Values.telemetry.serviceName | default (include "dolos.fullname" .) }}
+
+[telemetry]
+otlp_endpoint = {{ $endpoint | quote }}
+otlp_protocol = {{ .Values.telemetry.otlpProtocol | quote }}
+service_name = {{ $serviceName | quote }}
+metrics = {{ .Values.telemetry.metrics }}
+metrics_interval_seconds = {{ int .Values.telemetry.metricsIntervalSeconds }}
 {{- end }}
 {{- with .Values.config.extra }}
 
@@ -188,6 +207,7 @@ to set instead. Only applies to a rendered dolos.toml.
   (dict "key" "serve" "label" "[serve]" "by" "serve.<api>.settings")
   (dict "key" "logging" "label" "[logging]" "by" "config.logLevel")
   (dict "key" "health" "label" "[health]" "by" "config.health (and probes.maxLagSlots for max_lag_slots)")
+  (dict "key" "telemetry" "label" "[telemetry]" "by" "telemetry.*")
 -}}
 {{- range $rule := $owned -}}
 {{- if hasKey $toml $rule.key -}}

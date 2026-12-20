@@ -24,6 +24,14 @@ image:
 
 imagePullSecrets: []
 
+serviceAccount:
+  create: false
+  # Used as the created ServiceAccount's name when create is true (empty uses
+  # the release's fullname), or as an existing ServiceAccount's name when
+  # create is false (empty leaves serviceAccountName unset).
+  name: ""
+  annotations: {}
+
 # Each replica is an independent node with its own volume, restore and sync.
 replicas: 1
 podManagementPolicy: Parallel
@@ -62,8 +70,22 @@ config:
   # Extra TOML appended to the rendered file, for tables the values above do
   # not cover ([storage.cache], [history], ...). Keys and tables the chart
   # renders (compatibility, [chain], [upstream], [storage] path, [mempool],
-  # [serve], [logging], [health]) are refused.
+  # [serve], [logging], [health], [telemetry]) are refused.
   extra: ""
+
+# OTLP trace and metric export. When enabled, the chart renders a [telemetry]
+# table into dolos.toml (ignored when dolosToml is set). Dolos pushes OTLP
+# and exposes no scrape endpoint.
+telemetry:
+  enabled: false
+  # Required when enabled is true, e.g. http://otel-collector:4317.
+  otlpEndpoint: ""
+  # grpc or http-protobuf.
+  otlpProtocol: grpc
+  # Empty uses the release's fullname.
+  serviceName: ""
+  metrics: true
+  metricsIntervalSeconds: 60
 
 # The APIs the node serves. An enabled API gets its [serve.<api>] table in a
 # rendered dolos.toml, listening on [::]:<port>, a container port, and a port
@@ -186,6 +208,26 @@ envFrom: []
 # extraEnv / envFrom), e.g. the DOLOS_STELAE_* registry credentials from a Secret.
 bootstrapEnv: []
 bootstrapEnvFrom: []
+
+# Pod-level security context. uid/gid 10001 matches the image's `dolos` user;
+# set to null to clear all defaults.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container-level security context for both the bootstrap init container and
+# the dolos daemon container. Set to null to clear all defaults.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
 
 podLabels: {}
 podAnnotations: {}
