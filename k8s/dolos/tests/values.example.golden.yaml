@@ -41,6 +41,44 @@ data:
     
     [logging]
     level = "info"
+    
+    [health]
+    max_lag_slots = 300
+---
+# Source: dolos/templates/services.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: dolos-mainnet
+  namespace: dolos
+  labels:
+    helm.sh/chart: dolos-0.2.0
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+    app.kubernetes.io/managed-by: Helm
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: dolos
+    app.kubernetes.io/instance: dolos-mainnet
+  ports:
+    - name: grpc
+      port: 50051
+      protocol: TCP
+      targetPort: grpc
+    - name: minibf
+      port: 3000
+      protocol: TCP
+      targetPort: minibf
+    - name: minikupo
+      port: 1442
+      protocol: TCP
+      targetPort: minikupo
+    - name: trp
+      port: 8000
+      protocol: TCP
+      targetPort: trp
 ---
 # Source: dolos/templates/services.yaml
 apiVersion: v1
@@ -144,6 +182,10 @@ metadata:
 spec:
   replicas: 1
   podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: 0
   revisionHistoryLimit: 2
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
@@ -159,7 +201,7 @@ spec:
         app.kubernetes.io/name: dolos
         app.kubernetes.io/instance: dolos-mainnet
       annotations:
-        checksum/config: c94abcd45f7622f7d8d548d3696be2cbfdf67b9129e78d816811ee6459181c9f
+        checksum/config: ad2530b1172404e37795745de49702544e1c93e000da2df9f6ee6f6925c28e12
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 180

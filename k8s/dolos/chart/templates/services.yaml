@@ -1,7 +1,32 @@
+{{- include "dolos.checkRemoved" . -}}
+{{- $headlessPorts := list -}}
+{{- range $api := include "dolos.apis" . | fromJsonArray -}}
+{{- $serve := index $.Values.serve $api -}}
+{{- if $serve.enabled -}}
+{{- $headlessPorts = append $headlessPorts (dict "name" $api "port" (int $serve.port) "targetPort" $api "protocol" "TCP") -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dolos.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dolos.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "dolos.selectorLabels" . | nindent 4 }}
+  {{- with $headlessPorts }}
+  ports:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- range $api := include "dolos.apis" . | fromJsonArray }}
 {{- $serve := index $.Values.serve $api }}
-{{- $service := index $.Values.services $api }}
-{{- if and $serve.enabled $service.enabled }}
+{{- $svc := $serve.service }}
+{{- if and $serve.enabled $svc.enabled }}
+{{- $annotations := mergeOverwrite (dict) ($.Values.service.annotations | default dict) ($svc.annotations | default dict) }}
 ---
 apiVersion: v1
 kind: Service
@@ -10,12 +35,12 @@ metadata:
   namespace: {{ $.Release.Namespace }}
   labels:
     {{- include "dolos.labels" $ | nindent 4 }}
-  {{- with $.Values.services.annotations }}
+  {{- with $annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  type: {{ $.Values.services.type }}
+  type: {{ $svc.type | default $.Values.service.type }}
   selector:
     {{- include "dolos.selectorLabels" $ | nindent 4 }}
     {{- with $.Values.readyLabel.key }}
