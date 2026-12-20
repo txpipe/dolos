@@ -11,7 +11,7 @@ VALUES="$ROOT/tests/values.yaml"
 EXAMPLE="$CHART/values.example.yaml"
 GOLDEN="$ROOT/tests/values.example.golden.yaml"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/dolos-chart.XXXXXX")
-[ -n "${KEEP_OUT:-}" ] || trap 'rm -rf "$OUT"' EXIT
+[ -n "${KEEP_OUT:-}" ] || trap 'chmod -R u+w "$OUT" 2>/dev/null || true; rm -rf "$OUT"' EXIT
 
 fail() {
     echo "FAIL: $*" >&2
@@ -209,6 +209,8 @@ refuses "config.logLevel" --set-string 'config.extra=[logging]
 level = "debug"'
 refuses "config.health" --set-string 'config.extra=[health]
 max_stall_seconds = 900'
+refuses "telemetry.*" --set-string 'config.extra=[telemetry]
+otlp_endpoint = "http://localhost:4317"'
 refuses "not valid TOML" --set-string 'config.extra=[history'
 cat >"$OUT/extra-ok.yaml" <<'EOF'
 config:
@@ -227,6 +229,157 @@ helm template t "$CHART" --values "$VALUES" \
 network = "mainnet"' \
     --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim-ignores-extra.yaml" ||
     fail "verbatim dolosToml should ignore config.extra"
+
+# R14: telemetry renders [telemetry] with all five keys when enabled, requires
+# otlpEndpoint, renders nothing when disabled, and adds no ServiceMonitor.
+config_of "$OUT/default.yaml" | grep -Fq '[telemetry]' && fail "default render carries [telemetry]"
+grep -Fxq 'kind: ServiceMonitor' "$OUT/default.yaml" && fail "default render carries a ServiceMonitor"
+refuses "telemetry.otlpEndpoint" --set telemetry.enabled=true
+refuses "/telemetry/otlpProtocol" --set telemetry.enabled=true --set telemetry.otlpEndpoint=http://otel:4317 --set telemetry.otlpProtocol=http
+refuses "/telemetry/metricsIntervalSeconds" --set telemetry.enabled=true --set telemetry.otlpEndpoint=http://otel:4317 --set telemetry.metricsIntervalSeconds=0
+refuses "telemetry" --set telemetry.extra=x
+
+helm template t "$CHART" --values "$VALUES" \
+    --set telemetry.enabled=true \
+    --set telemetry.otlpEndpoint=http://otel-collector:4317 >"$OUT/telemetry-default.yaml"
+grep -Fxq 'kind: ServiceMonitor' "$OUT/telemetry-default.yaml" && fail "telemetry render carries a ServiceMonitor"
+cat >"$OUT/telemetry-default.toml" <<'EOF'
+[telemetry]
+otlp_endpoint = "http://otel-collector:4317"
+otlp_protocol = "grpc"
+service_name = "t"
+metrics = true
+metrics_interval_seconds = 60
+EOF
+config_of "$OUT/telemetry-default.yaml" | grep -A5 -Fx '[telemetry]' >"$OUT/telemetry-default.got"
+diff -u "$OUT/telemetry-default.toml" "$OUT/telemetry-default.got" || fail "default rendered [telemetry]"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set fullnameOverride=dolos-custom \
+    --set telemetry.enabled=true \
+    --set telemetry.otlpEndpoint=http://otel-collector:4317 >"$OUT/telemetry-fullname.yaml"
+config_of "$OUT/telemetry-fullname.yaml" | grep -A5 -Fx '[telemetry]' | grep -Fxq 'service_name = "dolos-custom"' ||
+    fail "telemetry service_name did not default to fullnameOverride"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set telemetry.enabled=true \
+    --set telemetry.otlpEndpoint=https://otel.example:4318 \
+    --set telemetry.otlpProtocol=http-protobuf \
+    --set telemetry.serviceName=my-dolos \
+    --set telemetry.metrics=false \
+    --set telemetry.metricsIntervalSeconds=15 >"$OUT/telemetry-custom.yaml"
+cat >"$OUT/telemetry-custom.toml" <<'EOF'
+[telemetry]
+otlp_endpoint = "https://otel.example:4318"
+otlp_protocol = "http-protobuf"
+service_name = "my-dolos"
+metrics = false
+metrics_interval_seconds = 15
+EOF
+config_of "$OUT/telemetry-custom.yaml" | grep -A5 -Fx '[telemetry]' >"$OUT/telemetry-custom.got"
+diff -u "$OUT/telemetry-custom.toml" "$OUT/telemetry-custom.got" || fail "custom rendered [telemetry]"
+
+# Verbatim dolosToml ignores telemetry.enabled=true without otlpEndpoint.
+helm template t "$CHART" --values "$VALUES" \
+    --set telemetry.enabled=true \
+    --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim-ignores-telemetry.yaml" ||
+    fail "verbatim dolosToml should ignore telemetry"
+
+# R15: default pod/container hardening, tmp emptyDir volume and mounts on both
+# containers, null opt-out, and serviceAccount options.
+pod_header_of() {
+    awk '/^    spec:$/{s=1; next} s && /^      initContainers:$/{exit} s' "$1"
+}
+container_section_of() {
+    awk -v start="$1" -v end="$2" '$0 == start {s=1; next} s && $0 == end {exit} s' "$3"
+}
+volumes_section_of() {
+    awk '/^      volumes:$/{s=1; next} s && /^  volumeClaimTemplates:$/{exit} s' "$1"
+}
+default_pod=$(pod_header_of "$OUT/default.yaml")
+printf '%s\n' "$default_pod" | grep -Fxq '      automountServiceAccountToken: false' || fail "default automountServiceAccountToken"
+printf '%s\n' "$default_pod" | grep -Fq 'serviceAccountName:' && fail "default render set serviceAccountName"
+grep -Fxq 'kind: ServiceAccount' "$OUT/default.yaml" && fail "default render created a ServiceAccount"
+printf '%s\n' "$default_pod" | awk '
+    /^      securityContext:$/ { s = 1; print; next }
+    s && /^        / { print; next }
+    s { exit }
+' >"$OUT/pod-sc.got"
+cat >"$OUT/pod-sc.expected" <<'EOF'
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+EOF
+diff -u "$OUT/pod-sc.expected" "$OUT/pod-sc.got" || fail "default podSecurityContext"
+
+cat >"$OUT/container-sc.expected" <<'EOF'
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+EOF
+for cname in bootstrap dolos; do
+    if [ "$cname" = bootstrap ]; then
+        csec=$(container_section_of "        - name: bootstrap" "      containers:" "$OUT/default.yaml")
+    else
+        csec=$(container_section_of "        - name: dolos" "      volumes:" "$OUT/default.yaml")
+    fi
+    printf '%s\n' "$csec" | awk '
+        /^          securityContext:$/ { s = 1; print; next }
+        s && /^            / { print; next }
+        s { exit }
+    ' >"$OUT/container-sc-$cname.got"
+    diff -u "$OUT/container-sc.expected" "$OUT/container-sc-$cname.got" || fail "default securityContext on $cname"
+    printf '%s\n' "$csec" | grep -A2 -Fx '            - name: tmp' >"$OUT/tmp-mount-$cname.got"
+    grep -Fxq '              mountPath: /tmp' "$OUT/tmp-mount-$cname.got" || fail "tmp mountPath missing on $cname"
+    grep -Fq 'readOnly: true' "$OUT/tmp-mount-$cname.got" && fail "tmp mount must be writable on $cname"
+done
+volumes_section_of "$OUT/default.yaml" | grep -A1 -Fx '        - name: tmp' | grep -Fxq '          emptyDir: {}' ||
+    fail "tmp emptyDir volume missing"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set podSecurityContext=null --set securityContext=null >"$OUT/sc-null-set.yaml" ||
+    fail "null securityContext opt-out via --set failed"
+grep -Fq 'securityContext:' "$OUT/sc-null-set.yaml" && fail "null --set kept securityContext"
+
+cat >"$OUT/sc-null.yaml" <<'EOF'
+podSecurityContext: null
+securityContext: null
+EOF
+helm template t "$CHART" --values "$VALUES" --values "$OUT/sc-null.yaml" >"$OUT/sc-null-file.yaml" ||
+    fail "null securityContext opt-out via values file failed"
+grep -Fq 'securityContext:' "$OUT/sc-null-file.yaml" && fail "null values file kept securityContext"
+
+helm template t "$CHART" --values "$VALUES" --set serviceAccount.create=true >"$OUT/sa-default.yaml"
+sa_doc=$(awk '/^---/{s=0} /^kind: ServiceAccount$/{s=1} s' "$OUT/sa-default.yaml")
+test -n "$sa_doc" || fail "serviceAccount.create=true did not render a ServiceAccount"
+printf '%s\n' "$sa_doc" | grep -Fxq '  name: t' || fail "default created ServiceAccount name"
+printf '%s\n' "$sa_doc" | grep -Fxq 'automountServiceAccountToken: false' || fail "created ServiceAccount automountServiceAccountToken"
+printf '%s\n' "$sa_doc" | grep -Fq 'annotations:' && fail "default created ServiceAccount has annotations"
+pod_header_of "$OUT/sa-default.yaml" | grep -Fxq '      serviceAccountName: t' || fail "pod serviceAccountName for default SA"
+pod_header_of "$OUT/sa-default.yaml" | grep -Fxq '      automountServiceAccountToken: false' || fail "pod automountServiceAccountToken with created SA"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set serviceAccount.create=true \
+    --set serviceAccount.name=custom-sa \
+    --set 'serviceAccount.annotations.example\.org/role=arn:123' >"$OUT/sa-custom.yaml"
+sa_custom=$(awk '/^---/{s=0} /^kind: ServiceAccount$/{s=1} s' "$OUT/sa-custom.yaml")
+printf '%s\n' "$sa_custom" | grep -Fxq '  name: custom-sa' || fail "custom created ServiceAccount name"
+printf '%s\n' "$sa_custom" | grep -Fxq '    example.org/role: arn:123' || fail "custom ServiceAccount annotation"
+printf '%s\n' "$sa_custom" | grep -Fxq 'automountServiceAccountToken: false' || fail "custom created ServiceAccount automountServiceAccountToken"
+pod_header_of "$OUT/sa-custom.yaml" | grep -Fxq '      serviceAccountName: custom-sa' || fail "pod serviceAccountName for custom SA"
+
+helm template t "$CHART" --values "$VALUES" --set serviceAccount.name=existing-sa >"$OUT/sa-existing.yaml"
+grep -Fxq 'kind: ServiceAccount' "$OUT/sa-existing.yaml" && fail "create=false created a ServiceAccount"
+pod_header_of "$OUT/sa-existing.yaml" | grep -Fxq '      serviceAccountName: existing-sa' || fail "pod serviceAccountName for existing SA"
+pod_header_of "$OUT/sa-existing.yaml" | grep -Fxq '      automountServiceAccountToken: false' || fail "pod automountServiceAccountToken with existing SA"
 
 # R8: probes.maxLagSlots drives both the probe and [health] max_lag_slots;
 # config.health renders extra keys and refuses max_lag_slots; verbatim
@@ -385,11 +538,23 @@ init_of() {
     grep -Fq 'bootstrap stelae' "$2" || fail "could not extract the init script from $1"
 }
 init_of "$OUT/example.yaml" "$OUT/init.local.sh"
-mkdir -p "$OUT/bin" "$OUT/data"
+mkdir -p "$OUT/bin" "$OUT/data" "$OUT/tmp" "$OUT/ro-home"
+chmod 555 "$OUT/ro-home"
 cat >"$OUT/bin/dolos" <<'EOF'
 #!/bin/sh
 shift 2
 echo "$*" >>"$STUB_LOG"
+case "$(pwd -P)" in
+"$STUB_DATA") ;;
+*) echo "stub ran in unexpected dir: $(pwd -P) (expected $STUB_DATA)" >&2; exit 98 ;;
+esac
+probe="$TMPDIR/.dolos-stub-probe.$$"
+: >"$probe"
+rm -f "$probe"
+if [ "$(id -u)" -ne 0 ] && touch "$HOME/.dolos-stub-probe.$$" 2>/dev/null; then
+    echo "stub wrote into HOME ($HOME)" >&2
+    exit 97
+fi
 case "$*" in
 "bootstrap stelae --continue "*) exit "${STUB_CONTINUE_EXIT:-0}" ;;
 "bootstrap --skip-if-data stelae "*) exit "${STUB_SKIP_EXIT:-0}" ;;
@@ -403,8 +568,21 @@ chmod +x "$OUT/bin/dolos"
 # run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
 run_init() {
     : >"$OUT/calls"
-    STUB_LOG="$OUT/calls" STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 STUB_EACH_START_EXIT=${4:-0} \
-        PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")" >"$OUT/init.log"
+    : >"$OUT/init.log"
+    find "$OUT" -path "$OUT/data" -prune -o -path "$OUT/tmp" -prune -o -print | LC_ALL=C sort >"$OUT/tmp/before"
+    rc=0
+    (
+        cd "$OUT/data"
+        data_real=$(pwd -P)
+        HOME="$OUT/ro-home" TMPDIR="$OUT/tmp" \
+            STUB_DATA="$data_real" STUB_LOG="$OUT/calls" \
+            STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 STUB_EACH_START_EXIT=${4:-0} \
+            PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")" >"$OUT/init.log"
+    ) || rc=$?
+    find "$OUT" -path "$OUT/data" -prune -o -path "$OUT/tmp" -prune -o -print | LC_ALL=C sort >"$OUT/tmp/after"
+    diff -u "$OUT/tmp/before" "$OUT/tmp/after" || fail "init wrote outside data dir and TMPDIR"
+    test -z "$(ls -A "$OUT/ro-home")" || fail "init wrote into read-only HOME"
+    return "$rc"
 }
 restored="$OUT/data/mainnet/.stele-restored"
 
