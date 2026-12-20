@@ -1,0 +1,11 @@
+compatibility = "v2-beta.1"
+
+[chain]
+protocol = "cardano"
+network = "preview"
+
+[storage.cache]
+enabled = false
+
+[bootstrap.cache]
+once = ["totals"]

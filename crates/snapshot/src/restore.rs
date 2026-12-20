@@ -3005,7 +3005,7 @@ fn restore_state<R: SnapshotReader, S: StateStore>(
 /// ([`Source::profile`]): `oci://HOST/PATH` holds `PATH/dolos` and
 /// `PATH/blocks`, and `file://DIR` holds `DIR/dolos` and `DIR/blocks`, each an
 /// OCI image layout.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// A network root directory on this filesystem.
     Dir(std::path::PathBuf),
@@ -3019,6 +3019,10 @@ pub const DOLOS_REPOSITORY: &str = "dolos";
 /// The repository under a network root that holds the blocks profile's
 /// snapshots.
 pub const BLOCKS_REPOSITORY: &str = "blocks";
+
+/// The repository under a network root that holds the anchors profile's
+/// snapshots.
+pub const ANCHORS_REPOSITORY: &str = "anchors";
 
 impl Source {
     /// The repository `name` under this network root: `PATH/name` in a

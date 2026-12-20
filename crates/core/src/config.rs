@@ -8,7 +8,7 @@
 //! crate, which knows the networks.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt::Display,
     net::SocketAddr,
     num::NonZeroU64,
@@ -1367,6 +1367,125 @@ impl Default for HealthConfig {
     }
 }
 
+/// Cache namespaces that fold historical archive data and require full history.
+pub const ARCHIVE_CACHE_NAMESPACES: &[&str] = &["totals", "assets"];
+
+/// Cache namespaces filled from the off-chain anchors archive using state
+/// alone.
+pub const OFFCHAIN_CACHE_NAMESPACES: &[&str] =
+    &["pool-offchain", "drep-offchain", "proposal-offchain"];
+
+/// Declarative instructions read by `dolos bootstrap`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BootstrapConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stelae: Option<StelaeBootstrapConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<BootstrapCacheConfig>,
+}
+
+/// Settings for restoring a node from a Stelae snapshot.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StelaeBootstrapConfig {
+    /// Network root URL (`oci://HOST/PATH` or `file://DIR`); defaults to the
+    /// configured known network's official root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Snapshot selector: `latest` or `epoch-N`.
+    #[serde(skip_serializing_if = "StelaeBootstrapConfig::is_default_point")]
+    pub point: String,
+    /// Talk to an OCI registry over plaintext HTTP.
+    #[serde(skip_serializing_if = "is_default")]
+    pub insecure: bool,
+    /// Staging directory for pulled registry layers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_dir: Option<PathBuf>,
+    /// Skip the disk-space preflight estimate.
+    #[serde(skip_serializing_if = "is_default")]
+    pub skip_space_check: bool,
+}
+
+impl StelaeBootstrapConfig {
+    pub const DEFAULT_POINT: &'static str = "latest";
+
+    fn is_default_point(point: &str) -> bool {
+        point == Self::DEFAULT_POINT
+    }
+}
+
+impl Default for StelaeBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            source: None,
+            point: Self::DEFAULT_POINT.to_string(),
+            insecure: false,
+            scratch_dir: None,
+            skip_space_check: false,
+        }
+    }
+}
+
+/// Cache namespaces warmed by `dolos bootstrap`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BootstrapCacheConfig {
+    /// Namespaces warmed once per volume and cache format version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub once: Vec<String>,
+    /// Namespaces warmed on every `dolos bootstrap` run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub every_start: Vec<String>,
+}
+
+impl BootstrapCacheConfig {
+    pub fn is_empty(&self) -> bool {
+        self.once.is_empty() && self.every_start.is_empty()
+    }
+}
+
+fn validate_stelae_source(raw: &str) -> Result<(), &'static str> {
+    if let Some(path) = raw.strip_prefix("file://") {
+        if path.is_empty() {
+            return Err("names no directory");
+        }
+        return Ok(());
+    }
+
+    if let Some(rest) = raw.strip_prefix("oci://") {
+        let Some((registry, repository)) = rest.split_once('/') else {
+            return Err("names a registry but no repository path");
+        };
+        if registry.is_empty() || registry.chars().any(char::is_whitespace) {
+            return Err("names no valid registry host");
+        }
+        if repository.is_empty()
+            || repository.starts_with('/')
+            || repository.ends_with('/')
+            || repository.contains("//")
+            || repository.contains(':')
+            || repository.contains('@')
+            || repository.chars().any(char::is_whitespace)
+        {
+            return Err("repository path is not valid");
+        }
+        return Ok(());
+    }
+
+    Err("expected `file://DIR` or `oci://HOST/PATH`")
+}
+
+fn is_valid_stelae_point(point: &str) -> bool {
+    if point == StelaeBootstrapConfig::DEFAULT_POINT {
+        return true;
+    }
+
+    point.strip_prefix("epoch-").is_some_and(|n| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
+    })
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RootConfig {
@@ -1403,6 +1522,9 @@ pub struct RootConfig {
 
     #[serde(default, skip_serializing_if = "HealthConfig::is_default")]
     pub health: HealthConfig,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<BootstrapConfig>,
 }
 
 impl RootConfig {
@@ -1422,6 +1544,7 @@ impl RootConfig {
             logging: LoggingConfig::default(),
             telemetry: None,
             health: HealthConfig::default(),
+            bootstrap: None,
         }
     }
 
@@ -1669,6 +1792,146 @@ impl RootConfig {
             }
         }
 
+        self.validate_bootstrap()?;
+
+        Ok(())
+    }
+
+    fn validate_bootstrap(&self) -> Result<(), ConfigError> {
+        let Some(bootstrap) = &self.bootstrap else {
+            return Ok(());
+        };
+
+        if let Some(stelae) = &bootstrap.stelae {
+            if self.chain.is_custom() && stelae.source.is_none() {
+                return Err(ConfigError::invalid(
+                    ["chain.network", "bootstrap.stelae.source"],
+                    "`bootstrap.stelae.source` is required on a custom network; set an \
+                     `oci://HOST/PATH` or `file://DIR` URL",
+                ));
+            }
+
+            if let Some(raw) = stelae.source.as_deref() {
+                if let Err(reason) = validate_stelae_source(raw) {
+                    return Err(ConfigError::invalid(
+                        ["bootstrap.stelae.source"],
+                        format!(
+                            "`bootstrap.stelae.source = \"{raw}\"` is not a valid snapshot \
+                             source: {reason}"
+                        ),
+                    ));
+                }
+            }
+
+            if !is_valid_stelae_point(&stelae.point) {
+                return Err(ConfigError::invalid(
+                    ["bootstrap.stelae.point"],
+                    format!(
+                        "`bootstrap.stelae.point = \"{}\"` is not a valid snapshot point; \
+                         expected `latest` or `epoch-N`",
+                        stelae.point
+                    ),
+                ));
+            }
+        }
+
+        let Some(cache) = &bootstrap.cache else {
+            return Ok(());
+        };
+
+        let known_list = || {
+            ARCHIVE_CACHE_NAMESPACES
+                .iter()
+                .chain(OFFCHAIN_CACHE_NAMESPACES)
+                .map(|ns| format!("`{ns}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let mut once_seen = HashSet::new();
+        for (key, list) in [
+            ("bootstrap.cache.once", &cache.once),
+            ("bootstrap.cache.every_start", &cache.every_start),
+        ] {
+            let mut seen = HashSet::new();
+            for ns in list {
+                let name = ns.as_str();
+                if !ARCHIVE_CACHE_NAMESPACES.contains(&name)
+                    && !OFFCHAIN_CACHE_NAMESPACES.contains(&name)
+                {
+                    return Err(ConfigError::invalid(
+                        [key],
+                        format!(
+                            "unknown cache namespace `{ns}` in `{key}`; known namespaces are {}",
+                            known_list()
+                        ),
+                    ));
+                }
+                if !seen.insert(name) {
+                    return Err(ConfigError::invalid(
+                        [key],
+                        format!("`{key}` lists `{ns}` more than once"),
+                    ));
+                }
+                if key == "bootstrap.cache.once" {
+                    once_seen.insert(name);
+                } else if once_seen.contains(name) {
+                    return Err(ConfigError::invalid(
+                        ["bootstrap.cache.once", "bootstrap.cache.every_start"],
+                        format!(
+                            "`{ns}` appears in both `bootstrap.cache.once` and \
+                             `bootstrap.cache.every_start`; list each namespace in only one"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if !self.storage.cache.enabled && !cache.is_empty() {
+            let mut keys = vec!["storage.cache.enabled"];
+            let mut lists = Vec::new();
+            if !cache.once.is_empty() {
+                keys.push("bootstrap.cache.once");
+                lists.push("`bootstrap.cache.once`");
+            }
+            if !cache.every_start.is_empty() {
+                keys.push("bootstrap.cache.every_start");
+                lists.push("`bootstrap.cache.every_start`");
+            }
+            return Err(ConfigError::invalid(
+                keys,
+                format!(
+                    "{} cannot be non-empty while `storage.cache.enabled = false`; enable the \
+                     cache or clear the warm lists",
+                    lists.join(" and ")
+                ),
+            ));
+        }
+
+        if self.history.mode != HistoryMode::Full {
+            let (mode, why) = match self.history.mode {
+                HistoryMode::None => ("none", "keeps no archive"),
+                HistoryMode::Rolling => ("rolling", "prunes the archive"),
+                HistoryMode::Full => unreachable!(),
+            };
+            for (key, list) in [
+                ("bootstrap.cache.once", &cache.once),
+                ("bootstrap.cache.every_start", &cache.every_start),
+            ] {
+                for ns in list {
+                    if ARCHIVE_CACHE_NAMESPACES.contains(&ns.as_str()) {
+                        return Err(ConfigError::invalid(
+                            ["history.mode", key],
+                            format!(
+                                "`{key}` cannot include `{ns}` under `history.mode = \"{mode}\"`, \
+                                 which {why}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -1783,8 +2046,8 @@ const MOVED_TO_ARGUMENTS: [(&str, &str); 3] = [
     ),
     (
         "stelae",
-        "moved to `--registry-user` / `DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD`, \
-         `DOLOS_STELAE_TOKEN` and `--registry-credentials-file` on `dolos bootstrap stelae`",
+        "is now `[bootstrap.stelae]` (credentials stay `--registry-user` / `DOLOS_STELAE_USER`, \
+         `DOLOS_STELAE_PASSWORD`, `DOLOS_STELAE_TOKEN` and `--registry-credentials-file`)",
     ),
 ];
 
@@ -3113,6 +3376,210 @@ mod tests {
 
             assert!(error.contains(&format!("`{value}`")), "{error}");
             assert!(error.contains(reason), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_defaults_serialize_empty_and_refuse_unknown_keys() {
+        let mut config = preview();
+        config.bootstrap = Some(BootstrapConfig::default());
+        assert_eq!(serde_json::to_value(&config.bootstrap).unwrap(), json!({}));
+
+        let stelae = StelaeBootstrapConfig::default();
+        assert_eq!(stelae.point, "latest");
+        assert!(!stelae.insecure);
+        assert!(!stelae.skip_space_check);
+        assert_eq!(serde_json::to_value(&stelae).unwrap(), json!({}));
+
+        let cache = BootstrapCacheConfig::default();
+        assert!(cache.is_empty());
+        assert_eq!(serde_json::to_value(&cache).unwrap(), json!({}));
+
+        for key in ["read_ahead", "user", "password", "token"] {
+            let err =
+                serde_json::from_value::<StelaeBootstrapConfig>(json!({ key: "x" })).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+
+        for key in [
+            "source",
+            "insecure",
+            "once_on_error",
+            "every_start_on_error",
+        ] {
+            let err =
+                serde_json::from_value::<BootstrapCacheConfig>(json!({ key: "x" })).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_validation_checks_sources_points_and_namespaces() {
+        let mut config = preview();
+        config.bootstrap = Some(BootstrapConfig {
+            stelae: Some(StelaeBootstrapConfig::default()),
+            cache: Some(BootstrapCacheConfig {
+                once: vec!["totals".into(), "assets".into()],
+                every_start: vec!["pool-offchain".into()],
+            }),
+        });
+        config.validate().unwrap();
+
+        let mut custom_cfg = RootConfig::new(ChainConfig::custom(custom()));
+        custom_cfg.upstream = Some(UpstreamConfig::peer("127.0.0.1:3001"));
+        custom_cfg.bootstrap = Some(BootstrapConfig {
+            stelae: Some(StelaeBootstrapConfig::default()),
+            cache: None,
+        });
+        match custom_cfg.validate() {
+            Err(ConfigError::Invalid { keys, .. }) => {
+                assert_eq!(keys, ["chain.network", "bootstrap.stelae.source"]);
+            }
+            other => panic!("expected invalid error, got {other:?}"),
+        }
+
+        for bad in [
+            "https://example.com/snap",
+            "file://",
+            "oci://ghcr.io",
+            "oci://ghcr.io/",
+            "oci:///repo",
+            "oci://ghcr.io/a:latest",
+            "oci://ghcr.io/a@sha256:deadbeef",
+        ] {
+            let mut cfg = preview();
+            cfg.bootstrap = Some(BootstrapConfig {
+                stelae: Some(StelaeBootstrapConfig {
+                    source: Some(bad.into()),
+                    ..Default::default()
+                }),
+                cache: None,
+            });
+            assert!(invalid(&cfg).contains("bootstrap.stelae.source"), "{bad}");
+        }
+
+        for good in ["latest", "epoch-0", "epoch-540"] {
+            let mut cfg = preview();
+            cfg.bootstrap = Some(BootstrapConfig {
+                stelae: Some(StelaeBootstrapConfig {
+                    point: good.into(),
+                    ..Default::default()
+                }),
+                cache: None,
+            });
+            cfg.validate().unwrap();
+        }
+        for bad in ["newest", "epoch-", "epoch--1", "epoch-+1", "epoch-abc"] {
+            let mut cfg = preview();
+            cfg.bootstrap = Some(BootstrapConfig {
+                stelae: Some(StelaeBootstrapConfig {
+                    point: bad.into(),
+                    ..Default::default()
+                }),
+                cache: None,
+            });
+            assert!(invalid(&cfg).contains("bootstrap.stelae.point"), "{bad}");
+        }
+
+        let mut unknown_ns = preview();
+        unknown_ns.bootstrap = Some(BootstrapConfig {
+            stelae: None,
+            cache: Some(BootstrapCacheConfig {
+                once: vec!["bogus".into()],
+                every_start: vec![],
+            }),
+        });
+        match unknown_ns.validate() {
+            Err(ConfigError::Invalid { keys, message }) => {
+                assert_eq!(keys, ["bootstrap.cache.once"]);
+                assert!(message.contains("bogus"), "{message}");
+            }
+            other => panic!("expected invalid error, got {other:?}"),
+        }
+
+        let mut dup_same = preview();
+        dup_same.bootstrap = Some(BootstrapConfig {
+            stelae: None,
+            cache: Some(BootstrapCacheConfig {
+                once: vec!["totals".into(), "totals".into()],
+                every_start: vec![],
+            }),
+        });
+        assert!(invalid(&dup_same).contains("more than once"));
+
+        let mut dup_both = preview();
+        dup_both.bootstrap = Some(BootstrapConfig {
+            stelae: None,
+            cache: Some(BootstrapCacheConfig {
+                once: vec!["totals".into()],
+                every_start: vec!["totals".into()],
+            }),
+        });
+        match dup_both.validate() {
+            Err(ConfigError::Invalid { keys, .. }) => {
+                assert_eq!(
+                    keys,
+                    ["bootstrap.cache.once", "bootstrap.cache.every_start"]
+                );
+            }
+            other => panic!("expected invalid error, got {other:?}"),
+        }
+
+        let mut cache_off = preview();
+        cache_off.storage.cache.enabled = false;
+        cache_off.bootstrap = Some(BootstrapConfig {
+            stelae: None,
+            cache: Some(BootstrapCacheConfig {
+                once: vec!["totals".into()],
+                every_start: vec![],
+            }),
+        });
+        match cache_off.validate() {
+            Err(ConfigError::Invalid { keys, .. }) => {
+                assert_eq!(keys, ["storage.cache.enabled", "bootstrap.cache.once"]);
+            }
+            other => panic!("expected invalid error, got {other:?}"),
+        }
+
+        // Empty lists are allowed when cache is off.
+        cache_off.bootstrap = Some(BootstrapConfig {
+            stelae: None,
+            cache: Some(BootstrapCacheConfig::default()),
+        });
+        cache_off.validate().unwrap();
+
+        // Off-chain namespaces are allowed under rolling and none; archive-backed are
+        // refused.
+        for history in [
+            HistoryConfig::none(),
+            HistoryConfig::rolling(HistoryWindow::slots(100)),
+        ] {
+            let mut offchain_ok = preview();
+            offchain_ok.history = history;
+            offchain_ok.bootstrap = Some(BootstrapConfig {
+                stelae: None,
+                cache: Some(BootstrapCacheConfig {
+                    once: vec!["pool-offchain".into()],
+                    every_start: vec!["drep-offchain".into(), "proposal-offchain".into()],
+                }),
+            });
+            offchain_ok.validate().unwrap();
+
+            let mut archive_bad = preview();
+            archive_bad.history = history;
+            archive_bad.bootstrap = Some(BootstrapConfig {
+                stelae: None,
+                cache: Some(BootstrapCacheConfig {
+                    once: vec!["totals".into()],
+                    every_start: vec![],
+                }),
+            });
+            match archive_bad.validate() {
+                Err(ConfigError::Invalid { keys, .. }) => {
+                    assert_eq!(keys, ["history.mode", "bootstrap.cache.once"]);
+                }
+                other => panic!("expected invalid error, got {other:?}"),
+            }
         }
     }
 }

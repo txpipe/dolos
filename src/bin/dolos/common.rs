@@ -74,7 +74,47 @@ fn check_loaded(config: &RootConfig) -> Result<(), ConfigError> {
     ResolvedNetwork::resolve(&config.chain)
         .map_err(|error| ConfigError::invalid(["chain.network"], error.to_string()))?;
 
+    check_bootstrap(config)?;
+
     log_filter(&config.logging).map(|_| ())
+}
+
+fn check_bootstrap(config: &RootConfig) -> Result<(), ConfigError> {
+    use dolos_snapshot::registry::Point;
+    use dolos_snapshot::restore::{
+        Source, ANCHORS_REPOSITORY, BLOCKS_REPOSITORY, DOLOS_REPOSITORY,
+    };
+
+    let Some(stelae) = config.bootstrap.as_ref().and_then(|b| b.stelae.as_ref()) else {
+        return Ok(());
+    };
+
+    if let Some(raw) = stelae.source.as_deref() {
+        let source: Source = raw.parse().map_err(|error| {
+            ConfigError::invalid(
+                ["bootstrap.stelae.source"],
+                format!("`bootstrap.stelae.source = \"{raw}\"`: {error}"),
+            )
+        })?;
+
+        for profile in [DOLOS_REPOSITORY, BLOCKS_REPOSITORY, ANCHORS_REPOSITORY] {
+            source.profile(profile).map_err(|error| {
+                ConfigError::invalid(
+                    ["bootstrap.stelae.source"],
+                    format!("`bootstrap.stelae.source = \"{raw}\"`: {error}"),
+                )
+            })?;
+        }
+    }
+
+    stelae.point.parse::<Point>().map_err(|error| {
+        ConfigError::invalid(
+            ["bootstrap.stelae.point"],
+            format!("`bootstrap.stelae.point = \"{}\"`: {error}", stelae.point),
+        )
+    })?;
+
+    Ok(())
 }
 
 /// Parses `--known-network` / `--network` against the catalog.
