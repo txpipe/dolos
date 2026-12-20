@@ -24,7 +24,7 @@ use dolos_cardano::{
 };
 use dolos_core::{
     cache::{Cost, FillError},
-    config::{RootConfig, StorageConfig},
+    config::{HistoryMode, RootConfig, StorageConfig},
     CacheDiskTier, CacheError, CacheStore as _, Domain, TieredCache,
 };
 use dolos_redb3::cache::RedbCacheTier;
@@ -253,6 +253,14 @@ impl<D: Domain> Namespaces<D> {
     }
 }
 
+fn archive_off_reason(mode: HistoryMode) -> &'static str {
+    match mode {
+        HistoryMode::None => "history mode `none` keeps no archive",
+        HistoryMode::Rolling => "rolling history prunes the archive",
+        HistoryMode::Full => "the cache is off",
+    }
+}
+
 /// Registers the namespaces a node registers.
 pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
     #[cfg(feature = "minibf")]
@@ -267,6 +275,7 @@ pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
         uses: Vec::new(),
         off: Vec::new(),
     };
+    let off_reason = archive_off_reason(domain.history_config().mode);
 
     if register_totals_cache(domain).into_diagnostic()? {
         let totals = Totals::new(domain).map_err(report)?;
@@ -274,7 +283,7 @@ pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
     } else {
         namespaces.off.push(Off {
             name: TOTALS.name,
-            why: "rolling history prunes the archive",
+            why: off_reason,
         });
     }
 
@@ -284,7 +293,7 @@ pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
     } else {
         namespaces.off.push(Off {
             name: ASSETS.name,
-            why: "rolling history prunes the archive",
+            why: off_reason,
         });
     }
 
@@ -292,7 +301,7 @@ pub fn register<D: Domain>(domain: &D) -> miette::Result<Namespaces<D>> {
         for ns in [POOL_REGISTRATIONS, POOL_BLOCKS] {
             namespaces.off.push(Off {
                 name: ns.name,
-                why: "rolling history prunes the archive",
+                why: off_reason,
             });
         }
     }
@@ -495,6 +504,12 @@ where
         bail!("nothing in namespace {name} can be cached yet");
     };
 
+    let disk = domain.cache().disk();
+    if matches!(source, Source::Scan) && disk.warmed(name).into_diagnostic()?.is_some() {
+        disk.clear_warmed(name).into_diagnostic()?;
+        domain.cache().flush().into_diagnostic()?;
+    }
+
     let started = Instant::now();
 
     let mut outcomes = Vec::with_capacity(keys.len());
@@ -523,7 +538,6 @@ where
     domain.cache().flush().into_diagnostic()?;
 
     let admission = admission(domain, name, cache_use.admission());
-    let disk = domain.cache().disk();
 
     let mut warmed = Warmed {
         namespace: name,
@@ -555,6 +569,17 @@ where
             }
             Err(error) => warmed.failed.push((hex::encode(key), error.to_string())),
         }
+    }
+
+    if matches!(source, Source::Scan) && warmed.failed.is_empty() && warmed.no_repository.is_none()
+    {
+        if let Some(version) = domain.cache().namespace_version(name) {
+            disk.mark_warmed(name, version).into_diagnostic()?;
+            domain.cache().flush().into_diagnostic()?;
+        }
+    } else if !warmed.failed.is_empty() && disk.warmed(name).into_diagnostic()?.is_some() {
+        disk.clear_warmed(name).into_diagnostic()?;
+        domain.cache().flush().into_diagnostic()?;
     }
 
     Ok(warmed)
@@ -2053,6 +2078,503 @@ mod tests {
         let missing = dolos_cardano::periods::assets::count_unindexed(&domain, &subjects).unwrap();
         assert_eq!(missing, 1_000);
     }
+
+    #[tokio::test]
+    async fn warm_scan_stamps_on_success_and_clear_removes_the_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let (domain, file) = warmable(dir.path());
+        let namespaces = register(&domain).unwrap();
+
+        // Partial warm (--keys) does not stamp.
+        let warmed = warm(&domain, &namespaces, TOTALS.name, &Source::Keys(file))
+            .await
+            .unwrap();
+        assert!(warmed.failed.is_empty());
+        assert_eq!(domain.cache().disk().warmed(TOTALS.name).unwrap(), None);
+
+        // Full scan with zero failures stamps and survives reopening.
+        let warmed = warm(&domain, &namespaces, TOTALS.name, &Source::Scan)
+            .await
+            .unwrap();
+        assert!(warmed.failed.is_empty());
+        let record = domain
+            .cache()
+            .disk()
+            .warmed(TOTALS.name)
+            .unwrap()
+            .expect("scan warm stamps namespace");
+        assert_eq!(record.version, TOTALS.version);
+        assert!(record.warmed_at > 0);
+        drop(domain);
+
+        let reopened = RedbCacheTier::open(dir.path().join("cache"), 1024 * 1024).unwrap();
+        assert_eq!(
+            reopened.warmed(TOTALS.name).unwrap().map(|r| r.version),
+            Some(TOTALS.version)
+        );
+        drop(reopened);
+
+        let (domain, _) = domain_with(&dir.path().join("cache"), cache_config(0), None);
+        let namespaces = register(&domain).unwrap();
+        clear(&domain, &namespaces, &Target::One(TOTALS.name)).unwrap();
+        assert_eq!(domain.cache().disk().warmed(TOTALS.name).unwrap(), None);
+
+        // Partial warm (--previous) does not stamp.
+        let warmed = warm(&domain, &namespaces, TOTALS.name, &Source::Previous)
+            .await
+            .unwrap();
+        assert!(warmed.failed.is_empty());
+        assert_eq!(domain.cache().disk().warmed(TOTALS.name).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn warm_scan_with_one_failing_record_stamps_nothing() {
+        const NS: dolos_core::CacheNamespace = dolos_core::CacheNamespace::immutable("flaky", 1);
+
+        struct FlakyUse;
+
+        impl CacheUse<ToyDomain> for FlakyUse {
+            fn namespace(&self) -> &'static str {
+                NS.name
+            }
+
+            fn admission(&self) -> Cost {
+                0
+            }
+
+            fn parse_key(&self, text: &str) -> Result<Vec<u8>, FillError> {
+                Ok(text.as_bytes().to_vec())
+            }
+
+            fn current_watermark(
+                &self,
+                _domain: &ToyDomain,
+            ) -> Result<Option<Watermark>, FillError> {
+                Ok(Some(1))
+            }
+
+            fn build(
+                &self,
+                _domain: &ToyDomain,
+                key: &[u8],
+                _watermark: Watermark,
+            ) -> Result<Built, FillError> {
+                if key == b"bad" {
+                    return Err("synthetic failure".into());
+                }
+                Ok(Built::Entry(CacheEntry::new(b"ok".to_vec(), 1)))
+            }
+
+            fn watermark(&self, _value: &[u8]) -> Option<Watermark> {
+                Some(1)
+            }
+
+            fn candidates(&self, _domain: &ToyDomain) -> Result<Vec<Vec<u8>>, FillError> {
+                Ok(vec![b"good".to_vec(), b"bad".to_vec()])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (domain, _) = domain(dir.path(), 0);
+        domain.cache().register(NS).unwrap();
+        let namespaces = Namespaces {
+            uses: vec![Arc::new(FlakyUse)],
+            off: Vec::new(),
+        };
+
+        let warmed = warm(&domain, &namespaces, NS.name, &Source::Scan)
+            .await
+            .unwrap();
+        assert_eq!(warmed.kept, 1);
+        assert_eq!(warmed.failed.len(), 1);
+        assert_eq!(domain.cache().disk().warmed(NS.name).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn warm_failure_clears_existing_stamp_without_wiping_entries_or_previous_keys() {
+        const NS: dolos_core::CacheNamespace = dolos_core::CacheNamespace::immutable("flaky", 1);
+
+        struct FlakyUse;
+
+        impl CacheUse<ToyDomain> for FlakyUse {
+            fn namespace(&self) -> &'static str {
+                NS.name
+            }
+
+            fn admission(&self) -> Cost {
+                0
+            }
+
+            fn parse_key(&self, text: &str) -> Result<Vec<u8>, FillError> {
+                Ok(text.as_bytes().to_vec())
+            }
+
+            fn current_watermark(
+                &self,
+                _domain: &ToyDomain,
+            ) -> Result<Option<Watermark>, FillError> {
+                Ok(Some(1))
+            }
+
+            fn build(
+                &self,
+                _domain: &ToyDomain,
+                key: &[u8],
+                _watermark: Watermark,
+            ) -> Result<Built, FillError> {
+                if key == b"bad" {
+                    return Err("synthetic failure".into());
+                }
+                Ok(Built::Entry(CacheEntry::new(b"ok".to_vec(), 1)))
+            }
+
+            fn watermark(&self, _value: &[u8]) -> Option<Watermark> {
+                Some(1)
+            }
+
+            fn candidates(&self, _domain: &ToyDomain) -> Result<Vec<Vec<u8>>, FillError> {
+                Ok(vec![b"good".to_vec(), b"bad".to_vec()])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (domain, _) = domain(dir.path(), 0);
+        domain.cache().register(NS).unwrap();
+        let disk = domain.cache().disk();
+        disk.put(NS.name, b"prior", b"v0", 1).unwrap();
+        disk.wipe(NS.name).unwrap();
+        disk.put(NS.name, b"kept", b"v1", 1).unwrap();
+        disk.mark_warmed(NS.name, NS.version).unwrap();
+        domain.cache().flush().unwrap();
+
+        let namespaces = Namespaces {
+            uses: vec![Arc::new(FlakyUse)],
+            off: Vec::new(),
+        };
+
+        let warmed = warm(&domain, &namespaces, NS.name, &Source::Scan)
+            .await
+            .unwrap();
+        assert_eq!(warmed.kept, 1);
+        assert_eq!(warmed.failed.len(), 1);
+        assert_eq!(disk.warmed(NS.name).unwrap(), None);
+        assert!(disk.get(NS.name, b"kept").unwrap().is_some());
+        assert!(disk.get(NS.name, b"good").unwrap().is_some());
+        assert_eq!(
+            disk.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+        drop(domain);
+
+        let reopened = RedbCacheTier::open(dir.path(), 1024 * 1024).unwrap();
+        assert_eq!(reopened.warmed(NS.name).unwrap(), None);
+        assert!(reopened.get(NS.name, b"kept").unwrap().is_some());
+        assert_eq!(
+            reopened.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+        drop(reopened);
+
+        // Failing Source::Keys also clears an existing stamp durably without wiping.
+        let (domain, _) = self::domain(dir.path(), 0);
+        domain.cache().register(NS).unwrap();
+        let disk = domain.cache().disk();
+        disk.mark_warmed(NS.name, NS.version).unwrap();
+        domain.cache().flush().unwrap();
+
+        let file = keys_file(dir.path(), &["good".to_string(), "bad".to_string()]);
+        let warmed = warm(&domain, &namespaces, NS.name, &Source::Keys(file))
+            .await
+            .unwrap();
+        assert_eq!(warmed.current, 1);
+        assert_eq!(warmed.failed.len(), 1);
+        assert_eq!(disk.warmed(NS.name).unwrap(), None);
+        assert!(disk.get(NS.name, b"kept").unwrap().is_some());
+        assert_eq!(
+            disk.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+        drop(domain);
+
+        let reopened = RedbCacheTier::open(dir.path(), 1024 * 1024).unwrap();
+        assert_eq!(reopened.warmed(NS.name).unwrap(), None);
+        assert!(reopened.get(NS.name, b"kept").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn warm_scan_durably_clears_existing_stamp_before_first_build() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const NS: dolos_core::CacheNamespace =
+            dolos_core::CacheNamespace::immutable("pre-clear", 1);
+
+        struct SnapshottingUse {
+            file: PathBuf,
+            midway: PathBuf,
+            copied: Arc<AtomicBool>,
+        }
+
+        impl CacheUse<ToyDomain> for SnapshottingUse {
+            fn namespace(&self) -> &'static str {
+                NS.name
+            }
+
+            fn admission(&self) -> Cost {
+                0
+            }
+
+            fn parse_key(&self, text: &str) -> Result<Vec<u8>, FillError> {
+                Ok(text.as_bytes().to_vec())
+            }
+
+            fn current_watermark(
+                &self,
+                _domain: &ToyDomain,
+            ) -> Result<Option<Watermark>, FillError> {
+                Ok(Some(1))
+            }
+
+            fn build(
+                &self,
+                _domain: &ToyDomain,
+                key: &[u8],
+                _watermark: Watermark,
+            ) -> Result<Built, FillError> {
+                if key == b"target" && !self.copied.swap(true, Ordering::SeqCst) {
+                    copy_left(&self.file, &self.midway);
+                }
+
+                Ok(Built::Entry(CacheEntry::new(b"v2".to_vec(), 1)))
+            }
+
+            fn watermark(&self, _value: &[u8]) -> Option<Watermark> {
+                Some(1)
+            }
+
+            fn candidates(&self, _domain: &ToyDomain) -> Result<Vec<Vec<u8>>, FillError> {
+                Ok(vec![b"target".to_vec()])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let cache_file = cache_dir.join(dolos_redb3::cache::FILE_NAME);
+        let (domain, _) = domain(&cache_dir, 0);
+        domain.cache().register(NS).unwrap();
+
+        let disk = domain.cache().disk();
+        disk.put(NS.name, b"prior", b"v0", 1).unwrap();
+        disk.wipe(NS.name).unwrap();
+        disk.put(NS.name, b"kept", b"v1", 1).unwrap();
+        disk.mark_warmed(NS.name, NS.version).unwrap();
+        domain.cache().flush().unwrap();
+
+        copy_left(&cache_file, &dir.path().join("before"));
+        let before = RedbCacheTier::open(dir.path().join("before"), 1 << 30).unwrap();
+        assert_eq!(
+            before.warmed(NS.name).unwrap().map(|r| r.version),
+            Some(NS.version)
+        );
+        drop(before);
+
+        let copied = Arc::new(AtomicBool::new(false));
+        let namespaces = Namespaces {
+            uses: vec![Arc::new(SnapshottingUse {
+                file: cache_file.clone(),
+                midway: dir.path().join("midway"),
+                copied: Arc::clone(&copied),
+            })],
+            off: Vec::new(),
+        };
+
+        let warmed = warm_paced(
+            &domain,
+            &namespaces,
+            NS.name,
+            &Source::Scan,
+            Pace {
+                parallel: 1,
+                flush_every: Duration::MAX,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(copied.load(Ordering::SeqCst));
+        assert_eq!(warmed.kept, 1);
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+
+        copy_left(&cache_file, &dir.path().join("after"));
+
+        let midway = RedbCacheTier::open(dir.path().join("midway"), 1 << 30).unwrap();
+        assert_eq!(midway.warmed(NS.name).unwrap(), None);
+        assert!(midway.get(NS.name, b"kept").unwrap().is_some());
+        assert_eq!(
+            midway.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+
+        let after = RedbCacheTier::open(dir.path().join("after"), 1 << 30).unwrap();
+        assert_eq!(
+            after.warmed(NS.name).unwrap().map(|r| r.version),
+            Some(NS.version)
+        );
+        assert!(after.get(NS.name, b"kept").unwrap().is_some());
+        assert!(after.get(NS.name, b"target").unwrap().is_some());
+        assert_eq!(
+            after.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_scan_with_no_repository_stamps_nothing() {
+        const NS: dolos_core::CacheNamespace = dolos_core::CacheNamespace::immutable("no-repo", 1);
+
+        struct NoRepoUse;
+
+        impl CacheUse<ToyDomain> for NoRepoUse {
+            fn namespace(&self) -> &'static str {
+                NS.name
+            }
+
+            fn admission(&self) -> Cost {
+                0
+            }
+
+            fn parse_key(&self, text: &str) -> Result<Vec<u8>, FillError> {
+                Ok(text.as_bytes().to_vec())
+            }
+
+            fn current_watermark(
+                &self,
+                _domain: &ToyDomain,
+            ) -> Result<Option<Watermark>, FillError> {
+                Ok(Some(1))
+            }
+
+            fn build(
+                &self,
+                _domain: &ToyDomain,
+                _key: &[u8],
+                _watermark: Watermark,
+            ) -> Result<Built, FillError> {
+                Ok(Built::NoRepository("no repository".into()))
+            }
+
+            fn watermark(&self, _value: &[u8]) -> Option<Watermark> {
+                Some(1)
+            }
+
+            fn candidates(&self, _domain: &ToyDomain) -> Result<Vec<Vec<u8>>, FillError> {
+                Ok(vec![b"one".to_vec()])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (domain, _) = domain(dir.path(), 0);
+        domain.cache().register(NS).unwrap();
+        let namespaces = Namespaces {
+            uses: vec![Arc::new(NoRepoUse)],
+            off: Vec::new(),
+        };
+
+        let warmed = warm(&domain, &namespaces, NS.name, &Source::Scan)
+            .await
+            .unwrap();
+        assert!(warmed.no_repository.is_some(), "{warmed:?}");
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        assert_eq!(domain.cache().disk().warmed(NS.name).unwrap(), None);
+        drop(domain);
+
+        let reopened = RedbCacheTier::open(dir.path(), 1024 * 1024).unwrap();
+        assert_eq!(reopened.warmed(NS.name).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn registration_under_each_history_mode() {
+        let archive_namespaces = [
+            TOTALS.name,
+            ASSETS.name,
+            POOL_REGISTRATIONS.name,
+            POOL_BLOCKS.name,
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let (full, _) = domain(&dir.path().join("full"), 0);
+        let full_ns = register(&full).unwrap();
+        assert!(full_ns.off.is_empty());
+        let full_registered: Vec<_> = full
+            .cache()
+            .stats()
+            .unwrap()
+            .namespaces
+            .into_iter()
+            .map(|ns| ns.name)
+            .collect();
+        for name in archive_namespaces {
+            assert!(full_registered.contains(&name), "full missing {name}");
+        }
+
+        for (label, history, expected_why) in [
+            (
+                "rolling",
+                HistoryConfig::rolling(HistoryWindow::slots(1_000)),
+                "rolling",
+            ),
+            ("none", HistoryConfig::none(), "no archive"),
+        ] {
+            let genesis = Arc::new(dolos_cardano::include::preview::load());
+            let (_, _, chain_config) = build_synthetic_blocks(chain());
+            let domain = ToyDomain::new_with_genesis_and_config(genesis, chain_config, None, None)
+                .with_history_config(history)
+                .with_cache_config(cache_config(0))
+                .with_persistent_cache(dir.path().join(label))
+                .unwrap();
+            let namespaces = register(&domain).unwrap();
+
+            for name in archive_namespaces {
+                let off = namespaces
+                    .off
+                    .iter()
+                    .find(|off| off.name == name)
+                    .unwrap_or_else(|| panic!("{label}: {name} should be off"));
+                assert!(
+                    off.why.contains(expected_why),
+                    "{label}/{name}: unexpected reason {:?}",
+                    off.why
+                );
+            }
+
+            for name in [TOTALS.name, ASSETS.name] {
+                let err = warm(&domain, &namespaces, name, &Source::Scan)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("is off"), "{label}/{name}: {err}");
+            }
+
+            #[cfg(feature = "minibf")]
+            {
+                let registered: Vec<_> = domain
+                    .cache()
+                    .stats()
+                    .unwrap()
+                    .namespaces
+                    .into_iter()
+                    .map(|ns| ns.name)
+                    .collect();
+                for name in ["pool-offchain", "drep-offchain", "proposal-offchain"] {
+                    assert!(
+                        registered.contains(&name),
+                        "{label}: missing off-chain {name}"
+                    );
+                    assert!(
+                        namespaces.uses.iter().any(|u| u.namespace() == name),
+                        "{label}: missing off-chain use {name}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "minibf"))]
@@ -2066,7 +2588,7 @@ mod anchors_tests {
     use dolos_core::{
         config::{CacheConfig, HistoryConfig, HistoryWindow, MinibfConfig},
         import::ImportExt as _,
-        StateStore as _, StateWriter as _,
+        CacheDiskTier as _, StateStore as _, StateWriter as _,
     };
     use dolos_minibf::{DREP_OFFCHAIN, POOL_OFFCHAIN, PROPOSAL_OFFCHAIN};
     use dolos_testing::{
@@ -3022,7 +3544,18 @@ mod anchors_tests {
         .unwrap();
         assert!(warmed.no_repository.is_some(), "{warmed:?}");
         assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        assert_eq!(
+            custom.cache().disk().warmed(POOL_OFFCHAIN.name).unwrap(),
+            None
+        );
         print_warmed(&warmed).unwrap();
+        drop(custom);
+
+        let reopened_custom =
+            dolos_redb3::cache::RedbCacheTier::open(dir.path().join("custom-cache"), 1024 * 1024)
+                .unwrap();
+        assert_eq!(reopened_custom.warmed(POOL_OFFCHAIN.name).unwrap(), None);
+        drop(reopened_custom);
 
         // 2. Default official address whose repository is not published yet (404
         //    NAME_UNKNOWN) exits 0.
@@ -3056,6 +3589,10 @@ mod anchors_tests {
         drop(server);
         assert!(warmed.no_repository.is_some(), "{warmed:?}");
         assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        assert_eq!(
+            preview.cache().disk().warmed(POOL_OFFCHAIN.name).unwrap(),
+            None
+        );
         print_warmed(&warmed).unwrap();
 
         // 3. An explicit `--source` directory holding no snapshot fails non-zero.
@@ -3074,6 +3611,16 @@ mod anchors_tests {
         assert!(warmed.no_repository.is_none(), "{warmed:?}");
         assert_eq!(warmed.failed.len(), 1, "{:?}", warmed.failed);
         assert!(print_warmed(&warmed).is_err());
+        assert_eq!(
+            preview.cache().disk().warmed(POOL_OFFCHAIN.name).unwrap(),
+            None
+        );
+        drop(preview);
+
+        let reopened_preview =
+            dolos_redb3::cache::RedbCacheTier::open(dir.path().join("preview-cache"), 1024 * 1024)
+                .unwrap();
+        assert_eq!(reopened_preview.warmed(POOL_OFFCHAIN.name).unwrap(), None);
     }
 
     struct StubRegistry {
