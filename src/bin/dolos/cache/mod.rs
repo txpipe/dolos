@@ -2302,6 +2302,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_scan_durably_clears_existing_stamp_before_first_build() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const NS: dolos_core::CacheNamespace =
+            dolos_core::CacheNamespace::immutable("pre-clear", 1);
+
+        struct SnapshottingUse {
+            file: PathBuf,
+            midway: PathBuf,
+            copied: Arc<AtomicBool>,
+        }
+
+        impl CacheUse<ToyDomain> for SnapshottingUse {
+            fn namespace(&self) -> &'static str {
+                NS.name
+            }
+
+            fn admission(&self) -> Cost {
+                0
+            }
+
+            fn parse_key(&self, text: &str) -> Result<Vec<u8>, FillError> {
+                Ok(text.as_bytes().to_vec())
+            }
+
+            fn current_watermark(
+                &self,
+                _domain: &ToyDomain,
+            ) -> Result<Option<Watermark>, FillError> {
+                Ok(Some(1))
+            }
+
+            fn build(
+                &self,
+                _domain: &ToyDomain,
+                key: &[u8],
+                _watermark: Watermark,
+            ) -> Result<Built, FillError> {
+                if key == b"target" && !self.copied.swap(true, Ordering::SeqCst) {
+                    copy_left(&self.file, &self.midway);
+                }
+
+                Ok(Built::Entry(CacheEntry::new(b"v2".to_vec(), 1)))
+            }
+
+            fn watermark(&self, _value: &[u8]) -> Option<Watermark> {
+                Some(1)
+            }
+
+            fn candidates(&self, _domain: &ToyDomain) -> Result<Vec<Vec<u8>>, FillError> {
+                Ok(vec![b"target".to_vec()])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let cache_file = cache_dir.join(dolos_redb3::cache::FILE_NAME);
+        let (domain, _) = domain(&cache_dir, 0);
+        domain.cache().register(NS).unwrap();
+
+        let disk = domain.cache().disk();
+        disk.put(NS.name, b"prior", b"v0", 1).unwrap();
+        disk.wipe(NS.name).unwrap();
+        disk.put(NS.name, b"kept", b"v1", 1).unwrap();
+        disk.mark_warmed(NS.name, NS.version).unwrap();
+        domain.cache().flush().unwrap();
+
+        copy_left(&cache_file, &dir.path().join("before"));
+        let before = RedbCacheTier::open(dir.path().join("before"), 1 << 30).unwrap();
+        assert_eq!(
+            before.warmed(NS.name).unwrap().map(|r| r.version),
+            Some(NS.version)
+        );
+        drop(before);
+
+        let copied = Arc::new(AtomicBool::new(false));
+        let namespaces = Namespaces {
+            uses: vec![Arc::new(SnapshottingUse {
+                file: cache_file.clone(),
+                midway: dir.path().join("midway"),
+                copied: Arc::clone(&copied),
+            })],
+            off: Vec::new(),
+        };
+
+        let warmed = warm_paced(
+            &domain,
+            &namespaces,
+            NS.name,
+            &Source::Scan,
+            Pace {
+                parallel: 1,
+                flush_every: Duration::MAX,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(copied.load(Ordering::SeqCst));
+        assert_eq!(warmed.kept, 1);
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+
+        copy_left(&cache_file, &dir.path().join("after"));
+
+        let midway = RedbCacheTier::open(dir.path().join("midway"), 1 << 30).unwrap();
+        assert_eq!(midway.warmed(NS.name).unwrap(), None);
+        assert!(midway.get(NS.name, b"kept").unwrap().is_some());
+        assert_eq!(
+            midway.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+
+        let after = RedbCacheTier::open(dir.path().join("after"), 1 << 30).unwrap();
+        assert_eq!(
+            after.warmed(NS.name).unwrap().map(|r| r.version),
+            Some(NS.version)
+        );
+        assert!(after.get(NS.name, b"kept").unwrap().is_some());
+        assert!(after.get(NS.name, b"target").unwrap().is_some());
+        assert_eq!(
+            after.previous_keys(NS.name).unwrap(),
+            vec![bytes::Bytes::from_static(b"prior")]
+        );
+    }
+
+    #[tokio::test]
     async fn warm_scan_with_no_repository_stamps_nothing() {
         const NS: dolos_core::CacheNamespace = dolos_core::CacheNamespace::immutable("no-repo", 1);
 
