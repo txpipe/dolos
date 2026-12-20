@@ -118,6 +118,7 @@ pub use archive::*;
 pub use async_query::*;
 pub use cache::{
     CacheDiskTier, CacheEntry, CacheError, CacheNamespace, CacheStore, FillError, TieredCache,
+    WarmedRecord,
 };
 pub use indexes::*;
 pub use keys::{

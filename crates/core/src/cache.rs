@@ -153,6 +153,17 @@ pub struct CacheEntry {
     pub cost: Cost,
 }
 
+/// Record of when a namespace completed a full warm, or was adopted from a
+/// pre-table cache file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmedRecord {
+    /// The namespace format version (`CacheNamespace::version`) the warm ran
+    /// under.
+    pub version: u32,
+    /// Unix timestamp in seconds when the stamp was written.
+    pub warmed_at: u64,
+}
+
 impl CacheEntry {
     pub fn new(value: impl Into<Bytes>, cost: Cost) -> Self {
         Self {
@@ -385,6 +396,25 @@ pub trait CacheDiskTier: Send + Sync + 'static {
 
     /// A durable commit of every write so far.
     fn flush(&self) -> Result<(), CacheError>;
+
+    /// Whether this tier's store holds the `cache-warmed` table. A file created
+    /// before that table existed answers `false` until adoption or a warm
+    /// creates it.
+    fn has_warmed_table(&self) -> Result<bool, CacheError>;
+
+    /// The warm record for `namespace`, if it was stamped warmed.
+    fn warmed(&self, namespace: &str) -> Result<Option<WarmedRecord>, CacheError>;
+
+    /// Records that `namespace` completed a full warm under format `version`.
+    fn mark_warmed(&self, namespace: &str, version: u32) -> Result<(), CacheError>;
+
+    /// One-time adoption for a file that predates the `cache-warmed` table: for
+    /// each `(namespace, version)` already populated at `version`, stamps it
+    /// warmed and durably creates the table (even if empty) so adoption runs at
+    /// most once per file lifetime. Returns `(namespace, entries)` for each
+    /// adopted namespace.
+    fn adopt_prewarmed(&self, namespaces: &[(&str, u32)])
+        -> Result<Vec<(String, u64)>, CacheError>;
 }
 
 /// A key under one format version of its namespace, so a miss never joins a
@@ -517,6 +547,13 @@ impl<D: CacheDiskTier> TieredCache<D> {
 
     pub fn disk(&self) -> &D {
         &self.inner.disk
+    }
+
+    /// The format version `namespace` is currently registered under, if any.
+    pub fn namespace_version(&self, namespace: &str) -> Option<u32> {
+        lock(&self.inner.namespaces)
+            .get(namespace)
+            .map(|ns| ns.spec.version)
     }
 
     fn namespace(&self, name: &str) -> Result<Arc<Registered>, CacheError> {
@@ -1585,6 +1622,7 @@ mod tests {
         entries: Mutex<HashMap<(String, Bytes), CacheEntry>>,
         puts: Mutex<Vec<String>>,
         opened: Mutex<Vec<(String, u32)>>,
+        warmed: Mutex<HashMap<String, WarmedRecord>>,
     }
 
     impl CacheDiskTier for RecordingDisk {
@@ -1628,6 +1666,7 @@ mod tests {
 
         fn wipe(&self, namespace: &str) -> Result<(), CacheError> {
             lock(&self.entries).retain(|(ns, _), _| ns != namespace);
+            lock(&self.warmed).remove(namespace);
             Ok(())
         }
 
@@ -1653,6 +1692,29 @@ mod tests {
 
         fn flush(&self) -> Result<(), CacheError> {
             Ok(())
+        }
+
+        fn has_warmed_table(&self) -> Result<bool, CacheError> {
+            Ok(true)
+        }
+
+        fn warmed(&self, namespace: &str) -> Result<Option<WarmedRecord>, CacheError> {
+            Ok(lock(&self.warmed).get(namespace).copied())
+        }
+
+        fn mark_warmed(&self, namespace: &str, version: u32) -> Result<(), CacheError> {
+            let warmed_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            lock(&self.warmed).insert(namespace.to_string(), WarmedRecord { version, warmed_at });
+            Ok(())
+        }
+
+        fn adopt_prewarmed(
+            &self,
+            _namespaces: &[(&str, u32)],
+        ) -> Result<Vec<(String, u64)>, CacheError> {
+            Ok(Vec::new())
         }
     }
 
