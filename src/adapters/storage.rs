@@ -1578,6 +1578,13 @@ impl CacheDiskTier for CacheDiskBackend {
         }
     }
 
+    fn clear_warmed(&self, namespace: &str) -> Result<(), CacheError> {
+        match self {
+            Self::Off(tier) => tier.clear_warmed(namespace),
+            Self::Redb(tier) => tier.clear_warmed(namespace),
+        }
+    }
+
     fn adopt_prewarmed(
         &self,
         namespaces: &[(&str, u32)],

@@ -382,6 +382,10 @@ impl CacheDiskTier for NoDiskTier {
         Ok(())
     }
 
+    fn clear_warmed(&self, _namespace: &str) -> Result<(), CacheError> {
+        Ok(())
+    }
+
     fn adopt_prewarmed(
         &self,
         _namespaces: &[(&str, u32)],

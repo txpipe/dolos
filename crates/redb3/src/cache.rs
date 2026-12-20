@@ -550,11 +550,24 @@ impl CacheDiskTier for RedbCacheTier {
         })
     }
 
+    fn clear_warmed(&self, namespace: &str) -> Result<(), CacheError> {
+        if self.warmed(namespace)?.is_none() {
+            return Ok(());
+        }
+
+        self.write(Durability::None, |wx| {
+            if table_exists(wx, WARMED_TABLE)? {
+                wx.open_table(WARMED)?.remove(namespace)?;
+            }
+            Ok(())
+        })
+    }
+
     fn adopt_prewarmed(
         &self,
         namespaces: &[(&str, u32)],
     ) -> Result<Vec<(String, u64)>, CacheError> {
-        if namespaces.is_empty() || self.has_warmed_table()? {
+        if self.has_warmed_table()? {
             return Ok(Vec::new());
         }
 
@@ -1526,5 +1539,134 @@ mod tests {
         assert_eq!(tier.warmed("totals").unwrap(), None);
         tier.mark_warmed("totals", 1).unwrap();
         assert_eq!(tier.warmed("totals").unwrap().map(|r| r.version), Some(1));
+    }
+
+    #[test]
+    fn empty_adoption_closes_the_window_against_later_lazy_hits() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        tier.flush().unwrap();
+        drop(tier);
+
+        // Simulate a v1 file written before the cache-warmed table existed.
+        let db = Database::create(dir.path().join(FILE_NAME)).unwrap();
+        let wx = db.begin_write().unwrap();
+        wx.delete_table(WARMED).unwrap();
+        wx.commit().unwrap();
+        drop(db);
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        assert!(!tier.has_warmed_table().unwrap());
+
+        let adopted = tier.adopt_prewarmed(&[]).unwrap();
+        assert!(adopted.is_empty());
+        assert!(tier.has_warmed_table().unwrap());
+        drop(tier);
+
+        // Reopen without an extra flush to verify the table creation was durable.
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        assert!(tier.has_warmed_table().unwrap());
+
+        // Later lazy hits must not be adopted once the window is closed.
+        tier.open_namespace("assets", 1).unwrap();
+        tier.put("assets", b"a1", b"v", 1).unwrap();
+        tier.flush().unwrap();
+        let second = tier.adopt_prewarmed(&[("assets", 1)]).unwrap();
+        assert!(second.is_empty());
+        assert_eq!(tier.warmed("assets").unwrap(), None);
+    }
+
+    #[test]
+    fn clear_warmed_removes_only_the_stamp_and_preserves_entries_and_previous_keys() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        tier.open_namespace("totals", 1).unwrap();
+        tier.open_namespace("assets", 1).unwrap();
+        tier.put("totals", b"prior", b"v0", 1).unwrap();
+        tier.wipe("totals").unwrap();
+        tier.put("totals", b"k1", b"v1", 1).unwrap();
+        tier.put("assets", b"k2", b"v2", 1).unwrap();
+        tier.mark_warmed("totals", 1).unwrap();
+        tier.mark_warmed("assets", 1).unwrap();
+        tier.flush().unwrap();
+
+        tier.clear_warmed("totals").unwrap();
+        tier.flush().unwrap();
+        drop(tier);
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        assert_eq!(tier.warmed("totals").unwrap(), None);
+        assert_eq!(tier.warmed("assets").unwrap().map(|r| r.version), Some(1));
+        assert_eq!(
+            tier.get("totals", b"k1").unwrap().map(|e| e.value),
+            Some(Bytes::from_static(b"v1"))
+        );
+        assert_eq!(
+            tier.previous_keys("totals").unwrap(),
+            vec![Bytes::from_static(b"prior")]
+        );
+        drop(tier);
+
+        // Clearing on a pre-table file must not create cache-warmed early.
+        let db = Database::create(dir.path().join(FILE_NAME)).unwrap();
+        let wx = db.begin_write().unwrap();
+        wx.delete_table(WARMED).unwrap();
+        wx.commit().unwrap();
+        drop(db);
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        assert!(!tier.has_warmed_table().unwrap());
+        tier.clear_warmed("totals").unwrap();
+        assert!(!tier.has_warmed_table().unwrap());
+    }
+
+    #[test]
+    fn a_versioned_file_with_a_corrupt_warmed_table_is_recreated_empty() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        tier.open_namespace("totals", 1).unwrap();
+        tier.put("totals", b"k", b"v", 1).unwrap();
+        tier.flush().unwrap();
+        drop(tier);
+
+        // Keep CACHE_FILE_VERSION and the populated namespace, replace only
+        // cache-warmed.
+        let db = Database::create(dir.path().join(FILE_NAME)).unwrap();
+        let wx = db.begin_write().unwrap();
+        wx.delete_table(WARMED).unwrap();
+        wx.open_table(TableDefinition::<&str, u32>::new(WARMED_TABLE))
+            .unwrap()
+            .insert("totals", 1)
+            .unwrap();
+        wx.commit().unwrap();
+        drop(db);
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        assert!(tier.has_warmed_table().unwrap());
+        assert_eq!(tier.warmed("totals").unwrap(), None);
+        assert_eq!(tier.get("totals", b"k").unwrap(), None);
+        assert_eq!(tier.entries("totals").unwrap(), 0);
+        tier.mark_warmed("totals", 1).unwrap();
+        assert_eq!(tier.warmed("totals").unwrap().map(|r| r.version), Some(1));
+    }
+
+    #[test]
+    fn an_unmarked_file_with_warmed_rows_is_recreated_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join(FILE_NAME)).unwrap();
+        let wx = db.begin_write().unwrap();
+        wx.open_table(WARMED)
+            .unwrap()
+            .insert("totals", (1, 42))
+            .unwrap();
+        wx.commit().unwrap();
+        drop(db);
+
+        let tier = RedbCacheTier::open(dir.path(), MIB).unwrap();
+        assert!(tier.has_warmed_table().unwrap());
+        assert_eq!(tier.warmed("totals").unwrap(), None);
     }
 }

@@ -408,6 +408,10 @@ pub trait CacheDiskTier: Send + Sync + 'static {
     /// Records that `namespace` completed a full warm under format `version`.
     fn mark_warmed(&self, namespace: &str, version: u32) -> Result<(), CacheError>;
 
+    /// Clears the warm record for `namespace` without touching its cached
+    /// entries or previous keys.
+    fn clear_warmed(&self, namespace: &str) -> Result<(), CacheError>;
+
     /// One-time adoption for a file that predates the `cache-warmed` table: for
     /// each `(namespace, version)` already populated at `version`, stamps it
     /// warmed and durably creates the table (even if empty) so adoption runs at
@@ -1707,6 +1711,11 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             lock(&self.warmed).insert(namespace.to_string(), WarmedRecord { version, warmed_at });
+            Ok(())
+        }
+
+        fn clear_warmed(&self, namespace: &str) -> Result<(), CacheError> {
+            lock(&self.warmed).remove(namespace);
             Ok(())
         }
 
