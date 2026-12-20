@@ -43,8 +43,10 @@ The serving tables of a rendered dolos.toml, in a fixed order.
 
 {{- define "dolos.config" -}}
 {{- if .Values.dolosToml -}}
+{{- include "dolos.checkVerbatimHealth" . -}}
 {{ .Values.dolosToml }}
 {{- else -}}
+{{- include "dolos.checkExtra" .Values.config.extra -}}
 {{- $network := include "dolos.network" . -}}
 compatibility = {{ required "config.compatibility is required when dolosToml is empty" .Values.config.compatibility | quote }}
 
@@ -76,6 +78,15 @@ listen_address = {{ printf "[::]:%d" (int $serve.port) | quote }}
 
 [logging]
 level = {{ .Values.config.logLevel | quote }}
+
+[health]
+max_lag_slots = {{ include "dolos.maxLagSlots" . }}
+{{- range $key, $value := .Values.config.health }}
+{{- if eq $key "max_lag_slots" }}
+{{- fail "config.health.max_lag_slots is set by probes.maxLagSlots" }}
+{{- end }}
+{{ $key }} = {{ include "dolos.tomlValue" $value }}
+{{- end }}
 {{- with .Values.config.extra }}
 
 {{ . | trim }}
@@ -99,7 +110,7 @@ since YAML and --set hand them over as floats) or a list of these.
 {{- else if kindIs "slice" . -}}
 [{{- range $i, $item := . -}}{{- if $i }}, {{ end -}}{{- include "dolos.tomlValue" $item -}}{{- end -}}]
 {{- else -}}
-{{- fail (printf "serve.*.settings: %v is not a string, boolean, number or list" .) -}}
+{{- fail (printf "TOML value %v is not a string, boolean, number or list" .) -}}
 {{- end -}}
 {{- end -}}
 
@@ -156,6 +167,71 @@ relative path resolves against the working directory, /var/data, as in Dolos.
 {{- end -}}
 {{- $storage := get $toml "storage" | default dict -}}
 {{- get $storage "path" | default "data" | toString -}}
+{{- end -}}
+
+{{/*
+Refuse keys in config.extra that the chart itself renders, naming the value
+to set instead. Only applies to a rendered dolos.toml.
+*/}}
+{{- define "dolos.checkExtra" -}}
+{{- if . -}}
+{{- $toml := fromToml . -}}
+{{- if hasKey $toml "Error" -}}
+{{- fail (printf "config.extra is not valid TOML: %s" (get $toml "Error")) -}}
+{{- end -}}
+{{- $owned := list
+  (dict "key" "compatibility" "label" "compatibility" "by" "config.compatibility")
+  (dict "key" "chain" "label" "[chain]" "by" "network")
+  (dict "key" "upstream" "label" "[upstream]" "by" "config.upstreamPeer")
+  (dict "key" "storage" "sub" "path" "label" "[storage] path" "by" "the chart (/var/data/<network>/db)")
+  (dict "key" "mempool" "label" "[mempool]" "by" "config.mempoolPersistent")
+  (dict "key" "serve" "label" "[serve]" "by" "serve.<api>.settings")
+  (dict "key" "logging" "label" "[logging]" "by" "config.logLevel")
+  (dict "key" "health" "label" "[health]" "by" "config.health (and probes.maxLagSlots for max_lag_slots)")
+-}}
+{{- range $rule := $owned -}}
+{{- if hasKey $toml $rule.key -}}
+{{- if hasKey $rule "sub" -}}
+{{- $table := get $toml $rule.key -}}
+{{- if and (kindIs "map" $table) (hasKey $table $rule.sub) -}}
+{{- fail (printf "config.extra: %s is set by %s" $rule.label $rule.by) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "config.extra: %s is set by %s" $rule.label $rule.by) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Refuse a verbatim dolosToml whose [health] max_lag_slots disagrees with the
+readiness probe's --max-lag-slots.
+*/}}
+{{- define "dolos.checkVerbatimHealth" -}}
+{{- $toml := fromToml .Values.dolosToml -}}
+{{- if hasKey $toml "Error" -}}
+{{- fail (printf "dolos.toml is not valid TOML: %s" (get $toml "Error")) -}}
+{{- end -}}
+{{- if hasKey $toml "health" -}}
+{{- $health := get $toml "health" -}}
+{{- if and (kindIs "map" $health) (hasKey $health "max_lag_slots") -}}
+{{- $tomlLag := get $health "max_lag_slots" -}}
+{{- $probeLag := include "dolos.maxLagSlots" . -}}
+{{- if ne (toString $tomlLag) $probeLag -}}
+{{- fail (printf "dolosToml sets [health] max_lag_slots = %v, which differs from probes.maxLagSlots (%s); set them equal or omit max_lag_slots from dolosToml" $tomlLag $probeLag) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Refuse values removed in 0.2.0, naming their replacements.
+*/}}
+{{- define "dolos.checkRemoved" -}}
+{{- if hasKey .Values "services" -}}
+{{- fail "services.<api> is now serve.<api>.service, and services.type / services.annotations are now service.type / service.annotations" -}}
+{{- end -}}
 {{- end -}}
 
 {{/*

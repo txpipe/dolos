@@ -93,6 +93,11 @@ each check.
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | |
 | `replicas` | `1` | each replica is an independent node with its own volume, restore and sync |
+| `podManagementPolicy` | `Parallel` | StatefulSet pod management policy (`Parallel` or `OrderedReady`) |
+| `updateStrategy` | `RollingUpdate`, `partition: 0` | StatefulSet `updateStrategy`; `rollingUpdate` is omitted when `type` is `OnDelete` |
+| `podDisruptionBudget.enabled` | `false` | create a `policy/v1` PodDisruptionBudget selecting this release's pods |
+| `podDisruptionBudget.maxUnavailable` | `1` | max unavailable pods or percentage; set to `null` when using `minAvailable` |
+| `podDisruptionBudget.minAvailable` | `null` | min available pods or percentage; cannot be set together with `maxUnavailable` |
 | `terminationGracePeriodSeconds` | `180` | time for the daemon to flush its stores on shutdown |
 
 ### Configuration
@@ -102,14 +107,15 @@ give the whole file, or let the chart render it.
 
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` value is ignored. Its `storage.path` must sit under `/var/data/<network>` and its listen addresses must match `serve.*.port` |
+| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` value is ignored. Its `storage.path` must sit under `/var/data/<network>`, its listen addresses must match `serve.*.port`, and a `[health] max_lag_slots` that differs from `probes.maxLagSlots` is refused |
 | `config.compatibility` | `""` | **required** when `dolosToml` is empty: the configuration contract the image accepts, e.g. `v2-beta.1` (`dolos --version` prints it) |
 | `config.upstreamPeer` | `""` | `host:port` of the upstream node; empty follows the network's default peer |
 | `config.mempoolPersistent` | `true` | |
 | `config.logLevel` | `info` | |
-| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, `[health]`, …). A `[health] max_lag_slots` here does not reach the readiness probe, whose `--max-lag-slots` flag wins: set `probes.maxLagSlots` instead |
+| `config.health` | `{}` | extra keys of the rendered `[health]` table (e.g. `max_stall_seconds`, `max_tip_age_seconds`). `max_lag_slots` is set by `probes.maxLagSlots` and refused here |
+| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, …). Keys and tables the chart renders (`compatibility`, `[chain]`, `[upstream]`, `[storage] path`, `[mempool]`, `[serve]`, `[logging]`, `[health]`) are refused |
 
-A rendered file sets `storage.path = "/var/data/<network>/db"` and one
+A rendered file sets `storage.path = "/var/data/<network>/db"`, `[health] max_lag_slots` from `probes.maxLagSlots`, and one
 `[serve.<api>]` table per enabled API, listening on `[::]:<port>`.
 
 ### APIs and Services
@@ -119,15 +125,21 @@ A rendered file sets `storage.path = "/var/data/<network>/db"` and one
 | `serve.<api>.enabled` | `true` | serve the API: its `[serve.<api>]` table (in a rendered file) and its container port. `<api>` is `minibf`, `minikupo`, `grpc` or `trp` |
 | `serve.<api>.port` | 3000, 1442, 50051, 8000 | |
 | `serve.<api>.settings` | `{}` | extra keys of the API's table, e.g. `token_registry_url` or `max_scan_items` for MiniBF |
-| `services.<api>.enabled` | `true` | create a Service for a served API |
-| `services.type` | `ClusterIP` | |
-| `services.annotations` | `{}` | on every Service |
-| `readyLabel.key` | `""` | when set, every Service also selects pods carrying `key: value` |
+| `serve.<api>.service.enabled` | `true` | create a `<fullname>-<api>` Service for a served API |
+| `serve.<api>.service.type` | `""` | overrides `service.type` for this API when set |
+| `serve.<api>.service.annotations` | `{}` | merged over `service.annotations` for this API (these win) |
+| `service.type` | `ClusterIP` | default type for per-API Services |
+| `service.annotations` | `{}` | default annotations for per-API Services |
+| `readyLabel.key` | `""` | when set, every per-API Service also selects pods carrying `key: value` |
 | `readyLabel.value` | `"true"` | |
 
-Each Service is `<fullname>-<api>`, selects this release's pods, and exposes
-the API's port. The StatefulSet's `serviceName` is `<fullname>`; the chart
-does not create that governing Service.
+The chart renders a headless governing Service named `<fullname>`
+(`clusterIP: None`, `publishNotReadyAddresses: true`) matching the
+StatefulSet's `serviceName`, selecting only the release's selector labels (no
+`readyLabel`) and exposing every served API's port, so
+`<fullname>-<n>.<fullname>.<namespace>.svc` resolves. Each enabled API with
+`serve.<api>.service.enabled` also gets `<fullname>-<api>`. The removed
+`services.*` keys are refused with a message naming their replacements.
 
 ### Restore and cache
 
@@ -142,13 +154,13 @@ does not create that governing Service.
 
 Registry credentials, when a source needs them, go in as environment
 (`DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD` or `DOLOS_STELAE_TOKEN`) through
-`extraEnv` or `envFrom`, from a Secret you manage.
+`bootstrapEnv` or `bootstrapEnvFrom`, from a Secret you manage.
 
 ### Probes
 
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `probes.maxLagSlots` | `null` | readiness lag bound in slots; `null` is 300 on mainnet, 600 elsewhere |
+| `probes.maxLagSlots` | `null` | readiness lag bound in slots, applied to both `--max-lag-slots` and `[health] max_lag_slots`; `null` is 300 on mainnet, 600 elsewhere |
 | `probes.checkPorts` | `false` | readiness also connects to each serving port; keep `probes.readiness.timeoutSeconds` above 2 s per listener |
 | `probes.startup` | 10 s period, 5 s timeout, 90 failures | any of `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`, `successThreshold` |
 | `probes.readiness` | 10 s period, 5 s timeout, 3 failures | |
@@ -163,7 +175,9 @@ Registry credentials, when a source needs them, go in as environment
 | `resources` | `{}` | the daemon's container |
 | `bootstrapResources` | `{}` | the init container: restore and cache warm |
 | `extraEnv` | `[]` | environment for both containers, as a Kubernetes env list |
-| `envFrom` | `[]` | |
+| `envFrom` | `[]` | `envFrom` for both containers |
+| `bootstrapEnv` | `[]` | environment for the `bootstrap` init container only, appended after `extraEnv` (e.g. `DOLOS_STELAE_*`) |
+| `bootstrapEnvFrom` | `[]` | `envFrom` for the `bootstrap` init container only, appended after `envFrom` |
 | `podLabels` | `{}` | |
 | `podAnnotations` | `{}` | |
 | `nodeSelector` | `{}` | |
@@ -203,7 +217,7 @@ at the releases' pods:
 
 The chart never adds the ready label to a pod. With `readyLabel.key` set, the
 chart's own Services select on it too, so each release's Services follow the
-same admission; disable them with `services.<api>.enabled: false` if the
+same admission; disable them with `serve.<api>.service.enabled: false` if the
 shared Services are all you need.
 
 ## Upgrades

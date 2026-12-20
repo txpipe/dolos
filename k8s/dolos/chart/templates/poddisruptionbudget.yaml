@@ -1,0 +1,26 @@
+{{- if .Values.podDisruptionBudget.enabled -}}
+{{- $hasMax := not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable) -}}
+{{- $hasMin := not (kindIs "invalid" .Values.podDisruptionBudget.minAvailable) -}}
+{{- if and $hasMax $hasMin -}}
+{{- fail "podDisruptionBudget: maxUnavailable and minAvailable cannot both be set; set one to null" -}}
+{{- end -}}
+{{- if and (not $hasMax) (not $hasMin) -}}
+{{- fail "podDisruptionBudget: one of maxUnavailable or minAvailable is required when enabled" -}}
+{{- end -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "dolos.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dolos.labels" . | nindent 4 }}
+spec:
+  {{- if $hasMax }}
+  maxUnavailable: {{ if kindIs "string" .Values.podDisruptionBudget.maxUnavailable }}{{ .Values.podDisruptionBudget.maxUnavailable | quote }}{{ else }}{{ int .Values.podDisruptionBudget.maxUnavailable }}{{ end }}
+  {{- else }}
+  minAvailable: {{ if kindIs "string" .Values.podDisruptionBudget.minAvailable }}{{ .Values.podDisruptionBudget.minAvailable | quote }}{{ else }}{{ int .Values.podDisruptionBudget.minAvailable }}{{ end }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "dolos.selectorLabels" . | nindent 6 }}
+{{- end -}}

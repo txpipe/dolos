@@ -1,3 +1,4 @@
+{{- include "dolos.checkRemoved" . -}}
 {{- $network := include "dolos.network" . -}}
 {{- if not (regexMatch "^[a-z0-9][a-z0-9-]*$" $network) -}}
 {{- fail (printf "network must be lowercase letters, digits and dashes, got %q" $network) -}}
@@ -17,7 +18,15 @@ metadata:
     {{- include "dolos.labels" . | nindent 4 }}
 spec:
   replicas: {{ int .Values.replicas }}
-  podManagementPolicy: Parallel
+  podManagementPolicy: {{ .Values.podManagementPolicy }}
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    type: {{ .type }}
+    {{- if and (eq .type "RollingUpdate") .rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml .rollingUpdate | nindent 6 }}
+    {{- end }}
+  {{- end }}
   revisionHistoryLimit: 2
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
@@ -112,11 +121,13 @@ spec:
               {{- end }}
               dolos -c "$CONFIG" sync status || true
           workingDir: /var/data
-          {{- with .Values.extraEnv }}
+          {{- $initEnv := concat (.Values.extraEnv | default list) (.Values.bootstrapEnv | default list) }}
+          {{- with $initEnv }}
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.envFrom }}
+          {{- $initEnvFrom := concat (.Values.envFrom | default list) (.Values.bootstrapEnvFrom | default list) }}
+          {{- with $initEnvFrom }}
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}

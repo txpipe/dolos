@@ -101,25 +101,201 @@ helm template t "$CHART" --values "$VALUES" --set image.digest= --set image.tag=
 grep -Fxq '          image: ghcr.io/txpipe/dolos:v2.0.0' "$OUT/tag.yaml" || fail "tag-only image"
 grep -Fq 'image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:' "$OUT/example.yaml" || fail "tag and digest image"
 
-# Defaults: the official stele root, the 600-slot bound off mainnet, all four
-# Services, no service-account token, no ready label in any selector.
+# Defaults: the official stele root, the 600-slot bound off mainnet, the
+# headless Service plus all four API Services, no service-account token, no
+# ready label in any selector, no PDB.
 helm template t "$CHART" --values "$VALUES" >"$OUT/default.yaml"
 grep -Fq "bootstrap stelae --continue --point 'latest'" "$OUT/default.yaml" || fail "default restore line"
 grep -Fq -- '--source' "$OUT/default.yaml" && fail "default restore names a source"
 grep -A1 -F -- '- "--max-lag-slots"' "$OUT/default.yaml" | grep -Fq '"600"' || fail "lag bound off mainnet"
 grep -A1 -F -- '- "--max-lag-slots"' "$OUT/example.yaml" | grep -Fq '"300"' || fail "lag bound on mainnet"
-test "$(grep -c '^kind: Service$' "$OUT/default.yaml")" = 4 || fail "expected four Services"
+config_of "$OUT/default.yaml" | grep -A1 -Fx '[health]' | grep -Fxq 'max_lag_slots = 600' || fail "rendered [health] max_lag_slots off mainnet"
+config_of "$OUT/example.yaml" | grep -A1 -Fx '[health]' | grep -Fxq 'max_lag_slots = 300' || fail "rendered [health] max_lag_slots on mainnet"
+test "$(grep -c '^kind: Service$' "$OUT/default.yaml")" = 5 || fail "expected five Services (headless + four APIs)"
+grep -Fxq 'kind: PodDisruptionBudget' "$OUT/default.yaml" && fail "default render carries a PDB"
 grep -Fxq '      automountServiceAccountToken: false' "$OUT/default.yaml" || fail "service-account token"
 grep -Fxq '  podManagementPolicy: Parallel' "$OUT/default.yaml" || fail "pod management policy"
+grep -Fxq '  updateStrategy:' "$OUT/default.yaml" || fail "default updateStrategy"
+grep -Fxq '    type: RollingUpdate' "$OUT/default.yaml" || fail "default updateStrategy type"
+grep -Fxq '      partition: 0' "$OUT/default.yaml" || fail "default updateStrategy partition"
 grep -Fq '|| echo "warm of' "$OUT/default.yaml" && fail "default render carries an eachStart warm"
 
-# A disabled API has no table, port or Service; a disabled Service keeps the API.
-helm template t "$CHART" --values "$VALUES" --set serve.trp.enabled=false --set services.grpc.enabled=false >"$OUT/some.yaml"
+# Headless governing Service matches the StatefulSet's serviceName and carries
+# clusterIP: None and publishNotReadyAddresses: true with no readyLabel.
+sts_svc=$(awk '/^kind: StatefulSet$/{s=1} s && /^  serviceName: /{print $2; exit}' "$OUT/default.yaml")
+test "$sts_svc" = "t" || fail "unexpected StatefulSet serviceName: $sts_svc"
+awk -v expected="$sts_svc" '
+    /^---/ { in_h=0; name=""; headless=0; pub=0 }
+    /^kind: Service$/ { in_h=1; next }
+    in_h && /^  name: / { name=$2 }
+    in_h && /^  clusterIP: None$/ { headless=1 }
+    in_h && /^  publishNotReadyAddresses: true$/ { pub=1 }
+    in_h && name == expected && headless && pub { found=1 }
+    END { exit (found ? 0 : 1) }
+' "$OUT/default.yaml" || fail "headless Service does not match StatefulSet serviceName $sts_svc"
+
+# A disabled API has no table, port or Service; a disabled Service keeps the API
+# and its port on the headless Service.
+helm template t "$CHART" --values "$VALUES" --set serve.trp.enabled=false --set serve.grpc.service.enabled=false >"$OUT/some.yaml"
 config_of "$OUT/some.yaml" | grep -Fq '[serve.trp]' && fail "disabled API rendered its table"
 grep -Fq 'containerPort: 8000' "$OUT/some.yaml" && fail "disabled API kept its port"
 grep -Fq 'name: t-grpc' "$OUT/some.yaml" && fail "disabled Service rendered"
 config_of "$OUT/some.yaml" | grep -Fq '[serve.grpc]' || fail "disabled Service dropped its API"
-test "$(grep -c '^kind: Service$' "$OUT/some.yaml")" = 2 || fail "expected two Services"
+test "$(grep -c '^kind: Service$' "$OUT/some.yaml")" = 3 || fail "expected three Services (headless + minibf + minikupo)"
+headless_ports=$(awk '
+    /^---/ { if (in_h && headless) exit; in_h=0; headless=0; in_p=0; next }
+    /^kind: Service$/ { in_h=1; next }
+    in_h && /^  clusterIP: None$/ { headless=1 }
+    in_h && headless && /^  ports:/ { in_p=1; next }
+    in_p && /^    - name: / { print $3 }
+' "$OUT/some.yaml" | tr '\n' ' ')
+test "$headless_ports" = "grpc minibf minikupo " || fail "unexpected headless ports: $headless_ports"
+
+# Per-API service overrides and annotation merging do not leak across Services.
+cat >"$OUT/services-override.yaml" <<'EOF'
+service:
+  type: ClusterIP
+  annotations:
+    shared: "base"
+    override-me: "default"
+serve:
+  grpc:
+    service:
+      type: LoadBalancer
+      annotations:
+        override-me: "grpc"
+        grpc-only: "yes"
+EOF
+helm template t "$CHART" --values "$VALUES" --values "$OUT/services-override.yaml" >"$OUT/svc-override.yaml"
+svc_field() {
+    awk -v target="$1" -v key="$2" '
+        /^---/ { in_s=0; name="" }
+        /^kind: Service$/ { in_s=1; next }
+        in_s && /^  name: / { name=$2 }
+        in_s && name == target && index($0, key) { print; exit }
+    ' "$OUT/svc-override.yaml"
+}
+svc_field "t-grpc" "  type: " | grep -Fxq '  type: LoadBalancer' || fail "per-API service type override"
+svc_field "t-minibf" "  type: " | grep -Fxq '  type: ClusterIP' || fail "default service type leaked"
+svc_field "t-grpc" "    shared: " | grep -Fxq '    shared: base' || fail "shared annotation missing on grpc"
+svc_field "t-grpc" "    override-me: " | grep -Fxq '    override-me: grpc' || fail "per-API annotation did not win on grpc"
+svc_field "t-grpc" "    grpc-only: " | grep -Fxq '    grpc-only: "yes"' || fail "per-API annotation missing on grpc"
+svc_field "t-minibf" "    override-me: " | grep -Fxq '    override-me: default' || fail "grpc annotation leaked into minibf"
+test -z "$(svc_field "t-minibf" "    grpc-only: ")" || fail "grpc-only annotation leaked into minibf"
+test -z "$(svc_field "t" "    shared: ")" || fail "service.annotations leaked onto headless Service"
+
+# Removed services.* keys are refused with a message naming their replacements.
+refuses "services.<api> is now serve.<api>.service, and services.type / services.annotations are now service.type / service.annotations" \
+    --set services.grpc.enabled=false
+refuses "services.<api> is now serve.<api>.service, and services.type / services.annotations are now service.type / service.annotations" \
+    --set services.type=NodePort
+
+# R7: colliding keys in config.extra are refused, naming what sets them;
+# non-colliding tables ([storage.cache], [history]) still render.
+refuses "config.compatibility" --set-string 'config.extra=compatibility = "v2-beta.1"'
+refuses "network" --set-string 'config.extra=[chain]
+network = "preview"'
+refuses "config.upstreamPeer" --set-string 'config.extra=[upstream]
+peer_address = "127.0.0.1:3001"'
+refuses "the chart (/var/data/<network>/db)" --set-string 'config.extra=[storage]
+path = "/tmp/db"'
+refuses "config.mempoolPersistent" --set-string 'config.extra=[mempool]
+persistent = false'
+refuses "serve.<api>.settings" --set-string 'config.extra=[serve]
+foo = 1'
+refuses "serve.<api>.settings" --set-string 'config.extra=[serve.minibf]
+listen_address = "[::]:3000"'
+refuses "config.logLevel" --set-string 'config.extra=[logging]
+level = "debug"'
+refuses "config.health" --set-string 'config.extra=[health]
+max_stall_seconds = 900'
+refuses "not valid TOML" --set-string 'config.extra=[history'
+cat >"$OUT/extra-ok.yaml" <<'EOF'
+config:
+  extra: |
+    [storage.cache]
+    disk_mb = 256
+    [history]
+    mode = "full"
+EOF
+helm template t "$CHART" --values "$VALUES" --values "$OUT/extra-ok.yaml" >"$OUT/extra-ok.out" || fail "allowed config.extra failed"
+config_of "$OUT/extra-ok.out" | grep -Fxq '[storage.cache]' || fail "[storage.cache] in config.extra dropped"
+config_of "$OUT/extra-ok.out" | grep -Fxq '[history]' || fail "[history] in config.extra dropped"
+# Verbatim dolosToml ignores config.extra completely.
+helm template t "$CHART" --values "$VALUES" \
+    --set-string 'config.extra=[chain]
+network = "mainnet"' \
+    --set-string 'dolosToml=compatibility = "v2-beta.1"' >"$OUT/verbatim-ignores-extra.yaml" ||
+    fail "verbatim dolosToml should ignore config.extra"
+
+# R8: probes.maxLagSlots drives both the probe and [health] max_lag_slots;
+# config.health renders extra keys and refuses max_lag_slots; verbatim
+# dolosToml refuses a differing [health] max_lag_slots.
+helm template t "$CHART" --values "$VALUES" --set probes.maxLagSlots=42 --set config.health.max_stall_seconds=900 >"$OUT/lag42.yaml"
+grep -A1 -F -- '- "--max-lag-slots"' "$OUT/lag42.yaml" | grep -Fq '"42"' || fail "probe lag bound 42"
+config_of "$OUT/lag42.yaml" | grep -A2 -Fx '[health]' | grep -Fxq 'max_lag_slots = 42' || fail "rendered [health] max_lag_slots 42"
+config_of "$OUT/lag42.yaml" | grep -A2 -Fx '[health]' | grep -Fxq 'max_stall_seconds = 900' || fail "rendered [health] max_stall_seconds"
+refuses "probes.maxLagSlots" --set config.health.max_lag_slots=100
+refuses "100" --set-string 'dolosToml=[health]
+max_lag_slots = 100'
+refuses "600" --set-string 'dolosToml=[health]
+max_lag_slots = 100'
+helm template t "$CHART" --values "$VALUES" --set-string 'dolosToml=[health]
+max_lag_slots = 600' >"$OUT/verbatim-health-ok.yaml" || fail "matching verbatim [health] max_lag_slots refused"
+helm template t "$CHART" --values "$VALUES" --set probes.maxLagSlots=42 --set-string 'dolosToml=[health]
+max_lag_slots = 42' >"$OUT/verbatim-health-42.yaml" || fail "matching verbatim [health] max_lag_slots=42 refused"
+
+# R9: bootstrapEnv / bootstrapEnvFrom appear on the init container only, after
+# extraEnv / envFrom.
+cat >"$OUT/env.yaml" <<'EOF'
+extraEnv:
+  - name: SHARED_VAR
+    value: "both"
+envFrom:
+  - configMapRef:
+      name: shared-cm
+bootstrapEnv:
+  - name: DOLOS_STELAE_TOKEN
+    value: "init-only"
+bootstrapEnvFrom:
+  - secretRef:
+      name: registry-creds
+EOF
+helm template t "$CHART" --values "$VALUES" --values "$OUT/env.yaml" >"$OUT/env.out"
+init_section=$(awk '/^        - name: bootstrap$/{s=1} /^      containers:/{s=0} s' "$OUT/env.out")
+main_section=$(awk '/^        - name: dolos$/{s=1} /^      volumes:/{s=0} s' "$OUT/env.out")
+printf '%s\n' "$init_section" | grep -Fq 'SHARED_VAR' || fail "SHARED_VAR missing on init container"
+printf '%s\n' "$init_section" | grep -Fq 'DOLOS_STELAE_TOKEN' || fail "DOLOS_STELAE_TOKEN missing on init container"
+printf '%s\n' "$init_section" | grep -Fq 'shared-cm' || fail "shared-cm missing on init container"
+printf '%s\n' "$init_section" | grep -Fq 'registry-creds' || fail "registry-creds missing on init container"
+shared_line=$(printf '%s\n' "$init_section" | grep -n 'SHARED_VAR' | cut -d: -f1)
+boot_line=$(printf '%s\n' "$init_section" | grep -n 'DOLOS_STELAE_TOKEN' | cut -d: -f1)
+test "$shared_line" -lt "$boot_line" || fail "bootstrapEnv must come after extraEnv"
+printf '%s\n' "$main_section" | grep -Fq 'SHARED_VAR' || fail "SHARED_VAR missing on dolos container"
+printf '%s\n' "$main_section" | grep -Fq 'shared-cm' || fail "shared-cm missing on dolos container"
+printf '%s\n' "$main_section" | grep -Fq 'DOLOS_STELAE_TOKEN' && fail "bootstrapEnv leaked onto dolos container"
+printf '%s\n' "$main_section" | grep -Fq 'registry-creds' && fail "bootstrapEnvFrom leaked onto dolos container"
+
+# R13: rollout controls (podManagementPolicy, updateStrategy, PodDisruptionBudget).
+helm template t "$CHART" --values "$VALUES" \
+    --set podManagementPolicy=OrderedReady \
+    --set updateStrategy.rollingUpdate.partition=1 >"$OUT/rollout.yaml"
+grep -Fxq '  podManagementPolicy: OrderedReady' "$OUT/rollout.yaml" || fail "podManagementPolicy override"
+grep -Fxq '      partition: 1' "$OUT/rollout.yaml" || fail "updateStrategy partition override"
+helm template t "$CHART" --values "$VALUES" --set updateStrategy.type=OnDelete >"$OUT/ondelete.yaml"
+grep -Fxq '    type: OnDelete' "$OUT/ondelete.yaml" || fail "updateStrategy OnDelete"
+grep -Fq 'rollingUpdate:' "$OUT/ondelete.yaml" && fail "OnDelete should omit rollingUpdate"
+helm template t "$CHART" --values "$VALUES" --set podDisruptionBudget.enabled=true >"$OUT/pdb-max.yaml"
+grep -Fxq 'apiVersion: policy/v1' "$OUT/pdb-max.yaml" || fail "PDB apiVersion"
+grep -Fxq 'kind: PodDisruptionBudget' "$OUT/pdb-max.yaml" || fail "PDB kind"
+grep -Fxq '  maxUnavailable: 1' "$OUT/pdb-max.yaml" || fail "PDB maxUnavailable"
+helm template t "$CHART" --values "$VALUES" \
+    --set podDisruptionBudget.enabled=true \
+    --set podDisruptionBudget.maxUnavailable=null \
+    --set podDisruptionBudget.minAvailable=1 >"$OUT/pdb-min.yaml"
+grep -Fxq '  minAvailable: 1' "$OUT/pdb-min.yaml" || fail "PDB minAvailable"
+refuses "cannot both be set" --set podDisruptionBudget.enabled=true --set podDisruptionBudget.minAvailable=1
+refuses "one of maxUnavailable or minAvailable is required" --set podDisruptionBudget.enabled=true --set podDisruptionBudget.maxUnavailable=null
 
 # The ready label, with its value, joins every Service's selector, and is on
 # no pod and in no StatefulSet selector.

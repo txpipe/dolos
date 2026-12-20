@@ -26,6 +26,41 @@
     },
     "imagePullSecrets": { "type": "array" },
     "replicas": { "type": "integer", "minimum": 0 },
+    "podManagementPolicy": { "enum": ["Parallel", "OrderedReady"] },
+    "updateStrategy": {
+      "type": "object",
+      "properties": {
+        "type": { "enum": ["RollingUpdate", "OnDelete"] },
+        "rollingUpdate": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "properties": {
+                "partition": { "type": "integer", "minimum": 0 },
+                "maxUnavailable": {
+                  "oneOf": [
+                    { "type": "integer", "minimum": 1 },
+                    { "type": "string" }
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "maxUnavailable": { "$ref": "#/$defs/pdbBound" },
+        "minAvailable": { "$ref": "#/$defs/pdbBound" }
+      },
+      "additionalProperties": false
+    },
     "dolosToml": { "type": "string" },
     "config": {
       "type": "object",
@@ -34,6 +69,7 @@
         "upstreamPeer": { "type": "string" },
         "mempoolPersistent": { "type": "boolean" },
         "logLevel": { "enum": ["trace", "debug", "info", "warn", "error"] },
+        "health": { "type": "object" },
         "extra": { "type": "string" }
       },
       "additionalProperties": false
@@ -48,17 +84,19 @@
       },
       "additionalProperties": false
     },
-    "services": {
+    "service": {
       "type": "object",
       "properties": {
         "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
-        "annotations": { "type": "object" },
-        "minibf": { "$ref": "#/$defs/service" },
-        "minikupo": { "$ref": "#/$defs/service" },
-        "grpc": { "$ref": "#/$defs/service" },
-        "trp": { "$ref": "#/$defs/service" }
+        "annotations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
       },
       "additionalProperties": false
+    },
+    "services": {
+      "description": "removed in 0.2.0"
     },
     "readyLabel": {
       "type": "object",
@@ -123,6 +161,8 @@
     "bootstrapResources": { "type": "object" },
     "extraEnv": { "type": "array" },
     "envFrom": { "type": "array" },
+    "bootstrapEnv": { "type": "array" },
+    "bootstrapEnvFrom": { "type": "array" },
     "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
     "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
     "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -140,14 +180,29 @@
         "settings": {
           "type": "object",
           "not": { "required": ["listen_address"] }
+        },
+        "service": { "$ref": "#/$defs/apiService" }
+      },
+      "additionalProperties": false
+    },
+    "apiService": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "type": { "enum": ["", "ClusterIP", "NodePort", "LoadBalancer"] },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
         }
       },
       "additionalProperties": false
     },
-    "service": {
-      "type": "object",
-      "properties": { "enabled": { "type": "boolean" } },
-      "additionalProperties": false
+    "pdbBound": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "integer", "minimum": 0 },
+        { "type": "string", "pattern": "^(100|[1-9]?[0-9])%$" }
+      ]
     },
     "probe": {
       "type": "object",
