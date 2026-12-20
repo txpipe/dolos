@@ -39,31 +39,31 @@ impl From<RedbWalError> for WalError {
 
 impl From<::redb::DatabaseError> for RedbWalError {
     fn from(value: ::redb::DatabaseError) -> Self {
-        Self(WalError::internal(Box::new(::redb::Error::from(value))))
+        Self::from(::redb::Error::from(value))
     }
 }
 
 impl From<::redb::TableError> for RedbWalError {
     fn from(value: ::redb::TableError) -> Self {
-        Self(WalError::internal(Box::new(::redb::Error::from(value))))
+        Self::from(::redb::Error::from(value))
     }
 }
 
 impl From<::redb::CommitError> for RedbWalError {
     fn from(value: ::redb::CommitError) -> Self {
-        Self(WalError::internal(Box::new(::redb::Error::from(value))))
+        Self::from(::redb::Error::from(value))
     }
 }
 
 impl From<::redb::StorageError> for RedbWalError {
     fn from(value: ::redb::StorageError) -> Self {
-        Self(WalError::internal(Box::new(::redb::Error::from(value))))
+        Self::from(::redb::Error::from(value))
     }
 }
 
 impl From<::redb::TransactionError> for RedbWalError {
     fn from(value: ::redb::TransactionError) -> Self {
-        Self(WalError::internal(Box::new(::redb::Error::from(value))))
+        Self::from(::redb::Error::from(value))
     }
 }
 

@@ -130,12 +130,12 @@ pub fn run(sh: &Shell, args: &BootstrapArgs) -> Result<()> {
 
     let verbose_flag: &[&str] = if args.verbose { &["--verbose"] } else { &[] };
     // A seeded instance resumes the replay from the seed's position; otherwise
-    // `--force` replaces any data the instance already holds.
-    let data_flag: &[&str] = match (seeded, args.force) {
-        (true, _) => &["--continue"],
-        (false, true) => &["--force"],
-        (false, false) => &[],
-    };
+    // `--force` clears existing instance data before replaying from scratch.
+    if !seeded && args.force && data_dir.exists() {
+        std::fs::remove_dir_all(&data_dir)
+            .with_context(|| format!("clearing existing instance data: {}", data_dir.display()))?;
+    }
+    let data_flag: &[&str] = if seeded { &["--continue"] } else { &[] };
     let stop_epoch = args.stop_epoch.to_string();
 
     cmd!(

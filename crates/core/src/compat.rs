@@ -3,12 +3,12 @@
 
 use std::{fmt::Display, path::PathBuf};
 
-use crate::config::{Compatibility, MIGRATION_GUIDE_URL};
+use crate::config::MIGRATION_GUIDE_URL;
 
 /// The `compatibility` values a configuration may declare, the current one
 /// first. A persistent store records the current one when it is created, and
 /// this release opens only stores that record one of them.
-pub const SUPPORTED_CONTRACTS: &[&str] = &["v2-beta.1"];
+pub const SUPPORTED_CONTRACTS: &[&str] = &["v2-beta.6", "v2-beta.1"];
 
 /// The newest internal format this binary writes; it reads every format up
 /// to it. A store records the format it was created in beside its identity.
@@ -36,6 +36,15 @@ pub struct IncompatibleStore {
     pub found_format: Option<u32>,
 }
 
+/// The identifiers this release opens, formatted for a diagnostic.
+fn supported_identities() -> String {
+    SUPPORTED_CONTRACTS
+        .iter()
+        .map(|contract| format!("`{contract}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl Display for IncompatibleStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "the {} store at {} ", self.store, self.path.display())?;
@@ -55,11 +64,11 @@ impl Display for IncompatibleStore {
 
         write!(
             f,
-            "; this dolos opens stores that record `{}`. Restore it from a snapshot (`dolos \
-             bootstrap stelae --force`), replay a Cardano node database over it (`dolos \
-             bootstrap immutabledb --source <db> --force`), or clear it and sync from genesis \
-             (`dolos data reset --yes`, then `dolos daemon`); see {MIGRATION_GUIDE_URL}",
-            Compatibility::current()
+            "; this dolos opens stores that record {}. Clear the stores (`dolos data reset \
+             --yes`), then restore from a snapshot (`dolos bootstrap` with `[bootstrap.stelae]`), \
+             replay a Cardano node database (`dolos bootstrap immutabledb --source <db>`), or \
+             sync from genesis (`dolos daemon`); see {MIGRATION_GUIDE_URL}",
+            supported_identities()
         )
     }
 }
@@ -69,6 +78,7 @@ impl std::error::Error for IncompatibleStore {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Compatibility;
 
     #[test]
     fn the_refusal_names_what_it_found_and_the_remedy() {
@@ -82,14 +92,19 @@ mod tests {
             .to_string();
 
             assert!(message.contains("data/state"), "{message}");
-            assert!(message.contains(SUPPORTED_CONTRACTS[0]), "{message}");
+            for contract in SUPPORTED_CONTRACTS {
+                assert!(message.contains(&format!("`{contract}`")), "{message}");
+            }
             for remedy in [
-                "dolos bootstrap stelae --force",
-                "dolos bootstrap immutabledb --source <db> --force",
                 "dolos data reset --yes",
+                "dolos bootstrap",
+                "[bootstrap.stelae]",
+                "dolos bootstrap immutabledb --source <db>",
             ] {
                 assert!(message.contains(remedy), "{message}");
             }
+            assert!(!message.contains("bootstrap stelae"), "{message}");
+            assert!(!message.contains("--force"), "{message}");
             assert!(message.contains(MIGRATION_GUIDE_URL), "{message}");
 
             match found {
@@ -125,21 +140,22 @@ mod tests {
 
         for message in [missing, newer] {
             assert!(message.contains("data/archive"), "{message}");
-            assert!(
-                message.contains(&format!("`{}`", SUPPORTED_CONTRACTS[0])),
-                "{message}"
-            );
-            assert!(
-                message.contains("dolos bootstrap stelae --force"),
-                "{message}"
-            );
+            for contract in SUPPORTED_CONTRACTS {
+                assert!(message.contains(&format!("`{contract}`")), "{message}");
+            }
+            assert!(message.contains("dolos data reset --yes"), "{message}");
+            assert!(message.contains("dolos bootstrap"), "{message}");
             assert!(message.contains(MIGRATION_GUIDE_URL), "{message}");
         }
     }
 
     #[test]
     fn only_the_supported_contracts_are_read() {
-        assert!(reads_store_identity(Compatibility::current().as_str()));
+        assert_eq!(Compatibility::current().as_str(), "v2-beta.6");
+        assert!(reads_store_identity("v2-beta.6"));
+        assert!(reads_store_identity("v2-beta.1"));
+        assert!(!reads_store_identity("v2-alpha.2"));
+        assert!(!reads_store_identity("v2-beta.2"));
         assert!(!reads_store_identity("v1"));
         assert!(!reads_store_identity(""));
     }

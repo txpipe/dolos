@@ -14,21 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use dolos_cardano::networks;
-use dolos_core::{config::GenesisConfig, StateStore as _};
+use dolos_core::config::{GenesisConfig, StelaeBootstrapConfig};
 use dolos_snapshot::node::OFFICIAL_REGISTRY_PASSWORD;
 use node::Node;
-
-/// The state cursor, which a cleared node no longer has.
-fn cursor(node: &Node) -> Option<dolos_core::ChainPoint> {
-    let stores =
-        dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&node.config).unwrap();
-
-    let cursor = stores.state.read_cursor().unwrap();
-
-    drop(stores);
-
-    cursor
-}
 
 /// Puts `node` on a custom network of a magic no known network has, so
 /// nothing is defaulted from the catalog.
@@ -83,22 +71,17 @@ fn init_reports_a_moved_section_rather_than_an_unreadable_setup() {
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
 }
 
-/// `bootstrap --force mithril` on a network with no catalog entry and no
-/// `--aggregator` is refused before `--force` clears the node.
+/// `bootstrap mithril` on a network with no catalog entry and no
+/// `--aggregator` is refused before any store directory is created.
 #[test]
-fn force_does_not_clear_before_the_mithril_inputs_resolve() {
+fn mithril_refuses_missing_inputs_before_creating_storage() {
     let node = Node::new();
-    node.sync();
-
-    let before = cursor(&node);
-    assert!(before.is_some(), "no cursor");
-
     set_custom_magic(&node);
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dolos"))
         .arg("--config")
         .arg(node.config_path())
-        .args(["bootstrap", "--force", "mithril"])
+        .args(["bootstrap", "mithril"])
         .env_remove("DOLOS_MITHRIL_AGGREGATOR")
         .env_remove("DOLOS_MITHRIL_GENESIS_VKEY")
         .stdin(std::process::Stdio::null())
@@ -109,12 +92,7 @@ fn force_does_not_clear_before_the_mithril_inputs_resolve() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--aggregator"), "{stderr}");
-
-    assert_eq!(
-        cursor(&node),
-        before,
-        "--force cleared the node before its Mithril inputs resolved"
-    );
+    assert!(!node.config.storage.path.exists());
 }
 
 /// One request the proxy answered: its target and the `Authorization` it
@@ -267,14 +245,18 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// `bootstrap stelae` with no `--source` on a preview node reads the official
-/// preview repository, as its published read-only user.
+/// `dolos bootstrap` with `[bootstrap.stelae]` and no `source` on a preview
+/// node reads the official preview repository, as its published read-only user.
 #[test]
-fn bootstrap_stelae_defaults_to_the_network_official_repository() {
+fn bootstrap_defaults_to_the_network_official_repository() {
     let node = Node::new();
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        insecure: true,
+        ..Default::default()
+    });
     let proxy = Proxy::start();
 
-    let output = proxy.run(&node, &["bootstrap", "stelae", "--insecure"], None);
+    let output = proxy.run(&node, &["bootstrap"], None);
 
     assert!(!output.status.success(), "the proxy has no snapshot");
     assert!(
@@ -287,29 +269,24 @@ fn bootstrap_stelae_defaults_to_the_network_official_repository() {
     );
 }
 
-/// `bootstrap --force stelae` reads a credentials file once, before it clears
-/// the node, and restores with what it read. A pipe yields its contents only
-/// once, so a second read would restore anonymously.
+/// `dolos bootstrap` reads a credentials file once and restores with what it
+/// read. A pipe yields its contents only once, so a second read would restore
+/// anonymously.
 #[cfg(unix)]
 #[test]
-fn force_restores_with_the_credentials_it_resolved() {
+fn bootstrap_restores_with_the_credentials_it_resolved() {
     let node = Node::new();
-    node.sync();
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some("oci://registry.example/stelae/preview".to_owned()),
+        insecure: true,
+        ..Default::default()
+    });
 
     let proxy = Proxy::start();
 
     let output = proxy.run(
         &node,
-        &[
-            "bootstrap",
-            "--force",
-            "stelae",
-            "--source",
-            "oci://registry.example/stelae/preview",
-            "--insecure",
-            "--registry-credentials-file",
-            "/dev/stdin",
-        ],
+        &["bootstrap", "--registry-credentials-file", "/dev/stdin"],
         Some("token = \"one-shot\"\n"),
     );
 
@@ -419,13 +396,14 @@ fn a_custom_network_reads_the_official_registry_anonymously() {
     set_custom_magic(&node);
 
     let repository = networks::PREVIEW.stelae.registry;
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some(repository.to_owned()),
+        insecure: true,
+        ..Default::default()
+    });
 
     let proxy = Proxy::start();
-    let output = proxy.run(
-        &node,
-        &["bootstrap", "stelae", "--source", repository, "--insecure"],
-        None,
-    );
+    let output = proxy.run(&node, &["bootstrap"], None);
 
     assert!(!output.status.success(), "the proxy has no snapshot");
     assert!(proxy.requests() > 0, "the registry was never read");
@@ -436,19 +414,22 @@ fn a_custom_network_reads_the_official_registry_anonymously() {
             .unwrap()
             .iter()
             .all(|seen| seen.authorization.is_none()),
-        "bootstrap stelae sent credentials for a custom network: {:?}\n{}",
+        "bootstrap sent credentials for a custom network: {:?}\n{}",
         proxy.seen.lock().unwrap(),
         stderr(&output)
     );
 }
 
-/// `bootstrap stelae --continue` over a registry record pulls the recorded
-/// epoch's tag and never `latest`, which `--point` defaults to and the soak
-/// chart passes: the restore is handed the recorded point, not only resolved
-/// with it.
+/// `dolos bootstrap` resuming over a registry record pulls the recorded
+/// epoch's tag and never `latest`, which `point` defaults to: the restore is
+/// handed the recorded point, not only resolved with it.
 #[test]
 fn a_registry_resume_pulls_the_recorded_epoch_tag() {
     let node = Node::new();
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        insecure: true,
+        ..Default::default()
+    });
     std::fs::create_dir_all(&node.config.storage.path).unwrap();
 
     let record = dolos_snapshot::restore::SourceRecord::new(
@@ -464,11 +445,7 @@ fn a_registry_resume_pulls_the_recorded_epoch_tag() {
         .unwrap();
 
     let proxy = Proxy::start();
-    let output = proxy.run(
-        &node,
-        &["bootstrap", "stelae", "--continue", "--insecure"],
-        None,
-    );
+    let output = proxy.run(&node, &["bootstrap"], None);
 
     assert!(!output.status.success(), "the proxy has no snapshot");
 
@@ -503,6 +480,7 @@ fn removed_commands_are_unknown_subcommands() {
     let node = Node::new();
 
     for args in [
+        &["bootstrap", "stelae"][..],
         &["snapshot", "digest"][..],
         &["snapshot", "verify"][..],
         &["snapshot", "inspect"][..],

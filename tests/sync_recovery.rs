@@ -1227,7 +1227,8 @@ fn a_state_without_a_cursor_is_refused() {
 
         assert_eq!(code(&output), Some(1), "{args:?}: {message}");
         assert!(message.contains("the state has no cursor"), "{message}");
-        assert!(message.contains("dolos bootstrap --force"), "{message}");
+        assert!(message.contains("dolos data reset --yes"), "{message}");
+        assert!(message.contains("dolos bootstrap"), "{message}");
         assert_eq!(store_positions(&node), emptied, "{args:?}");
     }
 }
@@ -1260,7 +1261,8 @@ fn a_start_refuses_an_archive_without_a_state() {
             format!("the archive holds blocks up to slot {}", tip.slot()),
             "the state has no cursor".to_string(),
             "rebuild the state from the archive with `dolos data rebuild`".to_string(),
-            "`dolos bootstrap --force`".to_string(),
+            "`dolos data reset --yes`".to_string(),
+            "`dolos bootstrap`".to_string(),
         ] {
             assert!(message.contains(&said), "{args:?}: {said:?} in {message}");
         }
@@ -1295,7 +1297,8 @@ fn an_archive_behind_the_state_is_refused_even_with_the_flag() {
         assert_eq!(code(&output), Some(1), "{args:?}: {message}");
         assert!(message.contains("is behind the state"), "{message}");
         assert!(message.contains("dolos data rebuild"), "{message}");
-        assert!(message.contains("dolos bootstrap --force"), "{message}");
+        assert!(message.contains("dolos data reset --yes"), "{message}");
+        assert!(message.contains("dolos bootstrap"), "{message}");
         assert_eq!(
             store_positions(&node),
             (Some(tip.clone()), Some(tip.clone()), Some(archive)),
@@ -1566,7 +1569,8 @@ fn a_reset_wal_whose_point_a_fork_dropped_stops_the_sync_naming_a_forced_bootstr
     for said in [
         format!("the WAL holds only {tip}, with no earlier point to roll back to"),
         format!("the peer, past it at {}, does not hold it", peer.tip()),
-        "`dolos bootstrap --force`".to_string(),
+        "`dolos data reset --yes`".to_string(),
+        "`dolos bootstrap`".to_string(),
     ] {
         assert!(message.contains(&said), "{said:?} in {message}");
     }

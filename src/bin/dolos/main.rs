@@ -61,8 +61,8 @@ enum Command {
     /// Install the node as an OS service, or uninstall it
     Service(service::Args),
 
-    /// Fill the node's stores from a Stelae snapshot, Mithril or a local
-    /// ImmutableDB
+    /// Converge the node's stores from `[bootstrap]` in the configuration, or
+    /// replay from Mithril or a local ImmutableDB
     Bootstrap(bootstrap::Args),
 
     /// Check that the running node is live, or ready to serve, from its

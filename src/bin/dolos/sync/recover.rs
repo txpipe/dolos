@@ -235,7 +235,7 @@ fn discard_refusal(positions: &Positions) -> Option<String> {
     None
 }
 
-const REFUSED_HELP: &str = "rebuild the state from the archive with `dolos data rebuild`, or replace the dataset with `dolos bootstrap --force`";
+const REFUSED_HELP: &str = "rebuild the state from the archive with `dolos data rebuild`, or clear the stores with `dolos data reset --yes` and re-bootstrap with `dolos bootstrap`";
 
 const DISCARD_HELP: &str =
     "pass `--discard-wal` to reset the WAL to the state cursor, losing its rollback history";

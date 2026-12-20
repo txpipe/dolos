@@ -101,7 +101,7 @@ impl Node {
         // runs against.
         let toml = format!(
             r#"
-            compatibility = "v2-beta.1"
+            compatibility = "v2-beta.6"
 
             [chain]
             protocol = "cardano"
@@ -311,51 +311,46 @@ impl Node {
             .unwrap();
     }
 
-    /// `dolos bootstrap stelae --force --source …`, the operator's own restore
-    /// command.
-    ///
-    /// `--force` is what clears the storage directory first, so this is the
-    /// wipe and the restore in the one step an operator actually runs.
-    pub fn bootstrap_stelae(&self, source: &str) -> std::process::Output {
-        let mut command = self.command();
-
-        command.args(["bootstrap", "stelae", "--force", "--source", source]);
-
-        output(&mut command)
+    /// Replace (or remove) `[bootstrap]` in the node's `dolos.toml`.
+    pub fn set_bootstrap(&self, bootstrap: Option<&dolos_core::config::BootstrapConfig>) {
+        let config_path = self.config_path();
+        let mut document: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        match bootstrap {
+            Some(bootstrap) => {
+                document.insert(
+                    "bootstrap".into(),
+                    toml::Value::try_from(bootstrap).unwrap(),
+                );
+            }
+            None => {
+                document.remove("bootstrap");
+            }
+        }
+        std::fs::write(&config_path, toml::to_string(&document).unwrap()).unwrap();
     }
 
-    /// The same, naming which snapshot in a repository to read.
-    pub fn bootstrap_stelae_at(&self, source: &str, point: &str) -> std::process::Output {
-        let mut command = self.command();
-
-        command.args([
-            "bootstrap",
-            "stelae",
-            "--force",
-            "--source",
-            source,
-            "--point",
-            point,
-        ]);
-
-        output(&mut command)
+    /// Configure `[bootstrap.stelae]` in the node's `dolos.toml`.
+    pub fn set_bootstrap_stelae(&self, stelae: &dolos_core::config::StelaeBootstrapConfig) {
+        self.set_bootstrap(Some(&dolos_core::config::BootstrapConfig {
+            stelae: Some(stelae.clone()),
+            cache: None,
+        }));
     }
 
-    /// `dolos bootstrap <flags>` with no subcommand and no terminal.
-    ///
-    /// With no subcommand, bootstrap asks which method to use — and, for a
-    /// snapshot, where the snapshot is. With no stdin the first prompt cannot
-    /// be answered, which is the cheapest stand-in for the cases that
-    /// matter: a typo, a cancel, a machine with no terminal.
-    pub fn bootstrap_headless(&self, flags: &[&str]) -> std::process::Output {
-        let mut command = self.command();
+    /// Configure `[bootstrap.stelae]` for `source` (with defaults) and run bare
+    /// `dolos bootstrap`.
+    pub fn bootstrap_from(&self, source: &str) -> std::process::Output {
+        self.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+            source: Some(source.to_owned()),
+            ..Default::default()
+        });
+        self.run(&["bootstrap"])
+    }
 
-        command
-            .arg("bootstrap")
-            .args(flags)
-            .stdin(std::process::Stdio::null());
-
-        output(&mut command)
+    /// Run bare `dolos bootstrap` against the node's current `dolos.toml`.
+    pub fn bootstrap(&self) -> std::process::Output {
+        self.run(&["bootstrap"])
     }
 
     /// `dolos <args>` against the node's `dolos.toml`.

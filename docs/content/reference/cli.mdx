@@ -24,9 +24,8 @@ dolos [--config PATH]
 ├── daemon
 ├── serve
 ├── health --live | --ready [--check-ports]
-├── bootstrap [--force | --skip-if-data]
+├── bootstrap
 │   ├── mithril [--continue] [--stop-epoch N]
-│   ├── stelae [--continue]
 │   └── immutabledb --source PATH [--continue] [--stop-epoch N]
 ├── sync
 │   ├── catchup [--follow] [--stop-epoch N]
@@ -103,7 +102,7 @@ The on-disk stores (fjall state and archive, redb WAL and cache) hold exclusive 
 
 ### Features
 
-The release binaries are built with the default features, which give the tree above. A build from source can leave features out: without `mithril` there is no `bootstrap mithril`; without `utils` there is no `init`, no `data` group, no `sync dump` and no interactive `bootstrap` prompt. `bootstrap stelae` and `bootstrap immutabledb` need neither.
+The release binaries are built with the default features, which give the tree above. A build from source can leave features out: without `mithril` there is no `bootstrap mithril`; without `utils` there is no `init`, no `data` group and no `sync dump`. `bootstrap` and `bootstrap immutabledb` need neither.
 
 ## `dolos`
 
@@ -200,24 +199,29 @@ Exactly one of `--live` and `--ready` is required.
 
 ### `dolos bootstrap`
 
-Fills the stores from a source. With no source named, it asks for one on a terminal; without a terminal it exits `1`, naming the subcommands.
+Converges the stores to the `[bootstrap]` section of `dolos.toml`, deciding from the stores' own state with no marker files:
 
-Every source refuses when any managed store already holds data, unless told otherwise:
+- **Empty stores:** restore the Stelae snapshot configured in `[bootstrap.stelae]`, then seed the WAL at the restored cursor.
+- **Unfinished restore:** resume the interrupted snapshot restore from the recorded source and epoch, skipping layers already committed, then seed the WAL. Refuses when `[bootstrap.stelae]` disagrees with the recorded source or epoch, the snapshot is gone, the recorded archive layers or segments are missing, or something else wrote the WAL or moved the state cursor.
+- **Finished node (state cursor present):** skip the restore; if the WAL is empty or absent, seed it from the state cursor (leaving a populated or unclean WAL untouched).
+- **Other data (neither a finished node nor a resumable restore):** refuse, naming `dolos data reset --yes`.
 
-| flag | meaning |
-| ---- | ------- |
-| `--force` | replace the data: the source's inputs are resolved and checked first, then the storage root is cleared |
-| `--skip-if-data` | exit `0` without acting when storage already holds a node |
-| `--verbose` | log more |
+A WAL-seeding failure is fatal in every case, including the finished-node skip. With no `[bootstrap]` section in `dolos.toml`, `dolos bootstrap` refuses (exit `1`) and names `dolos init`. With `[bootstrap]` present and no `[bootstrap.stelae]`, it leaves the stores untouched and exits `0` with a summary. On success it prints a one-line summary of what it did on stdout. Clearing existing data is always `dolos data reset --yes`.
 
-`--force`, `--skip-if-data` and a source's `--continue` exclude one another (exit `2`). A store this release refuses (see [store identity](../architecture/data-layer#store-identity)) is an error under every flag but `--force`, which clears it; data without a committed cursor, as a bootstrap interrupted early leaves, is an error under `--skip-if-data`. `--force` clears only the storage root, and is refused, naming what to remove by hand, while a store kept outside the root holds data.
+| flag | environment | meaning |
+| ---- | ----------- | ------- |
+| `--registry-user USER` | `DOLOS_STELAE_USER` | the registry user; defaults to the published read-only user on the official repository |
+| `--registry-credentials-file PATH` | | a TOML file naming `password` or `token`, instead of `DOLOS_STELAE_PASSWORD` / `DOLOS_STELAE_TOKEN` |
+| `--verbose` | | log more |
 
-- **Opens:** writes every store. Stop the node first.
-- **Exits:** `0` done or skipped; `1` refused or failed; `2` on conflicting flags.
+A secret is never a command-line argument. For a Stelae snapshot source, the Dolos snapshot is read from the root's `dolos` repository and the blocks of its closed epochs from its `blocks` repository. A registry read that drops partway, arrives short or fails its digest is retried: each read gets six attempts, waiting 2 s before the second and doubling each time.
+
+- **Opens:** inspects existing stores, then writes state, archive and WAL when restoring or seeding. Stop the node first.
+- **Exits:** `0` converged (restored, resumed, skipped or nothing to do); `1` refused or failed (including missing `[bootstrap]`, incompatible store, foreign data, lock held, or WAL seed failure); `2` on malformed flags.
 
 ### `dolos bootstrap mithril`
 
-Downloads a Mithril-certified ImmutableDB and replays it. Needs the `mithril` feature. See [Mithril](../bootstrap/mithril).
+Downloads a Mithril-certified ImmutableDB and replays it. Needs the `mithril` feature. Refuses existing data without `--continue`, naming `dolos data reset --yes`. See [Mithril](../bootstrap/mithril).
 
 | flag | environment | meaning |
 | ---- | ----------- | ------- |
@@ -232,31 +236,9 @@ Downloads a Mithril-certified ImmutableDB and replays it. Needs the `mithril` fe
 | `--stop-epoch N` | | stop once the ledger reaches epoch `N` |
 | `--chunk-size N` | | blocks per replay batch, default `500` |
 
-### `dolos bootstrap stelae`
-
-Restores a Stelae snapshot, then starts the WAL at the restored point.
-
-| flag | environment | meaning |
-| ---- | ----------- | ------- |
-| `--source URL` | | a network root: `oci://HOST/PATH`, whose `PATH/dolos` and `PATH/blocks` repositories are read, or `file://DIR`, a directory holding `dolos/` and `blocks/`, each an OCI image layout; defaults to the network's official root, required on a custom network |
-| `--point POINT` | | `latest` (default) or `epoch-N`, the Stelae snapshot cut at the boundary that opens epoch `N`; registry sources only |
-| `--insecure` | | plaintext HTTP to the registry, for a loopback or in-cluster mirror only |
-| `--scratch-dir DIR` | | where pulled layers are staged, default `<storage.path>/scratch`; registry sources only |
-| `--skip-space-check` | | skip the disk-space preflight |
-| `--read-ahead N` | | layers read ahead of the one being written; a registry restore stages each in the scratch directory until its turn, and a restore that also reads the blocks repository gives that stream a quarter of `N`, between 2 and 8, once `N` is 4 or more, and one layer at a time below that. The default is `64`, lowered to fit 4 GiB of staging but never below `8`. An explicit `N` is used as given, and the preflight sizes the scratch directory for the largest layers left that each stream holds at once: its share plus the one it drains, or one for a share of `0` or `1` (`N + 1` from one repository, `N + 2` from both once `N` is 4 or more); `0` or `1` reads one layer at a time, and so does `2` when it reads both |
-| `--continue` | | resume an interrupted restore from the layers it recorded, reading the snapshot it started from again; with nothing recorded, restore into storage that holds no data |
-| `--registry-user USER` | `DOLOS_STELAE_USER` | the registry user; defaults to the published read-only user on the official repository |
-| `--registry-credentials-file PATH` | | a TOML file naming `password` or `token`, instead of `DOLOS_STELAE_PASSWORD` / `DOLOS_STELAE_TOKEN` |
-
-The Dolos snapshot is read from the root's `dolos` repository and the blocks of its closed epochs from its `blocks` repository. A `file://` root missing either directory is refused, naming it, before `--force` clears anything, as is a `blocks` directory that does not hold the blocks snapshot the Dolos snapshot names. With `--force`, an `oci://` root is checked first too, pulling no layer: the snapshot at `--point` is resolved through its chain, with the blocks snapshot it names, and an absent repository or epoch, a registry that does not answer, a broken chain, a gone tip or missing blocks is refused, each with its own message, before anything is cleared. The restore then reads the snapshot that was checked, without resolving `--point` again.
-
-A registry read that drops partway, arrives short or fails its digest is made again: each read gets six attempts, waiting 2 s before the second and doubling each time. When the last one fails, the restore exits with an error naming the blob or manifest, the attempt count and the cause.
-
-With `--continue`, the recorded source and epoch are read again: `--source` and `--point` may be left out, a different one is refused (exit `2`), and `--point latest` always agrees. A Stelae snapshot no longer in its source, a progress file with no source record, recorded layers over an archive kept on disk whose index holds none or locates its newest block in a segment file that is missing or cut short, and a WAL with entries or a state cursor other than the snapshot's are refused, naming `--force`; older segments lost while the newest one stays are not. A secret is never a command-line argument.
-
 ### `dolos bootstrap immutabledb`
 
-Replays the ImmutableDB of a local Cardano node database through the same replay as `bootstrap mithril`. See [Local ImmutableDB](../bootstrap/local).
+Replays the ImmutableDB of a local Cardano node database through the same replay as `bootstrap mithril`. Refuses existing data without `--continue`, naming `dolos data reset --yes`. See [Local ImmutableDB](../bootstrap/local).
 
 | flag | meaning |
 | ---- | ------- |
@@ -304,7 +286,7 @@ Brings the state and the archive up to the WAL tip, as a crash may leave them. I
 
 - the WAL covers the lag: replay it;
 - the WAL cannot cover it: refuse, naming the gap, unless `--discard-wal` is given and the archive is at or beyond the state cursor; then reset the WAL to the state cursor, warning that its rollback history is lost;
-- the archive is behind the state and the WAL cannot cover it: refuse even with `--discard-wal`, pointing to `data rebuild` or `bootstrap --force`.
+- the archive is behind the state and the WAL cannot cover it: refuse even with `--discard-wal`, pointing to `data rebuild` or `data reset --yes` followed by `bootstrap`.
 
 Each step commits atomically, so an interrupted run plans again.
 
