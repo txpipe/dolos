@@ -535,7 +535,7 @@ TMP_REAL=$(cd "$OUT/tmp" && pwd -P)
 
 # Kernel-enforced write boundary: allow writes only inside DATA_REAL, TMP_REAL,
 # and /dev/null. Fails loudly if confinement cannot be applied on this host.
-command -v python3 >/dev/null 2>&1 || fail "python3 is required to verify Landlock ABI gating and write-boundary controls"
+PYTHON_BIN=$(command -v python3) || fail "python3 is required to verify Landlock ABI gating and write-boundary controls"
 cat >"$OUT/confine.py" <<'EOF'
 import ctypes
 import os
@@ -1155,7 +1155,7 @@ test "$(cat "$OUTSIDE/existing")" = "unchanged" || fail "negative control 6: out
 
 # Positive control: truncate(2) inside TMPDIR remains allowed.
 printf 'ok\n' >"$TMP_REAL/.truncate-ok"
-confine_exec python3 -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' "$TMP_REAL/.truncate-ok" ||
+confine_exec "$PYTHON_BIN" -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' "$TMP_REAL/.truncate-ok" ||
     fail "positive control: truncate inside TMPDIR failed"
 test ! -s "$TMP_REAL/.truncate-ok" || fail "positive control: file inside TMPDIR was not truncated"
 rm -f "$TMP_REAL/.truncate-ok"
@@ -1166,7 +1166,7 @@ rm -f "$restored" "$DATA_REAL/mainnet/".cache-warmed-*
 write_neg_stub <<EOF
 #!/bin/sh
 set -e
-python3 -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' '$OUTSIDE/existing'
+'$PYTHON_BIN' -B -c 'import os, sys; os.truncate(sys.argv[1], 0)' '$OUTSIDE/existing'
 exec '$OUT/bin/dolos' "\$@"
 EOF
 STUB_BIN_PREFIX="$OUT/neg-bin" exec_confined 0 1 1 && fail "negative control 7: truncate outside OUT succeeded"
