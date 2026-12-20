@@ -59,14 +59,12 @@ use crate::{
 /// past a cost threshold would serve a crawl at the fold's cost.
 pub const ASSETS: CacheNamespace = CacheNamespace::immutable("assets", 1);
 
-/// Register [`ASSETS`], unless rolling history prunes the archive, whose
-/// sealed mints it drops, or the cache is off and would keep no entry, where
-/// every miss would walk a label-100 token's whole history: there every read
-/// folds as without a cache. Answers whether it registered.
+/// Register [`ASSETS`], unless history is not full (no full archive of sealed
+/// mints), or the cache is off and would keep no entry, where every miss would
+/// walk a label-100 token's whole history: there every read folds as without a
+/// cache. Answers whether it registered.
 pub fn register_assets_cache<D: Domain>(domain: &D) -> Result<bool, CacheError> {
-    if domain.history_config().mode == HistoryMode::Rolling
-        || !domain.storage_config().cache.enabled
-    {
+    if domain.history_config().mode != HistoryMode::Full || !domain.storage_config().cache.enabled {
         return Ok(false);
     }
 
@@ -923,5 +921,23 @@ mod tests {
         });
 
         assert_eq!(logs.matches("metadata walk stopped").count(), 2, "{logs}");
+    }
+
+    #[test]
+    fn with_non_full_history_the_assets_cache_is_off() {
+        use dolos_core::config::{HistoryConfig, HistoryWindow};
+        use dolos_testing::toy_domain::ToyDomain;
+
+        for history in [
+            HistoryConfig::none(),
+            HistoryConfig::rolling(HistoryWindow::slots(1_000)),
+        ] {
+            let domain = ToyDomain::new(None, None).with_history_config(history);
+            assert!(!register_assets_cache(&domain).unwrap(), "{history:?}");
+            assert!(
+                domain.cache().stats().unwrap().namespaces.is_empty(),
+                "{history:?}"
+            );
+        }
     }
 }

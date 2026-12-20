@@ -37,14 +37,12 @@ pub const POOL_BLOCKS: CacheNamespace = CacheNamespace::immutable("pool-blocks",
 /// The key of each namespace's single entry, which covers every pool.
 pub const ENTRY: &[u8] = b"";
 
-/// Register both namespaces, unless rolling history prunes the archive they
-/// are built from, or the cache is off and would keep no entry: there every
-/// read goes to the archive, for the pools it asks about only. Answers
-/// whether it registered.
+/// Register both namespaces, unless history is not full (no full archive to
+/// build from), or the cache is off and would keep no entry: there every read
+/// goes to the archive, for the pools it asks about only. Answers whether it
+/// registered.
 pub fn register_pool_caches<D: Domain>(domain: &D) -> Result<bool, CacheError> {
-    if domain.history_config().mode == HistoryMode::Rolling
-        || !domain.storage_config().cache.enabled
-    {
+    if domain.history_config().mode != HistoryMode::Full || !domain.storage_config().cache.enabled {
         return Ok(false);
     }
 
@@ -714,6 +712,23 @@ mod tests {
                 matches!(res, Err(CacheError::UnknownNamespace(_))),
                 "{} registered",
                 ns.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_namespaces_stay_unregistered_without_full_history() {
+        use dolos_core::config::{HistoryConfig, HistoryWindow};
+
+        for history in [
+            HistoryConfig::none(),
+            HistoryConfig::rolling(HistoryWindow::slots(1_000)),
+        ] {
+            let domain = ToyDomain::new(None, None).with_history_config(history);
+            assert!(!register_pool_caches(&domain).unwrap(), "{history:?}");
+            assert!(
+                domain.cache().stats().unwrap().namespaces.is_empty(),
+                "{history:?}"
             );
         }
     }

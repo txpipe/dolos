@@ -36,7 +36,7 @@ use dolos_core::{
     Namespace, QueryLimiter, RawBlock, StateError, StateSchema, StateStore as CoreStateStore,
     StateWriter as CoreStateWriter, TagDimension, TagEntry, TagOrder, TagRecord, TagStart,
     TieredCache, TxHash, TxStatus, TxoRef, UtxoEntry, UtxoIndexDelta, UtxoMap, UtxoSet,
-    UtxoSetDelta, WalError, WalStore,
+    UtxoSetDelta, WalError, WalStore, WarmedRecord,
 };
 use dolos_redb3::{cache::RedbCacheTier, wal::Needed};
 use serde::{de::DeserializeOwned, Serialize};
@@ -1554,6 +1554,44 @@ impl CacheDiskTier for CacheDiskBackend {
         match self {
             Self::Off(tier) => tier.flush(),
             Self::Redb(tier) => tier.flush(),
+        }
+    }
+
+    fn has_warmed_table(&self) -> Result<bool, CacheError> {
+        match self {
+            Self::Off(tier) => tier.has_warmed_table(),
+            Self::Redb(tier) => tier.has_warmed_table(),
+        }
+    }
+
+    fn warmed(&self, namespace: &str) -> Result<Option<WarmedRecord>, CacheError> {
+        match self {
+            Self::Off(tier) => tier.warmed(namespace),
+            Self::Redb(tier) => tier.warmed(namespace),
+        }
+    }
+
+    fn mark_warmed(&self, namespace: &str, version: u32) -> Result<(), CacheError> {
+        match self {
+            Self::Off(tier) => tier.mark_warmed(namespace, version),
+            Self::Redb(tier) => tier.mark_warmed(namespace, version),
+        }
+    }
+
+    fn clear_warmed(&self, namespace: &str) -> Result<(), CacheError> {
+        match self {
+            Self::Off(tier) => tier.clear_warmed(namespace),
+            Self::Redb(tier) => tier.clear_warmed(namespace),
+        }
+    }
+
+    fn adopt_prewarmed(
+        &self,
+        namespaces: &[(&str, u32)],
+    ) -> Result<Vec<(String, u64)>, CacheError> {
+        match self {
+            Self::Off(tier) => tier.adopt_prewarmed(namespaces),
+            Self::Redb(tier) => tier.adopt_prewarmed(namespaces),
         }
     }
 }

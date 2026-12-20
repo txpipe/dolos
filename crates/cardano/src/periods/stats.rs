@@ -676,11 +676,11 @@ pub const TOTALS: CacheNamespace = CacheNamespace::immutable("totals", 1).with_a
 /// this many unit entries.
 pub const CANDIDATE_EPOCH_ENTRIES: u64 = 4_096;
 
-/// Register [`TOTALS`], unless rolling history prunes the archive, whose
-/// sealed stats it drops: there every read folds as without a cache. Answers
-/// whether it registered.
+/// Register [`TOTALS`], unless history is not full (it has no full archive of
+/// sealed stats): there every read folds as without a cache. Answers whether it
+/// registered.
 pub fn register_totals_cache<D: Domain>(domain: &D) -> Result<bool, CacheError> {
-    if domain.history_config().mode == HistoryMode::Rolling {
+    if domain.history_config().mode != HistoryMode::Full {
         return Ok(false);
     }
 
@@ -1938,6 +1938,13 @@ mod tests {
         let stats = unpruned.cache().stats().unwrap();
         assert_eq!(stats.namespaces[0].name, TOTALS.name);
         assert_eq!(TOTALS.admission, 100_000);
+    }
+
+    #[test]
+    fn with_no_history_the_totals_cache_is_off() {
+        let domain = seeded().with_history_config(HistoryConfig::none());
+        assert!(!register_totals_cache(&domain).unwrap());
+        assert!(domain.cache().stats().unwrap().namespaces.is_empty());
     }
 
     #[test]

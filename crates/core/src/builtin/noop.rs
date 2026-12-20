@@ -13,7 +13,7 @@ use crate::{
         ArchiveError, ArchiveStore, ArchiveWriter, EmptyEntityRecordIter, EmptyExactIter,
         EmptyTagIter,
     },
-    cache::{CacheDiskTier, CacheEntry, CacheError, Cost},
+    cache::{CacheDiskTier, CacheEntry, CacheError, Cost, WarmedRecord},
     indexes::{ArchiveIndexDelta, EntityKind, IndexRecord},
     BlockBody, BlockSlot, ChainPoint, EntityValue, KeyRange, LogKey, Namespace, RawBlock,
     TagDimension,
@@ -368,5 +368,28 @@ impl CacheDiskTier for NoDiskTier {
 
     fn flush(&self) -> Result<(), CacheError> {
         Ok(())
+    }
+
+    fn has_warmed_table(&self) -> Result<bool, CacheError> {
+        Ok(true)
+    }
+
+    fn warmed(&self, _namespace: &str) -> Result<Option<WarmedRecord>, CacheError> {
+        Ok(None)
+    }
+
+    fn mark_warmed(&self, _namespace: &str, _version: u32) -> Result<(), CacheError> {
+        Ok(())
+    }
+
+    fn clear_warmed(&self, _namespace: &str) -> Result<(), CacheError> {
+        Ok(())
+    }
+
+    fn adopt_prewarmed(
+        &self,
+        _namespaces: &[(&str, u32)],
+    ) -> Result<Vec<(String, u64)>, CacheError> {
+        Ok(Vec::new())
     }
 }
