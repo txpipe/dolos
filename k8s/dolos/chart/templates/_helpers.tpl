@@ -164,7 +164,7 @@ cache is disabled, and for every namespace when rolling history prunes the
 archive, which would crash-loop the init container after the restore.
 */}}
 {{- define "dolos.checkCacheWarm" -}}
-{{- if .namespaces -}}
+{{- if or .namespaces .eachStart -}}
 {{- $toml := fromToml .config -}}
 {{- if hasKey $toml "Error" -}}
 {{- fail (printf "dolos.toml is not valid TOML: %s" (get $toml "Error")) -}}
@@ -172,11 +172,11 @@ archive, which would crash-loop the init container after the restore.
 {{- $storage := get $toml "storage" | default dict -}}
 {{- $cache := get $storage "cache" | default dict -}}
 {{- if and (hasKey $cache "enabled") (not (get $cache "enabled")) -}}
-{{- fail "cacheWarm.namespaces: dolos.toml sets [storage.cache] enabled = false, and cache warm needs the cache; set cacheWarm.namespaces: []" -}}
+{{- fail "cacheWarm: dolos.toml sets [storage.cache] enabled = false, and cache warm needs the cache; set cacheWarm.namespaces: [] and cacheWarm.eachStart: []" -}}
 {{- end -}}
 {{- $history := get $toml "history" | default dict -}}
 {{- if eq (get $history "mode" | toString) "rolling" -}}
-{{- fail "cacheWarm.namespaces: dolos.toml sets [history] mode = \"rolling\", under which cache warm refuses every namespace; set cacheWarm.namespaces: []" -}}
+{{- fail "cacheWarm: dolos.toml sets [history] mode = \"rolling\", under which cache warm refuses every namespace; set cacheWarm.namespaces: [] and cacheWarm.eachStart: []" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

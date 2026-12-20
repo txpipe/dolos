@@ -6,7 +6,7 @@ metadata:
   name: dolos-mainnet-config
   namespace: dolos
   labels:
-    helm.sh/chart: dolos-0.1.0
+    helm.sh/chart: dolos-0.2.0
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
     app.kubernetes.io/managed-by: Helm
@@ -49,7 +49,7 @@ metadata:
   name: dolos-mainnet-grpc
   namespace: dolos
   labels:
-    helm.sh/chart: dolos-0.1.0
+    helm.sh/chart: dolos-0.2.0
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
     app.kubernetes.io/managed-by: Helm
@@ -71,7 +71,7 @@ metadata:
   name: dolos-mainnet-minibf
   namespace: dolos
   labels:
-    helm.sh/chart: dolos-0.1.0
+    helm.sh/chart: dolos-0.2.0
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
     app.kubernetes.io/managed-by: Helm
@@ -93,7 +93,7 @@ metadata:
   name: dolos-mainnet-minikupo
   namespace: dolos
   labels:
-    helm.sh/chart: dolos-0.1.0
+    helm.sh/chart: dolos-0.2.0
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
     app.kubernetes.io/managed-by: Helm
@@ -115,7 +115,7 @@ metadata:
   name: dolos-mainnet-trp
   namespace: dolos
   labels:
-    helm.sh/chart: dolos-0.1.0
+    helm.sh/chart: dolos-0.2.0
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
     app.kubernetes.io/managed-by: Helm
@@ -137,7 +137,7 @@ metadata:
   name: dolos-mainnet
   namespace: dolos
   labels:
-    helm.sh/chart: dolos-0.1.0
+    helm.sh/chart: dolos-0.2.0
     app.kubernetes.io/name: dolos
     app.kubernetes.io/instance: dolos-mainnet
     app.kubernetes.io/managed-by: Helm

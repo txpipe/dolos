@@ -56,6 +56,7 @@ refuses "config.compatibility" --set config.compatibility=
 refuses "stele" --set stele.source=https://example.org
 refuses "stele" --set stele.point=tip
 refuses "cacheWarm" --set 'cacheWarm.namespaces={bad name}'
+refuses "cacheWarm" --set 'cacheWarm.eachStart={bad name}'
 refuses "/serve/minibf/settings" --set serve.minibf.settings.listen_address=x
 refuses "className" --set persistence.className=fast
 
@@ -84,6 +85,10 @@ EOF
 refuses "cacheWarm.namespaces: []" --values "$OUT/rolling.yaml"
 refuses "cacheWarm.namespaces: []" --values "$OUT/nocache.yaml"
 refuses "cacheWarm.namespaces: []" --values "$OUT/rolling-verbatim.yaml"
+refuses "cacheWarm.eachStart: []" --values "$OUT/rolling.yaml" \
+    --set 'cacheWarm.namespaces=null' --set 'cacheWarm.eachStart={pool-offchain}'
+refuses "cacheWarm.eachStart: []" --values "$OUT/nocache.yaml" \
+    --set 'cacheWarm.namespaces=null' --set 'cacheWarm.eachStart={pool-offchain}'
 for off in rolling nocache rolling-verbatim; do
     helm template t "$CHART" --values "$VALUES" --values "$OUT/$off.yaml" \
         --set 'cacheWarm.namespaces=null' >"$OUT/$off.out" ||
@@ -106,6 +111,7 @@ grep -A1 -F -- '- "--max-lag-slots"' "$OUT/example.yaml" | grep -Fq '"300"' || f
 test "$(grep -c '^kind: Service$' "$OUT/default.yaml")" = 4 || fail "expected four Services"
 grep -Fxq '      automountServiceAccountToken: false' "$OUT/default.yaml" || fail "service-account token"
 grep -Fxq '  podManagementPolicy: Parallel' "$OUT/default.yaml" || fail "pod management policy"
+grep -Fq '|| echo "warm of' "$OUT/default.yaml" && fail "default render carries an eachStart warm"
 
 # A disabled API has no table, port or Service; a disabled Service keeps the API.
 helm template t "$CHART" --values "$VALUES" --set serve.trp.enabled=false --set services.grpc.enabled=false >"$OUT/some.yaml"
@@ -170,15 +176,17 @@ echo "$*" >>"$STUB_LOG"
 case "$*" in
 "bootstrap stelae --continue "*) exit "${STUB_CONTINUE_EXIT:-0}" ;;
 "bootstrap --skip-if-data stelae "*) exit "${STUB_SKIP_EXIT:-0}" ;;
+"cache warm --namespace pool-offchain "*|"cache warm --namespace drep-offchain "*|"cache warm --namespace proposal-offchain "*)
+    exit "${STUB_EACH_START_EXIT:-0}" ;;
 "sync recover") exit "${STUB_RECOVER_EXIT:-0}" ;;
 "sync status") exit 1 ;;
 esac
 EOF
 chmod +x "$OUT/bin/dolos"
-# run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover>
+# run_init <exit of --continue> <exit of --skip-if-data> <exit of sync recover> [exit of eachStart warm]
 run_init() {
     : >"$OUT/calls"
-    STUB_LOG="$OUT/calls" STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 \
+    STUB_LOG="$OUT/calls" STUB_CONTINUE_EXIT=$1 STUB_SKIP_EXIT=$2 STUB_RECOVER_EXIT=$3 STUB_EACH_START_EXIT=${4:-0} \
         PATH="$OUT/bin:$PATH" /bin/sh -ec "$(cat "${INIT:-$OUT/init.local.sh}")" >"$OUT/init.log"
 }
 restored="$OUT/data/mainnet/.stele-restored"
@@ -242,5 +250,66 @@ rm -f "$restored" "$OUT/data/mainnet/".cache-warmed-*
 INIT="$OUT/source.sh" run_init 0 0 0
 test "$(head -n 1 "$OUT/calls")" = "bootstrap stelae --continue --source $source --point latest" ||
     fail "stele.source reached the shell altered: $(head -n 1 "$OUT/calls")"
+
+# cacheWarm.eachStart: rendered verbatim after the last .cache-warmed- block
+# and before sync status with no marker, runs on every start, and its failures
+# are logged without stopping the init container.
+helm template t "$CHART" --values "$VALUES" \
+    --set 'cacheWarm.eachStart={pool-offchain,drep-offchain,proposal-offchain}' >"$OUT/each-start.yaml"
+init_of "$OUT/each-start.yaml" "$OUT/each-start.local.sh"
+awk '
+    /\.cache-warmed-/ { last = NR }
+    { lines[NR] = $0 }
+    /sync status/ { end = NR; exit }
+    END {
+        if (!last || !end || last >= end) exit 1
+        for (i = last; i < end; i++) {
+            if (lines[i] ~ /^fi$/) start = i + 1
+        }
+        if (!start || start >= end) exit 1
+        for (i = start; i < end; i++) print lines[i]
+    }
+' "$OUT/each-start.local.sh" >"$OUT/each-start-section.sh" || fail "could not slice eachStart section"
+cat >"$OUT/each-start-expected.sh" <<'EOF'
+dolos -c "$CONFIG" cache warm --namespace pool-offchain --scan \
+  || echo "warm of pool-offchain from the anchors archive failed (exit $?); the cell starts without it and tries at its next start"
+dolos -c "$CONFIG" cache warm --namespace drep-offchain --scan \
+  || echo "warm of drep-offchain from the anchors archive failed (exit $?); the cell starts without it and tries at its next start"
+dolos -c "$CONFIG" cache warm --namespace proposal-offchain --scan \
+  || echo "warm of proposal-offchain from the anchors archive failed (exit $?); the cell starts without it and tries at its next start"
+EOF
+diff -u "$OUT/each-start-expected.sh" "$OUT/each-start-section.sh" || fail "eachStart rendered commands"
+for ns in pool-offchain drep-offchain proposal-offchain; do
+    grep -Fq ".cache-warmed-$ns" "$OUT/each-start.yaml" && fail "eachStart created marker for $ns"
+done
+
+rm -rf "$OUT/data/preview"
+INIT="$OUT/each-start.local.sh" run_init 0 1 1 0
+cat >"$OUT/each-start-first" <<'EOF'
+bootstrap stelae --continue --point latest
+cache warm --namespace totals --scan
+cache warm --namespace assets --scan
+cache warm --namespace pool-offchain --scan
+cache warm --namespace drep-offchain --scan
+cache warm --namespace proposal-offchain --scan
+sync status
+EOF
+diff -u "$OUT/each-start-first" "$OUT/calls" || fail "first init run with eachStart"
+
+INIT="$OUT/each-start.local.sh" run_init 1 1 1 0
+cat >"$OUT/each-start-second" <<'EOF'
+cache warm --namespace pool-offchain --scan
+cache warm --namespace drep-offchain --scan
+cache warm --namespace proposal-offchain --scan
+sync status
+EOF
+diff -u "$OUT/each-start-second" "$OUT/calls" || fail "second init run with eachStart"
+
+INIT="$OUT/each-start.local.sh" run_init 1 1 1 42
+diff -u "$OUT/each-start-second" "$OUT/calls" || fail "failed eachStart warms did not reach sync status"
+for ns in pool-offchain drep-offchain proposal-offchain; do
+    grep -Fxq "warm of $ns from the anchors archive failed (exit 42); the cell starts without it and tries at its next start" "$OUT/init.log" ||
+        fail "missing failure warning for $ns"
+done
 
 echo "dolos chart: all checks passed"

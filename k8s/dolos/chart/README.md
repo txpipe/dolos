@@ -36,6 +36,7 @@ on the volume under `/var/data/<network>/`:
 | restore | `dolos bootstrap stelae --continue [--source …] --point …` | `.stele-restored` |
 | restore fallback, when `--continue` fails and left no restore records | `dolos bootstrap --skip-if-data stelae …`, then `dolos sync recover` | `.stele-restored` |
 | warm, per namespace | `dolos cache warm --namespace <ns> --scan` | `.cache-warmed-<ns>` |
+| warm at every start | `dolos cache warm --namespace <ns> --scan` (a failure is logged and ignored) | none |
 | report | `dolos sync status` (its result is ignored) | none |
 
 A step whose marker exists is skipped, so a restarted or rescheduled pod goes
@@ -137,6 +138,7 @@ does not create that governing Service.
 | `stele.insecure` | `false` | plain HTTP to the registry; for a mirror inside the cluster only |
 | `stele.skipSpaceCheck` | `false` | skip the restore's disk-space preflight; only with a measured store size that justifies the volume |
 | `cacheWarm.namespaces` | `[totals, assets]` | cache namespaces warmed before the daemon starts; `[]` warms none. `cache warm` fails with the cache off or under rolling history, so a `dolos.toml` with `[storage.cache] enabled = false` or `[history] mode = "rolling"` is refused at render unless this is `[]` |
+| `cacheWarm.eachStart` | `[]` | cache namespaces warmed at every start of the init container, with no marker, after `cacheWarm.namespaces`; a failed warm logs a warning and the node starts without it (e.g. `[pool-offchain, drep-offchain, proposal-offchain]`). Refused when the cache is off or under rolling history |
 
 Registry credentials, when a source needs them, go in as environment
 (`DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD` or `DOLOS_STELAE_TOKEN`) through
