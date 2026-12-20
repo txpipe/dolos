@@ -107,16 +107,31 @@ give the whole file, or let the chart render it.
 
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` value is ignored. Its `storage.path` must sit under `/var/data/<network>`, its listen addresses must match `serve.*.port`, and a `[health] max_lag_slots` that differs from `probes.maxLagSlots` is refused |
+| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` and `telemetry.*` value is ignored. Its `storage.path` must sit under `/var/data/<network>`, its listen addresses must match `serve.*.port`, and a `[health] max_lag_slots` that differs from `probes.maxLagSlots` is refused |
 | `config.compatibility` | `""` | **required** when `dolosToml` is empty: the configuration contract the image accepts, e.g. `v2-beta.1` (`dolos --version` prints it) |
 | `config.upstreamPeer` | `""` | `host:port` of the upstream node; empty follows the network's default peer |
 | `config.mempoolPersistent` | `true` | |
 | `config.logLevel` | `info` | |
 | `config.health` | `{}` | extra keys of the rendered `[health]` table (e.g. `max_stall_seconds`, `max_tip_age_seconds`). `max_lag_slots` is set by `probes.maxLagSlots` and refused here |
-| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, …). Keys and tables the chart renders (`compatibility`, `[chain]`, `[upstream]`, `[storage] path`, `[mempool]`, `[serve]`, `[logging]`, `[health]`) are refused |
+| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, …). Keys and tables the chart renders (`compatibility`, `[chain]`, `[upstream]`, `[storage] path`, `[mempool]`, `[serve]`, `[logging]`, `[health]`, `[telemetry]`) are refused |
 
 A rendered file sets `storage.path = "/var/data/<network>/db"`, `[health] max_lag_slots` from `probes.maxLagSlots`, and one
 `[serve.<api>]` table per enabled API, listening on `[::]:<port>`.
+
+### Telemetry
+
+Dolos pushes OTLP traces and metrics and exposes no scrape endpoint, so the
+chart creates no `ServiceMonitor`. These values render a `[telemetry]` table
+when `dolosToml` is empty; when disabled, no `[telemetry]` table is rendered.
+
+| value | default | meaning |
+| ----- | ------- | ------- |
+| `telemetry.enabled` | `false` | render `[telemetry]` in `dolos.toml` |
+| `telemetry.otlpEndpoint` | `""` | **required** when `telemetry.enabled` is `true`, e.g. `http://otel-collector:4317` |
+| `telemetry.otlpProtocol` | `grpc` | OTLP transport: `grpc` or `http-protobuf` |
+| `telemetry.serviceName` | `""` | service name reported to the collector; empty uses the release's fullname |
+| `telemetry.metrics` | `true` | export metrics (can be turned off while traces stay on) |
+| `telemetry.metricsIntervalSeconds` | `60` | metric export interval in seconds (must be at least `1`) |
 
 ### APIs and Services
 
@@ -183,6 +198,11 @@ Registry credentials, when a source needs them, go in as environment
 | `nodeSelector` | `{}` | |
 | `tolerations` | `[]` | |
 | `affinity` | `{}` | |
+| `serviceAccount.create` | `false` | create a `ServiceAccount` for the pod (with `automountServiceAccountToken: false`) |
+| `serviceAccount.name` | `""` | name of the created `ServiceAccount` (empty uses the fullname), or an existing `ServiceAccount` when `create` is `false` (empty leaves `serviceAccountName` unset) |
+| `serviceAccount.annotations` | `{}` | annotations on the created `ServiceAccount` |
+| `podSecurityContext` | non-root `10001`, `fsGroup: 10001`, `OnRootMismatch`, `RuntimeDefault` seccomp | pod-level `securityContext`; set to `null` to clear all defaults |
+| `securityContext` | no privilege escalation, read-only root, drop `ALL` | container-level `securityContext` for both `bootstrap` and `dolos`; set to `null` to clear all defaults |
 
 The volume claim is kept when the release is uninstalled or scaled down
 (`persistentVolumeClaimRetentionPolicy: Retain`): reinstalling over it skips
@@ -220,7 +240,44 @@ chart's own Services select on it too, so each release's Services follow the
 same admission; disable them with `serve.<api>.service.enabled: false` if the
 shared Services are all you need.
 
+## Security
+
+Pods run hardened by default:
+
+- **Pod security context (`podSecurityContext`):** `runAsNonRoot: true`,
+  `runAsUser: 10001`, `runAsGroup: 10001`, `fsGroup: 10001`,
+  `fsGroupChangePolicy: OnRootMismatch`, and
+  `seccompProfile: {type: RuntimeDefault}`.
+- **Container security context (`securityContext`, on both `bootstrap` and
+  `dolos`):** `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`,
+  and `capabilities: {drop: [ALL]}`.
+- **Service account:** `automountServiceAccountToken` is always `false`. Set
+  `serviceAccount.create: true` to create one, or `serviceAccount.name` to
+  reference an existing one.
+
+uid/gid `10001` is the `dolos` user in the Dolos image. Both containers mount
+an `emptyDir` volume named `tmp` at `/tmp` so temporary files work under the
+read-only root filesystem while the data volume remains at `/var/data`.
+
+**Upgrading from a root pod.** When a pod starts for the first time under the
+hardened defaults on a volume previously written as root, `fsGroup: 10001` with
+`fsGroupChangePolicy: OnRootMismatch` updates the volume's group ownership
+once. On a large volume (such as mainnet), that initial chown can take
+noticeable time. To keep the previous unhardened root behaviour instead, set:
+
+```yaml
+podSecurityContext: null
+securityContext: null
+```
+
+Use `null` rather than `{}`: Helm deep-merges `{}` into the chart's default
+object instead of clearing it.
+
 ## Upgrades
+
+- **A volume written by a root pod.** The hardened defaults apply `fsGroup:
+  10001` once on first start; see [Security](#security) for the ownership
+  change note and how to keep the previous root behaviour.
 
 - **A new build.** Change `image.digest` (or `image.tag`) and
   `helm upgrade`. The pod rolls; the init container finds its markers and

@@ -15,6 +15,15 @@ image:
 config:
   compatibility: v2-beta.1
 
+# Dolos pushes OTLP traces and metrics and exposes no scrape endpoint.
+# telemetry:
+#   enabled: true
+#   otlpEndpoint: http://otel-collector:4317
+#   otlpProtocol: grpc
+#   serviceName: ""
+#   metrics: true
+#   metricsIntervalSeconds: 60
+
 serve:
   minibf:
     settings:
