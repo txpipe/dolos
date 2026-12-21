@@ -54,7 +54,7 @@ Common drift patterns to look for:
 
 ## Section: CLI subcommands & operation modes
 
-Source: `src/bin/dolos/main.rs` `enum Command` plus the corresponding `mod` (`daemon.rs`, `sync.rs`, `serve.rs`, `data/`, `eval.rs`, `doctor/`, `bootstrap/`, `init.rs`, `minibf.rs`, `minikupo.rs`).
+Source: `src/bin/dolos/main.rs` `enum Command` plus the corresponding `mod` (`daemon.rs`, `sync/`, `serve.rs`, `data/`, `bootstrap/`, `cache/`, `config.rs`, `health.rs`, `init.rs`, `service.rs`).
 
 Steps:
 1. List every variant of `Command`. Note any `#[cfg(feature = "...")]` gates — `Init`, `Data`, `Bootstrap`, `Minibf`, `Minikupo` are all feature-gated, so the docs should describe them as available "when built with the corresponding feature" if the gate is non-default. (As of this writing, all five features are on by default in `Cargo.toml`.)

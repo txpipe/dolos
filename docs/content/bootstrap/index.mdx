@@ -7,21 +7,29 @@ sidebar:
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-In the context of Dolos, we use the term _bootstrap_ to refer to the process of filling Dolos's stores with the current state of the chain, rather than syncing it block by block from genesis. The bootstrap command uses a subcommand to select the source:
+In the context of Dolos, _bootstrapping_ fills Dolos's stores with the chain state ahead of following the tip, rather than syncing block by block from genesis.
+
+## Stelae snapshot (`dolos bootstrap`)
+
+For the fastest setup (minutes), configure `[bootstrap]` in `dolos.toml` — either interactively with `dolos init` or by hand — then converge the volume and start the node:
 
 ```sh
-dolos bootstrap <source>
+dolos init
+dolos bootstrap
+dolos daemon
 ```
 
-| source | what it does |
-| ------ | ------------ |
-| `stelae` | restores a Stelae snapshot: minutes, from a snapshot you can verify |
-| `mithril` | downloads a Mithril-certified ImmutableDB and replays it: hours, trusting Mithril's signers |
-| `immutabledb --source <PATH>` | replays the ImmutableDB of a local Cardano node database: hours, from a database you hold |
+`dolos bootstrap` takes no subcommands and no restore or wipe flags; every flag it accepts is listed in the [CLI reference](../reference/cli#dolos-bootstrap). It reads `[bootstrap]` from `dolos.toml` and converges the volume from the stores' own state, with no marker files:
 
-If no source is given, an interactive prompt lets you choose; without a terminal, the command exits 1 instead. Every flag of every source is listed in the [CLI reference](../reference/cli#dolos-bootstrap).
+- **Empty stores:** restores the Stelae snapshot configured in [`[bootstrap.stelae]`](../configuration/schema#bootstrapstelae), then seeds the WAL at the restored cursor.
+- **Unfinished restore:** resumes an interrupted snapshot restore from `<storage.path>/.snapshot-restore-source.json` and the progress file, skipping layers already committed, then seeds the WAL.
+- **Finished node (state cursor present):** skips the restore; if the WAL is empty or absent, seeds it from the state cursor (leaving a populated or unclean WAL untouched).
+- **Other data:** refuses, naming `dolos data reset --yes`.
+- **Cache warming:** when `[bootstrap.cache]` is configured and storage holds a node, warms `once` namespaces not yet recorded in `cache.redb`'s `cache-warmed` table and `every_start` namespaces on every run (see [Cache](../operations/cache)).
 
-A Stelae snapshot restore reads a _network root_. The Dolos snapshot is in the root's `dolos` repository and the blocks of its closed epochs are in its `blocks` repository, so `--source oci://oci.stelae.store/cardano/mainnet`, the default on mainnet, reads `cardano/mainnet/dolos` and `cardano/mainnet/blocks`. A local root has the same shape on disk:
+Without `[bootstrap]` in `dolos.toml`, `dolos bootstrap` exits `1` and names `dolos init`. To start over or replace an existing or refused dataset, clear storage first with `dolos data reset --yes` and run `dolos bootstrap` again.
+
+A Stelae snapshot restore reads a _network root_. The Dolos snapshot is in the root's `dolos` repository and the blocks of its closed epochs are in its `blocks` repository, so `source = "oci://oci.stelae.store/cardano/mainnet"` (the default on mainnet) reads `cardano/mainnet/dolos` and `cardano/mainnet/blocks`. A local root has the same shape on disk:
 
 ```text
 DIR/
@@ -29,28 +37,25 @@ DIR/
 └── blocks/   an OCI image layout: oci-layout, index.json, blobs/
 ```
 
-and is named with `--source file://DIR`. A root missing either directory is refused, naming it, before `--force` clears anything. A registry root, `--source oci://HOST/PATH`, is checked the same way before `--force` clears anything: the snapshot at `--point` must resolve, chain and tip included, with the blocks snapshot it names. The restore then reads exactly the snapshot that was checked, even if `latest` moves in the meantime.
+and is named with `source = "file://DIR"`. Before writing anything, Dolos resolves and checks the source and `point` (`latest` or `epoch-N`), chain and tip included, along with the blocks snapshot it names; a registry restore then reads that exact resolved snapshot even if `latest` moves in the meantime.
 
-Bootstrapping is optional. A node with empty stores syncs from genesis with `dolos daemon` (or `dolos sync catchup`), which takes from a few hours to several days depending on the network.
+An interrupted Stelae snapshot restore leaves no node, so `dolos bootstrap` resumes it automatically from the recorded network root, repositories, epoch and digest. Resuming is refused, naming `dolos data reset --yes`, when `[bootstrap.stelae]` (`source`, or an explicit `epoch-N` `point`; `latest` always agrees) disagrees with the record, when that snapshot is no longer in its source, when the records cannot be trusted, or when the stores no longer match: recorded layers over an archive kept on disk whose index holds none (block segments on another volume don't count) or locates its newest block in a segment file that is missing or cut short, or a WAL with entries or a state cursor other than the snapshot's, which something else wrote. Older segments lost while the newest one stays are not caught.
 
-## Existing data
+A state or archive store this release refuses (see [store identity](../architecture/data-layer#store-identity)) stops `dolos bootstrap`, naming `dolos data reset --yes`. `dolos data reset --yes` clears only `storage.path`, and refuses while any managed store or block-segment directory sits outside `storage.path` or while a running node holds the stores: stop the node first, and remove stores outside `storage.path` by hand.
 
-Every source refuses when any managed store already holds data, unless told otherwise:
+## Imperative sync (`dolos sync`)
 
-| flag | description |
-| ---- | ----------- |
-| `--force` | Replace the data: the source's inputs are resolved and checked first, then the storage root is cleared, with what an interrupted bootstrap left for `--continue` |
-| `--skip-if-data` | Exit 0 without bootstrapping when storage already holds a node |
-| `--continue` | A source's flag: resume an interrupted replay from its committed position, over the data it left, or an interrupted Stelae snapshot restore from the layers it recorded |
-| `--verbose` | Enable verbose logging output |
+To pull chain data once from a specific source instead of converging from `[bootstrap]`, use `dolos sync` and then follow the tip with `dolos daemon`:
 
-The first three exclude one another.
+| command | what it does |
+| ------- | ------------ |
+| `dolos sync upstream [--peer HOST:PORT] [--stop-epoch N]` | pulls blocks from an upstream peer up to its tip (or `--stop-epoch`) and exits |
+| `dolos sync mithril` | downloads a Mithril-certified ImmutableDB and replays it: hours, trusting Mithril's signers |
+| `dolos sync immutabledb <PATH>` | replays the ImmutableDB of a local Cardano node database: hours, from a database you hold |
 
-An interrupted Stelae snapshot restore leaves no node, so without a flag it is refused as data in the way. `stelae --continue` resumes it: the restore recorded its network root, the two repositories under it, and the snapshot's epoch and digest in `<storage.path>/.snapshot-restore-source.json`, so the resume reads that same snapshot again, from a registry by its `epoch-N` tag and never `latest`, and skips the layers it recorded. It is refused, naming `--force`, when that snapshot is no longer in its source or the records can't be trusted, as a progress file an earlier release left without a source record. It is refused too when the stores no longer match the records: recorded layers over an archive kept on disk whose index holds none (block segments kept on another volume don't count) or locates its newest block in a segment file that is missing or cut short, or a WAL with entries or a state cursor other than the snapshot's, which something else wrote. Older segments lost while the newest one stays are not caught. A run without `--continue` starts the records over before its first write. `--source` and `--point` may be left out; a different source or epoch than the record's is a usage error, and `--point latest` always agrees. With nothing recorded, `--continue` restores as a run without it into storage that holds no data, and refuses storage that holds some.
+Bootstrapping and one-off syncs are optional. A node with empty stores syncs from genesis with `dolos daemon` (or `dolos sync upstream`), which takes from a few hours to several days depending on the network.
 
-A state or archive store this release refuses (see [store identity](../architecture/data-layer#store-identity)) stops the bootstrap under every flag but `--force`, which clears it. `--force` clears only the storage root, and never a state store that fails to open for another reason, as a half-unpacked one does, or whose cursor fails to read. So beside a refused store it is refused, naming what to remove by hand, while such a state is there, or while a directory the configuration keeps outside the root holds data: a store with data, an archive that fails to open, or block segments. A directory holding no data, such as a fresh mount point or an empty store this release opens, doesn't stop it. Stop the node first: a running node holds its stores, so they fail to open, and `--force` stops at the store's own error.
-
-## Bootstrap Sources
+## Imperative Sources
 
 <CardGrid>
     <LinkCard title="Mithril Snapshot" href="./bootstrap/mithril" />

@@ -16,17 +16,17 @@ To start _Dolos_ in `daemon` mode, use the following command:
 dolos daemon
 ```
 
-## `sync catchup` mode
+## `sync upstream` mode
 
-When running in this mode, Dolos will focus on a single task: synchronizing its state from the upstream node. It serves nothing.
+When running in this mode, Dolos pulls blocks once from an upstream node up to its tip (or `--stop-epoch`) and exits. It serves nothing and submits no mempool transactions.
 
-To catch up with the upstream node and stop, use the following command:
+To catch up with the upstream node and stop, run:
 
 ```sh
-dolos sync catchup
+dolos sync upstream
 ```
 
-`sync catchup` pulls blocks until it reaches the tip the upstream peer reports, and exits 0 once the WAL and the state have committed that point; a tip that moves on meanwhile is not waited for. It prints that target to stderr when it fixes it, and the committed point when it exits. A failed connection or intersection, or a session that ends before it delivers a block or reaches the tip, is retried as `[sync.retry]` allows, except the one intersection no retry can find (see [`[sync.retry]`](../configuration/schema#syncretry)); a session that delivered something reconnects at once. Running out of retries, an interruption or any other error exits 1, and the error names the cause. A catch-up submits no mempool transactions to the peer. With `--follow` it keeps following the chain past the target instead, submitting transactions, until it is stopped or an error ends it, giving up on the upstream peer included. An emulator upstream has no tip to catch up to, so it needs `--follow` or `--stop-epoch`.
+`sync upstream` pulls blocks until it reaches the tip the upstream peer reports, and exits 0 once the WAL and the state have committed that point; a tip that moves on meanwhile is not waited for. It prints that target to stderr when it fixes it, and the committed point when it exits. A failed connection or intersection, or a session that ends before it delivers a block or reaches the tip, is retried as `[sync.retry]` allows, except the one intersection no retry can find (see [`[sync.retry]`](../configuration/schema#syncretry)); a session that delivered something reconnects at once. Running out of retries, an interruption or any other error exits 1, and the error names the cause. Pass `--peer HOST:PORT` to override `[upstream]` for that run only. An emulator upstream has no tip to catch up to, so it needs `--stop-epoch` or `--peer`. To follow the chain continuously instead, run `dolos daemon`.
 
 ## `serve` mode
 
@@ -40,14 +40,14 @@ dolos serve
 
 ## Stopping
 
-`daemon` runs until it is stopped, and so does `sync catchup --follow`; `sync catchup` alone stops at the upstream tip. Each of them also exits 1 when its sync gives up on the upstream peer under `[sync.retry]`. To stop a sync at an epoch instead, pass it as an argument; it is not part of the configuration:
+`daemon` runs until it is stopped; `sync upstream` stops at the upstream tip. Both also exit 1 when sync gives up on the upstream peer under `[sync.retry]`. To stop `sync upstream` (or `sync mithril` / `sync immutabledb`) at an epoch instead, pass `--stop-epoch` as an argument; it is not part of the configuration:
 
 | argument | effect |
 | -------- | ------ |
 | `--stop-epoch N` | stop once the ledger reaches epoch `N`, on its first block, and exit 0; reached before the upstream tip, it wins |
 
 ```sh
-dolos sync catchup --follow --stop-epoch 120
+dolos sync upstream --stop-epoch 120
 ```
 
 ## Summary of Modes
@@ -55,8 +55,7 @@ dolos sync catchup --follow --stop-epoch 120
 | mode | description |
 | ---- | ----------- |
 | `daemon` | sync + serve (all-in-one), until stopped |
-| `sync catchup` | sync from the upstream peer up to its tip, then exit |
-| `sync catchup --follow` | sync from the upstream peer until stopped, serving nothing |
+| `sync upstream` | sync from the upstream peer up to its tip, then exit |
 | `serve` | serve data through APIs only, without syncing |
 
 The `data` group inspects, recovers and rolls back the WAL (`data status`, `data recover`, `data dump wal`, `data rollback`); see the [CLI reference](../reference/cli#dolos-data).

@@ -93,8 +93,8 @@ The `dolos cache` commands work on the cache file directly, so they run with the
   - `--previous`: the keys the namespace held when it was last cleared, to restore a cache after `clear`.
   - `--scan`: the keys the namespace finds worth warming. For `totals`, every credential whose rows in a single sealed epoch reach 4,096 unit sums. For `assets`, every asset a sealed epoch first minted: the whole namespace. It refuses an archive whose seals listed assets without indexing their first mint, as seals before the asset index did, and names `dolos data rebuild --rewrite-logs` (an in-place rebuild, so run it with `--yes`). For `pool-offchain`, `drep-offchain` and `proposal-offchain`, the candidate metadata anchor hashes derived from the node's ledger state alone: non-retired pools, registered DReps and unresolved governance proposals.
 
-  `warm` makes its entries durable every 30 seconds. If it is interrupted, run it again: it skips the entries already current. An `assets` entry is current at the watermark only if it starts at the asset's first mint, so after `dolos data rebuild --rewrite-logs --yes` moves a first mint, `warm` builds that entry again. A wiped cache (`clear`, a deleted or recreated cache file) or a namespace format version bump on upgrade is repaired by the next `warm` run.
-- `dolos cache clear --namespace <ns>` wipes one namespace, and `--all` every one. The keys they held are recorded for `warm --previous`.
+  `warm` makes its entries durable every 30 seconds. If it is interrupted, run it again: it skips the entries already current. A full `--scan` warm that finishes with zero failures also records the namespace and its format version in `cache.redb`'s `cache-warmed` table (and clears any prior record if a scan fails). An `assets` entry is current at the watermark only if it starts at the asset's first mint, so after `dolos data rebuild --rewrite-logs --yes` moves a first mint, `warm` builds that entry again. A wiped cache (`clear`, a deleted or recreated cache file) or a namespace format version bump on upgrade is repaired by the next `warm` or `dolos bootstrap` run.
+- `dolos cache clear --namespace <ns>` wipes one namespace, and `--all` every one. The keys they held are recorded for `warm --previous`, and the namespace's `cache-warmed` record is removed so a `[bootstrap.cache].once` warm runs again on the next `dolos bootstrap`.
 - `dolos cache stats` prints each namespace's entries, bytes on disk, format version, and oldest and newest watermark. Hit rates are not kept on disk; read them from the metrics below.
 - `dolos cache verify` rebuilds a random sample of entries without the cache, each up to its own watermark, and compares what they answer by digest. For `assets` that leaves out the entry's cost: an entry extended across a CIP-68 reference token's update counts the blocks of both walks, where one built afresh counts the last. For `pool-offchain`, `drep-offchain` and `proposal-offchain`, it checks each sampled stored body by re-hashing it (blake2b-256) against its key without opening the anchors archive. It prints each mismatch and exits non-zero on any. `--namespace` checks one namespace, and `--sample` sets how many entries it rebuilds per namespace (100 by default).
 
@@ -130,44 +130,47 @@ The archive holds what publishers obtained from on-chain URLs (and initial backf
 
 ### Running `warm` at startup
 
-Because the cache commands work on the cache file directly while the node is stopped, in Kubernetes they typically run in an init container after the snapshot restore, before `dolos daemon` starts.
+`dolos bootstrap` warms namespaces declared under [`[bootstrap.cache]`](../configuration/schema#bootstrapcache) in `dolos.toml` automatically after restoring or verifying the stores, with no wrapper shell script or external marker files.
 
-**Full history (`history.mode = "full"`, the default):** warm `totals` beside the three metadata namespaces:
+Two lifecycles are available, with fixed failure behaviour:
+
+- **`once`** warms a namespace once per volume and namespace format version. When a `once` namespace finishes warming with zero failures, `dolos bootstrap` records `(version, timestamp)` in the `cache-warmed` table of `cache.redb`. Later `dolos bootstrap` runs see that matching record and skip the namespace without scanning or contacting the anchors registry. If a `once` warm fails, `dolos bootstrap` stops with exit `1` and leaves `cache-warmed` unstamped so the next run retries it.
+- **`every_start`** warms a namespace on every `dolos bootstrap` run without recording to `cache-warmed`. If an `every_start` warm fails (for example, during a transient anchors-registry outage), `dolos bootstrap` logs a warning and continues so `dolos daemon` can still start and fetch missing anchors on demand.
+
+When `dolos bootstrap` opens a `cache.redb` written before `cache-warmed` existed (for example, a `v2-beta.1` volume), it adopts any `once` namespace that already holds entries under the current format version directly into `cache-warmed` instead of re-warming it.
+
+To re-arm a `once` warm on an existing volume, run `dolos cache clear --namespace <ns>` (or `--all`): clearing wipes the namespace's entries and removes its `cache-warmed` record, so the next `dolos bootstrap` warms it again. Deleting `cache.redb` or upgrading to a build that bumps the namespace's format version has the same effect.
+
+**Full history (`history.mode = "full"`, the default):** configure `totals` (and optionally `assets`) under `once`, and the off-chain metadata namespaces under `every_start`:
+
+```toml
+[bootstrap.stelae]
+
+[bootstrap.cache]
+once = ["totals"]
+every_start = ["pool-offchain", "drep-offchain", "proposal-offchain"]
+```
+
+**Rolling history (`history.mode = "rolling"`):** omit `totals` and `assets`, which are off on pruned nodes and rejected on configuration load when listed in `[bootstrap.cache]`:
+
+```toml
+[bootstrap.stelae]
+
+[bootstrap.cache]
+every_start = ["pool-offchain", "drep-offchain", "proposal-offchain"]
+```
+
+In Kubernetes, run `dolos bootstrap` directly as the init container command with no shell script:
 
 ```yaml
 initContainers:
-  - name: bootstrap-and-warm
+  - name: bootstrap
     image: ghcr.io/txpipe/dolos:<version>
     workingDir: /data
-    command: ["/bin/sh", "-ec"]
-    args:
-      - |
-        dolos --config /etc/dolos/dolos.toml bootstrap --skip-if-data stelae
-        dolos --config /etc/dolos/dolos.toml cache warm --namespace totals --scan
-        for ns in pool-offchain drep-offchain proposal-offchain; do
-          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
-        done
+    args: ["--config", "/etc/dolos/dolos.toml", "bootstrap"]
 ```
 
-**Rolling history (`history.mode = "rolling"`):** omit the `totals` line. On a rolling-history node, `totals` is off (see [Pruned nodes](#pruned-nodes)) and `cache warm --namespace totals --scan` exits `1`, which would abort the `sh -e` script before any metadata warm runs. Run only the restore and the three metadata namespaces:
-
-```yaml
-initContainers:
-  - name: bootstrap-and-warm
-    image: ghcr.io/txpipe/dolos:<version>
-    workingDir: /data
-    command: ["/bin/sh", "-ec"]
-    args:
-      - |
-        dolos --config /etc/dolos/dolos.toml bootstrap --skip-if-data stelae
-        for ns in pool-offchain drep-offchain proposal-offchain; do
-          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
-        done
-```
-
-Run the `warm` steps with **no marker file**: `warm` skips entries already current on disk, opens no anchors source when every candidate anchor is already cached, picks up newly registered anchors from newer snapshots, and automatically repairs a wiped cache or a namespace format version bump after an upgrade.
-
-Note when init containers run in Kubernetes: regular `initContainers` run on every **Pod initialization** (a fresh Pod, Pod recreation, rollout, or reschedule), **not** when Kubernetes restarts only the `dolos daemon` application container inside an existing Pod after a crash. If you want archive warming to run on **every daemon start** — including in-place container restarts after a crash or cache wipe — keep `bootstrap --skip-if-data stelae` in the init container and run the offline `warm` sequence in the main container's startup command before `exec dolos daemon`:
+Note when init containers run in Kubernetes: regular `initContainers` run on every **Pod initialization** (a fresh Pod, Pod recreation, rollout, or reschedule), **not** when Kubernetes restarts only the `dolos daemon` application container inside an existing Pod after a crash. If you want `every_start` warming to also run on in-place container restarts after a crash or cache wipe, run `dolos bootstrap` before `exec dolos daemon` in the main container:
 
 ```yaml
 containers:
@@ -177,24 +180,11 @@ containers:
     command: ["/bin/sh", "-ec"]
     args:
       - |
-        for ns in pool-offchain drep-offchain proposal-offchain; do
-          dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan
-        done
+        dolos --config /etc/dolos/dolos.toml bootstrap
         exec dolos --config /etc/dolos/dolos.toml daemon
 ```
 
-On full-history nodes, you can place `dolos --config /etc/dolos/dolos.toml cache warm --namespace totals --scan` before the metadata loop here as well, or keep it in the init container.
-
-Whether a failed metadata `warm` stops the node is the startup script's choice:
-
-- **Stop on failure** (as above, under `sh -e`): a registry outage or refused layer fails the startup step — holding the Pod in init, or preventing `dolos daemon` from starting in the main-container pattern — until the problem is resolved, ensuring the node does not start without archive warming.
-- **Start anyway**: append `|| true` only to the metadata `warm` calls — leaving `bootstrap` (and, on full-history nodes, `totals`) under `sh -e` — so a temporary archive or registry failure does not block startup; bodies already on disk remain cached, missing ones are fetched on demand by the running node, and the next Pod initialization (for the init-container pattern) or next daemon start (for the main-container startup pattern) tries the archive again:
-
-```sh
-for ns in pool-offchain drep-offchain proposal-offchain; do
-  dolos --config /etc/dolos/dolos.toml cache warm --namespace "$ns" --scan || true
-done
-```
+Because `dolos bootstrap` converges from the stores' own state and `cache-warmed`, it skips an already-restored snapshot and any `once` namespaces already warmed, picks up newly registered anchors for `every_start` namespaces, and still blocks startup only if the store step or a `once` warm fails.
 
 ## Metrics
 

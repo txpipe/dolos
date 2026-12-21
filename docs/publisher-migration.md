@@ -21,7 +21,7 @@ only the restoring side. The supported command surface is:
 - `stelae-publisher digest` for deterministic local reproduction;
 - `stelae-publisher verify [--reproduce]` for transport and store-backed checks;
 - `stelae-publisher inspect` for repository metadata; and
-- `dolos bootstrap stelae` for directory or OCI restoration.
+- `dolos bootstrap` (with `[bootstrap.stelae]`) for directory or OCI restoration.
 
 The Dolos library functions behind them (`export::{digest_document,
 verify_reproduction}`, `registry::Repository::{inspect, verify}`) stay.

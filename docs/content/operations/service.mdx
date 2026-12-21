@@ -48,6 +48,18 @@ To change an installation, such as after editing the configuration's paths or mo
 A system unit runs as root, so root owns what it writes under its storage directory, and `dolos` commands run as another user cannot change that data. A user unit stops when the user logs out unless lingering is enabled (`loginctl enable-linger`).
 </Aside>
 
+### Bootstrapping before start
+
+`dolos service install` writes `ExecStart=` for `dolos daemon` alone. If the configuration includes [`[bootstrap]`](../configuration/schema#bootstrap), you can have systemd converge the stores and warm caches on every start via a drop-in (`systemctl edit dolos-<name>.service`, adding `--user` for a user unit) with `ExecStartPre=`:
+
+```ini
+[Service]
+ExecStartPre=/opt/dolos/bin/dolos -c /srv/dolos/preview/dolos.toml bootstrap
+TimeoutStartSec=30min
+```
+
+Because `dolos bootstrap` is convergent, an already-restored node skips the snapshot restore and any `[bootstrap.cache].once` namespaces already recorded in `cache-warmed`, runs `[bootstrap.cache].every_start`, and hands off to `dolos daemon`. Give `TimeoutStartSec=` enough headroom for the initial snapshot restore on an empty volume.
+
 ## Uninstalling
 
 ```sh
