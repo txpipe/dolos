@@ -1,13 +1,11 @@
 Download a Mithril-certified ImmutableDB and replay it
 
-Usage: dolos bootstrap mithril [OPTIONS]
+Usage: dolos sync mithril [OPTIONS]
 
 Options:
       --aggregator <URL>
           the Mithril aggregator to download from; defaults to the configured network's, and is
           required for a custom network [env: DOLOS_MITHRIL_AGGREGATOR=]
-      --verbose
-          Enable verbose logging output
       --genesis-vkey <KEY>
           the aggregator's genesis verification key, JSON-hex encoded; defaults to the configured
           network's, and is required for a custom network [env: DOLOS_MITHRIL_GENESIS_VKEY=]
@@ -30,6 +28,8 @@ Options:
           Stop once the ledger reaches this epoch
   -c, --config <CONFIG>
           
+      --verbose
+          Enable verbose logging output
       --chunk-size <CHUNK_SIZE>
           Number of blocks to process in each chunk, more is faster but uses more memory [default:
           500]

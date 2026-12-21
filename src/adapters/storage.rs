@@ -3361,7 +3361,7 @@ mod tests {
             "dolos data reset --yes",
             "dolos bootstrap",
             "[bootstrap.stelae]",
-            "dolos bootstrap immutabledb --source <db>",
+            "dolos sync immutabledb <db>",
         ] {
             assert!(message.contains(remedy), "{message}");
         }

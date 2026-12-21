@@ -1,5 +1,4 @@
-//! The ImmutableDB replay `bootstrap mithril` and `bootstrap immutabledb`
-//! share.
+//! The ImmutableDB replay `sync mithril` and `sync immutabledb` share.
 //!
 //! A Cardano node's immutable chunks, read in order and fed through
 //! [`BulkReplaySession`] from the origin, or from the position an earlier
@@ -36,6 +35,10 @@ pub struct ReplayOptions {
     #[arg(long, value_name = "N")]
     pub stop_epoch: Option<u64>,
 
+    /// Enable verbose logging output
+    #[arg(long, action)]
+    pub verbose: bool,
+
     /// Number of blocks to process in each chunk, more is faster but uses
     /// more memory
     #[arg(
@@ -51,6 +54,7 @@ impl Default for ReplayOptions {
         Self {
             resume: false,
             stop_epoch: None,
+            verbose: false,
             chunk_size: 500,
         }
     }
@@ -130,7 +134,7 @@ impl Placed {
     fn holding(self, dir: &Path, name: &str, store: &Path) -> miette::Report {
         match self {
             Placed::Database => miette::miette!(
-                "the {name} at {} lies in the database at {}, and the bootstrap writes there",
+                "the {name} at {} lies in the database at {}, and the replay writes there",
                 store.display(),
                 dir.display()
             ),

@@ -41,7 +41,8 @@ enum Command {
     /// Run the node in all its glory
     Daemon(daemon::Args),
 
-    /// Sync from the upstream peer, and inspect, recover or roll back the WAL
+    /// Sync from an upstream peer, Mithril or a local ImmutableDB, and inspect,
+    /// recover or roll back the WAL
     #[command(arg_required_else_help = true)]
     Sync(sync::Args),
 
@@ -61,8 +62,7 @@ enum Command {
     /// Install the node as an OS service, or uninstall it
     Service(service::Args),
 
-    /// Converge the node's stores from `[bootstrap]` in the configuration, or
-    /// replay from Mithril or a local ImmutableDB
+    /// Converge the node's stores from `[bootstrap]` in the configuration
     Bootstrap(bootstrap::Args),
 
     /// Check that the running node is live, or ready to serve, from its

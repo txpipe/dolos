@@ -1,5 +1,5 @@
 //! Node-level workloads: a `dolos` binary driven through the paths an
-//! operator's node takes — `bootstrap immutabledb` over a node immutable
+//! operator's node takes — `sync immutabledb` over a node immutable
 //! directory for ingestion, and `serve` with minibf for reads — so two
 //! revisions can be measured on the same host, corpus, durability and
 //! concurrency. The binaries are given as `LABEL=PATH[:STORAGE_VERSION]`,
@@ -951,7 +951,7 @@ impl Selection {
     }
 }
 
-/// One measured `bootstrap immutabledb` over a staged database: its shape
+/// One measured `sync immutabledb` over a staged database: its shape
 /// and what the corpus says about the blocks it covers.
 #[derive(Clone, Copy)]
 struct ImportJob<'a> {
@@ -962,7 +962,7 @@ struct ImportJob<'a> {
     name: &'a str,
 }
 
-/// A Cardano node database over the corpus at `immutable`, as `bootstrap
+/// A Cardano node database over the corpus at `immutable`, as `sync
 /// immutabledb` reads one: the corpus linked in as `immutable/`, beside the
 /// `magic` it is for.
 fn stage_database(dir: &Path, immutable: &Path, magic: u64) -> io::Result<()> {
@@ -1056,7 +1056,7 @@ impl Instance {
         cmd
     }
 
-    /// `dolos bootstrap immutabledb`, measured.
+    /// `dolos sync immutabledb`, measured.
     fn import(&self, bin: &Bin, job: &ImportJob) -> io::Result<Value> {
         let ImportJob {
             database,
@@ -1068,7 +1068,7 @@ impl Instance {
         let mut cmd = self.command(bin);
         let metrics_path = self.dir.join("import-metrics.json");
         cmd.env("DOLOS_ARCHIVE_BENCH_METRICS", &metrics_path);
-        cmd.args(["bootstrap", "immutabledb", "--source"])
+        cmd.args(["sync", "immutabledb"])
             .arg(database)
             .arg("--chunk-size")
             .arg(chunk.to_string());
@@ -1078,7 +1078,7 @@ impl Instance {
         let wall = started.elapsed().as_secs_f64();
         if usage.status != 0 {
             return Err(io::Error::other(format!(
-                "{} bootstrap immutabledb exited with {}",
+                "{} sync immutabledb exited with {}",
                 bin.label, usage.status
             )));
         }

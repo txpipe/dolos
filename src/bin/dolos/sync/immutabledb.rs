@@ -1,6 +1,6 @@
-//! `dolos bootstrap immutabledb` — replay a local Cardano node's ImmutableDB.
+//! `dolos sync immutabledb` — replay a local Cardano node's ImmutableDB.
 //!
-//! The replay is the one `bootstrap mithril` runs after its download; what
+//! The replay is the one `sync mithril` runs after its download; what
 //! only this command has is the trust story. Nothing certifies a local
 //! database, so the one check is that it belongs to the configured network:
 //! the magic cardano-node and a Mithril download record beside `immutable/`
@@ -22,8 +22,8 @@ pub struct Args {
     /// the Cardano node database directory to replay: the one holding
     /// `immutable/` and `protocolMagicId`, as cardano-node and a Mithril
     /// download leave it. Only read, never written
-    #[arg(long, value_name = "PATH")]
-    pub source: PathBuf,
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
 
     #[command(flatten)]
     pub replay: ReplayOptions,
@@ -39,9 +39,9 @@ pub(super) fn resolve(config: &RootConfig, args: &Args) -> miette::Result<PathBu
         Protocol::Cardano => u64::from(crate::common::open_genesis(config)?.network_magic()),
     };
 
-    let db = dolos::storage::resolve_parent_dirs(&args.source)
+    let db = dolos::storage::resolve_parent_dirs(&args.path)
         .into_diagnostic()
-        .context("resolving --source")?;
+        .context("resolving database path")?;
 
     let immutable = super::immutable::check_database(config, &db, args.replay.resume)?;
 
@@ -51,7 +51,7 @@ pub(super) fn resolve(config: &RootConfig, args: &Args) -> miette::Result<PathBu
         miette::bail!(
             "the ImmutableDB at {} is for network magic {found}, and this node's configuration \
              is for network magic {expected}",
-            args.source.display()
+            args.path.display()
         );
     }
 
@@ -87,7 +87,7 @@ pub(super) fn run(
     feedback: &Feedback,
 ) -> miette::Result<()> {
     match super::immutable::replay_immutabledb(config, immutable, args.replay, feedback)? {
-        Replayed::Tip => tracing::info!("bootstrap complete, run `dolos daemon` to start the node"),
+        Replayed::Tip => tracing::info!("sync complete, run `dolos daemon` to start the node"),
         Replayed::StopEpoch => {
             tracing::info!("stop epoch reached, `--continue` resumes the replay")
         }

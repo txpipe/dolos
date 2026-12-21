@@ -240,7 +240,7 @@ const REFUSED_HELP: &str = "rebuild the state from the archive with `dolos data 
 const DISCARD_HELP: &str =
     "pass `--discard-wal` to reset the WAL to the state cursor, losing its rollback history";
 
-const SYNC_HELP: &str = "a sync with `dolos sync catchup` brings the stores together";
+const SYNC_HELP: &str = "a sync with `dolos sync upstream` brings the stores together";
 
 fn slot(slot: Option<BlockSlot>) -> String {
     slot.map_or("empty".to_string(), |slot| format!("slot {slot}"))

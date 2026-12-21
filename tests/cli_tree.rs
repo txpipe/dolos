@@ -23,10 +23,10 @@ const TREE: &[&[&str]] = &[
     &["serve"],
     &["health"],
     &["bootstrap"],
-    &["bootstrap", "mithril"],
-    &["bootstrap", "immutabledb"],
     &["sync"],
-    &["sync", "catchup"],
+    &["sync", "upstream"],
+    &["sync", "mithril"],
+    &["sync", "immutabledb"],
     &["sync", "status"],
     &["sync", "recover"],
     &["sync", "dump"],
@@ -62,6 +62,9 @@ const REMOVED: &[&[&str]] = &[
     &["bootstrap", "relay"],
     &["bootstrap", "snapshot"],
     &["bootstrap", "stelae"],
+    &["bootstrap", "mithril"],
+    &["bootstrap", "immutabledb"],
+    &["sync", "catchup"],
     &["data", "summary"],
     &["data", "export"],
     &["data", "import-archive"],
@@ -204,23 +207,35 @@ fn every_help_matches_its_fixture() {
     assert_eq!(present, named, "fixtures for commands outside the tree");
 }
 
-/// `bootstrap` and `bootstrap immutabledb` are built without the `mithril`
-/// feature; only `bootstrap mithril` needs it.
+/// `bootstrap` takes no subcommands; `sync` lists `upstream`, `immutabledb`,
+/// `status`, `recover`, `rollback`, plus `mithril` and `dump` by feature.
 #[test]
-#[cfg(feature = "utils")]
-fn bootstrap_lists_its_sources_by_feature() {
-    let mut expected = BTreeSet::from(["immutabledb".to_owned()]);
+fn sync_lists_its_sources_by_feature() {
+    assert!(listed(&help(&["bootstrap"])).is_empty());
+
+    let mut expected = BTreeSet::from([
+        "upstream".to_owned(),
+        "immutabledb".to_owned(),
+        "status".to_owned(),
+        "recover".to_owned(),
+        "rollback".to_owned(),
+    ]);
 
     if cfg!(feature = "mithril") {
         expected.insert("mithril".to_owned());
     }
 
-    assert_eq!(listed(&help(&["bootstrap"])), expected);
+    if cfg!(feature = "utils") {
+        expected.insert("dump".to_owned());
+    }
 
-    help(&["bootstrap", "immutabledb"]);
+    assert_eq!(listed(&help(&["sync"])), expected);
+
+    help(&["sync", "upstream"]);
+    help(&["sync", "immutabledb"]);
 
     if !cfg!(feature = "mithril") {
-        let output = dolos(&["bootstrap", "mithril", "--help"]);
+        let output = dolos(&["sync", "mithril", "--help"]);
         assert_eq!(output.status.code(), Some(2));
     }
 }
@@ -232,10 +247,12 @@ fn removed_commands_are_unknown() {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert_eq!(output.status.code(), Some(2), "{path:?}: {stderr}");
-        assert!(
-            stderr.contains("unrecognized subcommand"),
-            "{path:?}: {stderr}"
-        );
+        let expected = if path.first() == Some(&"bootstrap") && path.len() > 1 {
+            "unexpected argument"
+        } else {
+            "unrecognized subcommand"
+        };
+        assert!(stderr.contains(expected), "{path:?}: {stderr}");
         assert!(output.stdout.is_empty(), "{path:?}");
     }
 }

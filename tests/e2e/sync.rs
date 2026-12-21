@@ -54,17 +54,17 @@ fn daemon_syncs(workspace: &ScenarioWorkspace) {
     );
 }
 
-/// `dolos sync catchup --stop-epoch 1` from genesis ends once the ledger enters
-/// epoch 1, so the state tip is past the first epoch boundary. Chain-sync
-/// asks for one header at a time, so the run takes minutes over a remote
-/// relay.
+/// `dolos sync upstream --stop-epoch 1` from genesis ends once the ledger
+/// enters epoch 1, so the state tip is past the first epoch boundary.
+/// Chain-sync asks for one header at a time, so the run takes minutes over a
+/// remote relay.
 fn sync_passes_the_first_epoch_boundary(workspace: &ScenarioWorkspace) {
     write_custom_genesis(workspace);
 
     let mut cmd = prepare_scenario_process(workspace);
 
     let handle = cmd
-        .args(["sync", "catchup", "--stop-epoch", "1"])
+        .args(["sync", "upstream", "--stop-epoch", "1"])
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -97,7 +97,7 @@ fn sync_passes_the_first_epoch_boundary(workspace: &ScenarioWorkspace) {
 }
 
 // ===========================================================================
-// `sync catchup` against a local peer
+// `sync upstream` against a local peer
 //
 // The test process serves a synthetic chain (`dolos_testing::peer`), so these
 // need no relay and run in seconds.
@@ -130,9 +130,9 @@ fn spawn_dolos(workspace: &ScenarioWorkspace, args: &[&str], log: &str) -> Proce
     ProcessGuard::new(handle)
 }
 
-/// `dolos sync catchup <args>`, logged as [`spawn_dolos`] does.
-fn spawn_catchup(workspace: &ScenarioWorkspace, args: &[&str], log: &str) -> ProcessGuard {
-    let args = [&["sync", "catchup"], args].concat();
+/// `dolos sync upstream <args>`, logged as [`spawn_dolos`] does.
+fn spawn_upstream(workspace: &ScenarioWorkspace, args: &[&str], log: &str) -> ProcessGuard {
+    let args = [&["sync", "upstream"], args].concat();
     spawn_dolos(workspace, &args, log)
 }
 
@@ -160,13 +160,13 @@ fn wait_for_exit(guard: &mut ProcessGuard, limit: Duration) -> ExitStatus {
     }
 }
 
-/// The slot of the target `sync catchup` printed: `target: slot N, block H`.
+/// The slot of the target `sync upstream` printed: `target: slot N, block H`.
 fn printed_target(log: &str) -> Option<u64> {
     let (_, rest) = log.split_once("target: slot ")?;
     rest.split(',').next()?.parse().ok()
 }
 
-/// `sync catchup` against a peer whose tip keeps advancing exits 0 once the
+/// `sync upstream` against a peer whose tip keeps advancing exits 0 once the
 /// stores commit the tip it reached, which `sync status` then shows.
 fn catchup_commits_the_tip_it_reaches(workspace: &ScenarioWorkspace) {
     let peer = local_peer(
@@ -178,7 +178,7 @@ fn catchup_commits_the_tip_it_reaches(workspace: &ScenarioWorkspace) {
         },
     );
 
-    let mut guard = spawn_catchup(workspace, &[], "catchup.log");
+    let mut guard = spawn_upstream(workspace, &[], "catchup.log");
     let status = wait_for_exit(&mut guard, Duration::from_secs(120));
     let log = read_log(workspace, "catchup.log");
 
@@ -206,7 +206,7 @@ fn catchup_commits_the_tip_it_reaches(workspace: &ScenarioWorkspace) {
     assert!(peer.tip().slot() >= target);
 }
 
-/// An upstream that stops mid-run, with no retries left, ends `sync catchup`
+/// An upstream that stops mid-run, with no retries left, ends `sync upstream`
 /// with a failure, short of any target.
 fn catchup_fails_once_its_upstream_stops(workspace: &ScenarioWorkspace) {
     let peer = local_peer(
@@ -218,7 +218,7 @@ fn catchup_fails_once_its_upstream_stops(workspace: &ScenarioWorkspace) {
         },
     );
 
-    let mut guard = spawn_catchup(workspace, &[], "catchup.log");
+    let mut guard = spawn_upstream(workspace, &[], "catchup.log");
     let status = wait_for_exit(&mut guard, Duration::from_secs(120));
     let log = read_log(workspace, "catchup.log");
 
@@ -304,9 +304,9 @@ fn daemon_fails_once_its_upstream_is_unreachable(workspace: &ScenarioWorkspace) 
     );
 }
 
-/// `sync catchup --follow` whose peer drops every tx-submission session, and
-/// nothing else, ends on the submit stage's give-up, which it names.
-fn follow_fails_once_the_submit_stage_gives_up(workspace: &ScenarioWorkspace) {
+/// `daemon` whose peer drops every tx-submission session, and nothing else,
+/// ends on the submit stage's give-up, which it names.
+fn daemon_fails_once_the_submit_stage_gives_up(workspace: &ScenarioWorkspace) {
     let peer = local_peer(
         workspace,
         PeerOptions {
@@ -316,81 +316,16 @@ fn follow_fails_once_the_submit_stage_gives_up(workspace: &ScenarioWorkspace) {
         },
     );
 
-    let mut guard = spawn_catchup(workspace, &["--follow"], "follow.log");
+    let mut guard = spawn_dolos(workspace, &["daemon"], "daemon-submit.log");
     let status = wait_for_exit(&mut guard, Duration::from_secs(60));
-    let log = read_log(workspace, "follow.log");
+    let log = read_log(workspace, "daemon-submit.log");
 
     assert_eq!(status.code(), Some(1), "{log}");
     assert!(
-        log.contains(
-            "the sync ended while following the chain: the submit stage gave up on the upstream peer"
-        ),
+        log.contains("the sync stopped: the submit stage gave up on the upstream peer"),
         "{log}"
     );
     assert_eq!(peer.tx_submissions(), 1, "no retries are configured");
-}
-
-/// `sync catchup --follow` runs on past the target it commits, until Ctrl-C
-/// ends it, which is not a success.
-fn follow_runs_past_the_target(workspace: &ScenarioWorkspace) {
-    let peer = local_peer(
-        workspace,
-        PeerOptions {
-            initial_blocks: 100,
-            produce_every: Some(Duration::from_millis(100)),
-            ..Default::default()
-        },
-    );
-
-    let mut guard = spawn_catchup(workspace, &["--follow"], "follow.log");
-
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !read_log(workspace, "follow.log").contains("target committed") {
-        assert!(
-            guard
-                .try_wait()
-                .expect("failed to query process status")
-                .is_none(),
-            "--follow exited before committing the target: {}",
-            read_log(workspace, "follow.log")
-        );
-        assert!(Instant::now() < deadline, "the target was never committed");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    let target = printed_target(&read_log(workspace, "follow.log")).expect("no target printed");
-
-    std::thread::sleep(Duration::from_secs(3));
-    assert!(
-        guard
-            .try_wait()
-            .expect("failed to query process status")
-            .is_none(),
-        "--follow exited on its own"
-    );
-
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(guard.id() as i32),
-        nix::sys::signal::Signal::SIGINT,
-    )
-    .expect("failed to interrupt the process");
-
-    let status = wait_for_exit(&mut guard, Duration::from_secs(60));
-    let log = read_log(workspace, "follow.log");
-    assert_eq!(status.code(), Some(1), "{log}");
-    assert!(
-        log.contains("interrupted while following the chain"),
-        "{log}"
-    );
-
-    let summary = fetch_summary(workspace);
-    assert!(
-        summary.state.tip_slot.is_some_and(|tip| tip > target),
-        "the state tip {:?} did not move past the target, slot {target}",
-        summary.state.tip_slot
-    );
-
-    drop(peer);
 }
 
 macro_rules! test_for_scenario {
@@ -426,11 +361,6 @@ test_for_scenario!(
     7
 );
 test_for_scenario!(
-    follow_runs_past_the_target_for_preview_local_peer,
-    follow_runs_past_the_target,
-    7
-);
-test_for_scenario!(
     daemon_fails_once_its_sync_gives_up_for_preview_local_peer,
     daemon_fails_once_its_sync_gives_up,
     7
@@ -441,8 +371,8 @@ test_for_scenario!(
     7
 );
 test_for_scenario!(
-    follow_fails_once_the_submit_stage_gives_up_for_preview_local_peer,
-    follow_fails_once_the_submit_stage_gives_up,
+    daemon_fails_once_the_submit_stage_gives_up_for_preview_local_peer,
+    daemon_fails_once_the_submit_stage_gives_up,
     7
 );
 

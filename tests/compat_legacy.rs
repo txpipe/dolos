@@ -26,7 +26,7 @@ const COMMANDS: [&[&str]; 3] = [
 const REMEDIES: [&str; 3] = [
     "dolos data reset --yes",
     "dolos bootstrap",
-    "dolos bootstrap immutabledb --source <db>",
+    "dolos sync immutabledb <db>",
 ];
 
 /// How long a command may run before it counts as admitted: a refusal comes

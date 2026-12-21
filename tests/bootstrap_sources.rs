@@ -145,19 +145,19 @@ impl Fixture {
     }
 }
 
-/// `dolos bootstrap <flags> immutabledb --source <source> <extra>`.
+/// `dolos sync immutabledb <source> <extra>`.
 fn immutabledb(node: &Node, source: &str, extra: &[&str]) -> std::process::Output {
-    let mut args = vec!["bootstrap", "immutabledb", "--source", source];
+    let mut args = vec!["sync", "immutabledb", source];
     args.extend_from_slice(extra);
     node.run(&args)
 }
 
-/// `bootstrap mithril` over a database already on disk, with no download and
+/// `sync mithril` over a database already on disk, with no download and
 /// no certificate check.
 #[cfg(feature = "mithril")]
 fn mithril(node: &Node, source: &str, extra: &[&str]) -> std::process::Output {
     let mut args = vec![
-        "bootstrap",
+        "sync",
         "mithril",
         "--skip-download",
         "--skip-validation",
@@ -338,16 +338,14 @@ fn replay_sources_refuse_existing_data_and_reset_clears_it() {
     let source = fixture.source();
 
     #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
-    let mut sources: Vec<(&str, Vec<&str>)> = vec![(
-        "immutabledb",
-        vec!["bootstrap", "immutabledb", "--source", &source],
-    )];
+    let mut sources: Vec<(&str, Vec<&str>)> =
+        vec![("immutabledb", vec!["sync", "immutabledb", &source])];
 
     #[cfg(feature = "mithril")]
     sources.push((
         "mithril",
         vec![
-            "bootstrap",
+            "sync",
             "mithril",
             "--skip-download",
             "--skip-validation",
@@ -415,20 +413,10 @@ fn data_without_a_node_is_refused_naming_data_reset() {
 
     #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
     let mut sources: Vec<(&str, Vec<&str>, bool)> = vec![
-        (
-            "immutabledb",
-            vec!["bootstrap", "immutabledb", "--source", &source],
-            true,
-        ),
+        ("immutabledb", vec!["sync", "immutabledb", &source], true),
         (
             "immutabledb --continue",
-            vec![
-                "bootstrap",
-                "immutabledb",
-                "--source",
-                &source,
-                "--continue",
-            ],
+            vec!["sync", "immutabledb", &source, "--continue"],
             true,
         ),
         ("bootstrap", vec!["bootstrap"], false),
@@ -438,7 +426,7 @@ fn data_without_a_node_is_refused_naming_data_reset() {
     sources.push((
         "mithril --continue",
         vec![
-            "bootstrap",
+            "sync",
             "mithril",
             "--skip-download",
             "--skip-validation",
@@ -1186,7 +1174,7 @@ fn replay_refuses_an_unusable_source_before_writing() {
         for (dir, named) in &dirs {
             let dir = dir.display().to_string();
             let output = node.run(&[
-                "bootstrap",
+                "sync",
                 "mithril",
                 "--download-dir",
                 &dir,
@@ -1432,11 +1420,11 @@ fn data_reset_removes_an_interrupted_restores_records_for_replay() {
     let source = fixture.source();
 
     #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
-    let mut replays: Vec<Vec<&str>> = vec![vec!["bootstrap", "immutabledb", "--source", &source]];
+    let mut replays: Vec<Vec<&str>> = vec![vec!["sync", "immutabledb", &source]];
 
     #[cfg(feature = "mithril")]
     replays.push(vec![
-        "bootstrap",
+        "sync",
         "mithril",
         "--skip-download",
         "--skip-validation",
@@ -1628,7 +1616,7 @@ fn a_directory_in_the_source_that_cant_be_listed_is_passed_over() {
 #[test]
 fn an_empty_download_directory_is_a_usage_error() {
     let node = Node::new();
-    let output = node.run(&["bootstrap", "mithril", "--download-dir", ""]);
+    let output = node.run(&["sync", "mithril", "--download-dir", ""]);
 
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(
@@ -1638,8 +1626,10 @@ fn an_empty_download_directory_is_a_usage_error() {
     );
 }
 
-/// Retired flags (`--force`, `--skip-if-data`), the retired `stelae`
-/// subcommand, and top-level `--continue` are usage errors (exit 2).
+/// Retired flags (`--force`, `--skip-if-data`, `--continue`), retired
+/// subcommands (`bootstrap stelae|mithril|immutabledb`, `sync catchup`),
+/// `sync immutabledb --source`, and `sync upstream --follow` are usage errors
+/// (exit 2).
 #[test]
 fn retired_surface_and_misplaced_continue_are_usage_errors() {
     let fixture = Fixture::new();
@@ -1652,21 +1642,11 @@ fn retired_surface_and_misplaced_continue_are_usage_errors() {
         &["bootstrap", "--skip-if-data"][..],
         &["bootstrap", "stelae"][..],
         &["bootstrap", "stelae", "--continue"][..],
-        &[
-            "bootstrap",
-            "--continue",
-            "immutabledb",
-            "--source",
-            &source,
-        ][..],
-        &["bootstrap", "--force", "immutabledb", "--source", &source][..],
-        &[
-            "bootstrap",
-            "--skip-if-data",
-            "immutabledb",
-            "--source",
-            &source,
-        ][..],
+        &["bootstrap", "mithril"][..],
+        &["bootstrap", "immutabledb", &source][..],
+        &["sync", "catchup"][..],
+        &["sync", "immutabledb", "--source", &source][..],
+        &["sync", "upstream", "--follow"][..],
     ] {
         let output = node.run(args);
         assert_eq!(
@@ -1726,11 +1706,19 @@ fn a_foreign_source_is_refused_before_any_write() {
 }
 
 #[test]
-fn bootstrap_lists_its_replay_sources_and_no_retired_flags() {
-    let output = Node::new().run(&["bootstrap", "--help"]);
-    let help = assert_ok(&output);
+fn bootstrap_lists_no_subcommands_or_retired_flags_and_sync_lists_its_sources() {
+    let node = Node::new();
 
-    let commands: Vec<_> = help
+    let output = node.run(&["bootstrap", "--help"]);
+    let help = assert_ok(&output);
+    assert!(!help.contains("Commands:"), "{help}");
+    assert!(!help.contains("--force"), "{help}");
+    assert!(!help.contains("--skip-if-data"), "{help}");
+    assert!(!help.contains("--continue"), "{help}");
+
+    let output = node.run(&["sync", "--help"]);
+    let sync_help = assert_ok(&output);
+    let commands: Vec<_> = sync_help
         .lines()
         .skip_while(|line| !line.starts_with("Commands:"))
         .skip(1)
@@ -1739,13 +1727,8 @@ fn bootstrap_lists_its_replay_sources_and_no_retired_flags() {
         .filter(|command| *command != "help")
         .collect();
 
-    let expected = [
-        #[cfg(feature = "mithril")]
-        "mithril",
-        "immutabledb",
-    ];
-
-    assert_eq!(commands, expected, "{help}");
-    assert!(!help.contains("--force"), "{help}");
-    assert!(!help.contains("--skip-if-data"), "{help}");
+    assert!(commands.contains(&"upstream"), "{sync_help}");
+    assert!(commands.contains(&"immutabledb"), "{sync_help}");
+    #[cfg(feature = "mithril")]
+    assert!(commands.contains(&"mithril"), "{sync_help}");
 }

@@ -57,7 +57,7 @@ impl Display for IncompatibleStore {
             f,
             "; this dolos opens stores that record `{}`. Clear the stores (`dolos data reset \
              --yes`), then restore from a snapshot (`dolos bootstrap` with `[bootstrap.stelae]`), \
-             replay a Cardano node database (`dolos bootstrap immutabledb --source <db>`), or \
+             replay a Cardano node database (`dolos sync immutabledb <db>`), or \
              sync from genesis (`dolos daemon`); see {MIGRATION_GUIDE_URL}",
             SUPPORTED_CONTRACTS.join("`, `")
         )
@@ -90,10 +90,11 @@ mod tests {
                 "dolos data reset --yes",
                 "dolos bootstrap",
                 "[bootstrap.stelae]",
-                "dolos bootstrap immutabledb --source <db>",
+                "dolos sync immutabledb <db>",
             ] {
                 assert!(message.contains(remedy), "{message}");
             }
+            assert!(!message.contains("bootstrap immutabledb"), "{message}");
             assert!(!message.contains("bootstrap stelae"), "{message}");
             assert!(!message.contains("--force"), "{message}");
             assert!(message.contains(MIGRATION_GUIDE_URL), "{message}");

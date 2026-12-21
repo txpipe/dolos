@@ -2038,7 +2038,7 @@ impl ConfigError {
 const MOVED_TO_ARGUMENTS: [(&str, &str); 3] = [
     (
         "mithril",
-        "moved to `dolos bootstrap mithril --aggregator --genesis-vkey`",
+        "moved to `dolos sync mithril --aggregator --genesis-vkey`",
     ),
     (
         "snapshot",

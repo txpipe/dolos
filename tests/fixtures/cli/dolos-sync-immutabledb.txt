@@ -1,15 +1,17 @@
 Replay the ImmutableDB of a local Cardano node database
 
-Usage: dolos bootstrap immutabledb [OPTIONS] --source <PATH>
+Usage: dolos sync immutabledb [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>  the Cardano node database directory to replay: the one holding `immutable/` and
+          `protocolMagicId`, as cardano-node and a Mithril download leave it. Only read, never
+          written
 
 Options:
-      --source <PATH>            the Cardano node database directory to replay: the one holding
-                                 `immutable/` and `protocolMagicId`, as cardano-node and a Mithril
-                                 download leave it. Only read, never written
-      --verbose                  Enable verbose logging output
       --continue                 Resume an interrupted replay from its committed position, over the
                                  data it left in storage
       --stop-epoch <N>           Stop once the ledger reaches this epoch
+      --verbose                  Enable verbose logging output
       --chunk-size <CHUNK_SIZE>  Number of blocks to process in each chunk, more is faster but uses
                                  more memory [default: 500]
   -c, --config <CONFIG>          

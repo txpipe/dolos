@@ -176,7 +176,7 @@ fn a_refused_store_is_replaced_after_data_reset() {
     for refused in [
         node.run(&["sync", "status"]),
         node.bootstrap(),
-        node.run(&["bootstrap", "immutabledb", "--source", "db", "--continue"]),
+        node.run(&["sync", "immutabledb", "db", "--continue"]),
     ] {
         assert!(!refused.status.success());
 
@@ -1319,7 +1319,7 @@ fn recorded_layers(node: &Node) -> Option<usize> {
 const RUNS_ON_STORES: &[&[&str]] = &[
     &["daemon"],
     &["serve"],
-    &["sync", "catchup"],
+    &["sync", "upstream"],
     &["sync", "recover"],
     &["sync", "recover", "--dry-run"],
     &[
@@ -1338,18 +1338,12 @@ const RUNS_ON_STORES: &[&[&str]] = &[
     &["cache", "clear", "--all"],
     &["cache", "warm", "--namespace", "assets", "--scan"],
     &["cache", "verify"],
-    &["bootstrap", "immutabledb", "--source", "immutable"],
-    &[
-        "bootstrap",
-        "immutabledb",
-        "--source",
-        "immutable",
-        "--continue",
-    ],
+    &["sync", "immutabledb", "immutable"],
+    &["sync", "immutabledb", "immutable", "--continue"],
     #[cfg(feature = "mithril")]
-    &["bootstrap", "mithril"],
+    &["sync", "mithril"],
     #[cfg(feature = "mithril")]
-    &["bootstrap", "mithril", "--continue"],
+    &["sync", "mithril", "--continue"],
 ];
 
 /// Each of [`RUNS_ON_STORES`] refuses `node`'s storage as an interrupted
