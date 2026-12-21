@@ -1355,3 +1355,160 @@ fn oci_source_derives_anchors_repo_forwards_credentials_and_converges() {
         assert_eq!(open_cache(&node).warmed(POOL_OFFCHAIN.name).unwrap(), None);
     }
 }
+
+/// A local namespace configured under `every_start` fills absent candidates on
+/// the first run, refills removed candidates on subsequent runs, and never
+/// stamps `cache-warmed`.
+#[test]
+fn local_namespace_in_every_start_fills_and_refills_without_stamping() {
+    let fixture = CacheFixture::new();
+    let node = fixture.node();
+    fixture.configure(&node, &[], &[ASSETS.name]);
+
+    let first = assert_ok(&node.bootstrap());
+    assert!(first.contains("bootstrap: restored snapshot"), "{first}");
+    assert!(first.contains("cache: warmed assets"), "{first}");
+
+    let tier = open_cache(&node);
+    assert_eq!(
+        tier.entries(ASSETS.name).unwrap() as usize,
+        fixture.asset_keys.len()
+    );
+    for key in &fixture.asset_keys {
+        assert!(
+            tier.get(ASSETS.name, key).unwrap().is_some(),
+            "expected persisted asset entry after first every_start warm"
+        );
+    }
+    assert_eq!(
+        tier.warmed(ASSETS.name).unwrap(),
+        None,
+        "every_start must never stamp cache-warmed"
+    );
+
+    // Remove a real candidate entry; the next bootstrap must refill it while
+    // leaving the namespace unstamped.
+    tier.remove(ASSETS.name, &fixture.asset_keys[0]).unwrap();
+    tier.flush().unwrap();
+    assert!(tier
+        .get(ASSETS.name, &fixture.asset_keys[0])
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        tier.entries(ASSETS.name).unwrap() as usize,
+        fixture.asset_keys.len() - 1
+    );
+    drop(tier);
+
+    let second = assert_ok(&node.bootstrap());
+    assert!(second.contains("bootstrap: skipped restore"), "{second}");
+    assert!(second.contains("cache: warmed assets"), "{second}");
+
+    let tier = open_cache(&node);
+    assert!(
+        tier.get(ASSETS.name, &fixture.asset_keys[0])
+            .unwrap()
+            .is_some(),
+        "every_start must refill removed local candidate entry"
+    );
+    assert_eq!(
+        tier.entries(ASSETS.name).unwrap() as usize,
+        fixture.asset_keys.len()
+    );
+    assert_eq!(tier.warmed(ASSETS.name).unwrap(), None);
+    drop(tier);
+
+    assert_node_starts_cleanly(&node, &fixture.expected_cursor);
+}
+
+/// Moving namespaces that already carry a `cache-warmed` stamp (for example
+/// from a prior `once` run or a manual full-scan warm) into `every_start` must
+/// still warm them and restore removed entries rather than skipping on the
+/// stamp.
+#[cfg(feature = "minibf")]
+#[test]
+fn every_start_refills_stamped_namespace_when_entries_are_missing() {
+    let fixture = CacheFixture::new();
+    let node = fixture.node();
+    fixture.configure(&node, &[ASSETS.name, POOL_OFFCHAIN.name], &[]);
+
+    let first = assert_ok(&node.bootstrap());
+    assert!(first.contains("bootstrap: restored snapshot"), "{first}");
+    assert!(
+        first.contains("cache: warmed assets, pool-offchain"),
+        "{first}"
+    );
+
+    let tier = open_cache(&node);
+    let assets_stamp = tier
+        .warmed(ASSETS.name)
+        .unwrap()
+        .expect("once warm stamps assets");
+    let pool_stamp = tier
+        .warmed(POOL_OFFCHAIN.name)
+        .unwrap()
+        .expect("once warm stamps pool-offchain");
+    assert_eq!(assets_stamp.version, ASSETS.version);
+    assert_eq!(pool_stamp.version, POOL_OFFCHAIN.version);
+    assert_eq!(
+        tier.entries(ASSETS.name).unwrap() as usize,
+        fixture.asset_keys.len()
+    );
+    assert_eq!(
+        tier.get(POOL_OFFCHAIN.name, &fixture.pool_hash)
+            .unwrap()
+            .map(|e| e.value.to_vec()),
+        Some(fixture.pool_body.clone())
+    );
+
+    // Remove a real candidate entry from each namespace while keeping both
+    // durable `cache-warmed` stamps intact.
+    tier.remove(ASSETS.name, &fixture.asset_keys[0]).unwrap();
+    tier.remove(POOL_OFFCHAIN.name, &fixture.pool_hash).unwrap();
+    tier.flush().unwrap();
+    assert!(tier
+        .get(ASSETS.name, &fixture.asset_keys[0])
+        .unwrap()
+        .is_none());
+    assert!(tier
+        .get(POOL_OFFCHAIN.name, &fixture.pool_hash)
+        .unwrap()
+        .is_none());
+    assert_eq!(tier.warmed(ASSETS.name).unwrap(), Some(assets_stamp));
+    assert_eq!(tier.warmed(POOL_OFFCHAIN.name).unwrap(), Some(pool_stamp));
+    drop(tier);
+
+    // Reconfigure both stamped namespaces under `every_start` and run
+    // bootstrap: both missing entries must be restored instead of skipped.
+    fixture.configure(&node, &[], &[ASSETS.name, POOL_OFFCHAIN.name]);
+    let second = assert_ok(&node.bootstrap());
+    assert!(second.contains("bootstrap: skipped restore"), "{second}");
+    assert!(
+        second.contains("cache: warmed assets, pool-offchain"),
+        "{second}"
+    );
+
+    let tier = open_cache(&node);
+    assert!(
+        tier.get(ASSETS.name, &fixture.asset_keys[0])
+            .unwrap()
+            .is_some(),
+        "every_start must refill removed assets entry despite prior stamp"
+    );
+    assert_eq!(
+        tier.entries(ASSETS.name).unwrap() as usize,
+        fixture.asset_keys.len()
+    );
+    assert_eq!(
+        tier.get(POOL_OFFCHAIN.name, &fixture.pool_hash)
+            .unwrap()
+            .map(|e| e.value.to_vec()),
+        Some(fixture.pool_body.clone()),
+        "every_start must refill removed pool-offchain entry despite prior stamp"
+    );
+    assert_eq!(tier.warmed(ASSETS.name).unwrap(), Some(assets_stamp));
+    assert_eq!(tier.warmed(POOL_OFFCHAIN.name).unwrap(), Some(pool_stamp));
+    drop(tier);
+
+    assert_node_starts_cleanly(&node, &fixture.expected_cursor);
+}

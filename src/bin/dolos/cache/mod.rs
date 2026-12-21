@@ -2186,6 +2186,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_scan_do_not_stamp_fills_local_candidates_without_stamping() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = minting(dir.path());
+        let namespaces = register(&domain).unwrap();
+
+        let sealed = dolos_cardano::periods::assets::sealed_subjects(&domain).unwrap();
+        assert!(sealed.len() > 1, "{} sealed subjects", sealed.len());
+
+        let disk = domain.cache().disk();
+        assert_eq!(disk.entries(ASSETS.name).unwrap(), 0);
+        assert_eq!(disk.warmed(ASSETS.name).unwrap(), None);
+
+        let warmed = warm_paced_from_recording(
+            &domain,
+            &namespaces,
+            ASSETS.name,
+            &Source::Scan,
+            &OutsideSource::default(),
+            Pace::default(),
+            WarmRecord::DoNotStamp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warmed.keys, sealed.len() as u64);
+        assert_eq!(warmed.kept, sealed.len() as u64);
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        assert_eq!(disk.entries(ASSETS.name).unwrap(), sealed.len() as u64);
+        for subject in &sealed {
+            assert!(
+                disk.get(ASSETS.name, subject).unwrap().is_some(),
+                "expected persisted asset entry after DoNotStamp scan"
+            );
+        }
+        assert_eq!(disk.warmed(ASSETS.name).unwrap(), None);
+
+        // Removing one candidate entry and re-running with DoNotStamp must
+        // refill it while keeping the namespace unstamped.
+        domain.cache().remove(ASSETS.name, &sealed[0]).unwrap();
+        domain.cache().flush().unwrap();
+        assert!(disk.get(ASSETS.name, &sealed[0]).unwrap().is_none());
+        assert_eq!(
+            disk.entries(ASSETS.name).unwrap(),
+            (sealed.len() - 1) as u64
+        );
+
+        let refilled = warm_paced_from_recording(
+            &domain,
+            &namespaces,
+            ASSETS.name,
+            &Source::Scan,
+            &OutsideSource::default(),
+            Pace::default(),
+            WarmRecord::DoNotStamp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refilled.keys, sealed.len() as u64);
+        assert_eq!(refilled.kept, 1);
+        assert_eq!(refilled.current, (sealed.len() - 1) as u64);
+        assert!(refilled.failed.is_empty(), "{:?}", refilled.failed);
+        assert!(disk.get(ASSETS.name, &sealed[0]).unwrap().is_some());
+        assert_eq!(disk.entries(ASSETS.name).unwrap(), sealed.len() as u64);
+        assert_eq!(disk.warmed(ASSETS.name).unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn warm_scan_with_one_failing_record_stamps_nothing() {
         const NS: dolos_core::CacheNamespace = dolos_core::CacheNamespace::immutable("flaky", 1);
 
