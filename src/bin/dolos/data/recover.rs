@@ -48,7 +48,7 @@ enum Action {
     Refuse,
 }
 
-/// What `sync recover` does to the stores as they stand, and why.
+/// What `data recover` does to the stores as they stand, and why.
 #[derive(Debug, Serialize)]
 struct Recovery {
     #[serde(flatten)]

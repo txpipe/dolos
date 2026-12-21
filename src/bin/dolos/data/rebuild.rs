@@ -28,7 +28,7 @@
 //! state writable, not that the state itself may move: an immutable flag or
 //! an access list on it still refuses the move, after the WAL reset, leaving
 //! the state whole over a WAL at origin, which a rerun once it is cleared, or
-//! `dolos sync recover`, repairs. The WAL is reset to origin *before* the
+//! `dolos data recover`, repairs. The WAL is reset to origin *before* the
 //! state store is wiped, and reseeded to the final cursor only after the
 //! replay completes.
 //! A crash mid-replay therefore leaves WAL(origin) behind a partial state

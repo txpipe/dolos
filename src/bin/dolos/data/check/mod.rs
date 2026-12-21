@@ -6,7 +6,7 @@
 //! reports every disagreement it finds rather than stopping at the first.
 //!
 //! It is the at-rest complement of the sync-time guards, not a replacement:
-//! `dolos sync status` still owns the WAL, and nothing here runs during sync
+//! `dolos data status` still owns the WAL, and nothing here runs during sync
 //! or repairs anything it finds. It opens the stores without writing to them,
 //! prints what it found on stdout, and exits 3 when that is anything.
 //!

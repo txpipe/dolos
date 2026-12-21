@@ -29,7 +29,6 @@ mod telemetry;
 #[cfg(feature = "utils")]
 mod init;
 
-#[cfg(feature = "utils")]
 mod data;
 
 #[derive(Debug, Subcommand)]
@@ -41,8 +40,7 @@ enum Command {
     /// Run the node in all its glory
     Daemon(daemon::Args),
 
-    /// Sync from an upstream peer, Mithril or a local ImmutableDB, and inspect,
-    /// recover or roll back the WAL
+    /// Sync from an upstream peer, Mithril or a local ImmutableDB
     #[command(arg_required_else_help = true)]
     Sync(sync::Args),
 
@@ -50,7 +48,6 @@ enum Command {
     Serve(serve::Args),
 
     /// Commands to interact with data
-    #[cfg(feature = "utils")]
     Data(data::Args),
 
     /// Commands over the configuration file
@@ -137,7 +134,6 @@ fn run() -> Result<()> {
         #[cfg(feature = "utils")]
         Command::Init(args) => init::run(load(), config_file, &args),
 
-        #[cfg(feature = "utils")]
         Command::Data(args) => data::run(&load()?, &args, &feedback),
 
         Command::Bootstrap(args) => bootstrap::run(&load()?, &args, &feedback),

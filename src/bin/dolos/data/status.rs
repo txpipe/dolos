@@ -20,7 +20,7 @@ pub struct Args {
     format: FormatArgs,
 }
 
-/// What `sync status` found. The cursors keep the shape `data summary`
+/// What `data status` found. The cursors keep the shape `data summary`
 /// printed.
 #[derive(Debug, Serialize)]
 struct Status {
@@ -29,7 +29,7 @@ struct Status {
     archive_kept: bool,
     /// What keeps the stores from standing at the WAL tip.
     disagreements: Vec<String>,
-    /// How far back `sync rollback` reaches; none while the WAL holds
+    /// How far back `data rollback` reaches; none while the WAL holds
     /// nothing past Origin.
     rollback_window: Option<RollbackWindow>,
     integrity: IntegrityReport,

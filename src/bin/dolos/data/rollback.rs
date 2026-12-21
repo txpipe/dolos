@@ -49,7 +49,7 @@ pub fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
         let help = if positions.only_archive_ahead() {
             "sync past the archive tip with `dolos sync upstream` first"
         } else {
-            "run `dolos sync recover` first"
+            "run `dolos data recover` first"
         };
 
         miette::bail!(
@@ -77,7 +77,7 @@ pub fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
         };
 
         miette::bail!(
-            help = "`dolos sync dump` lists the points the WAL holds",
+            help = "`dolos data dump wal` lists the points the WAL holds",
             "{point} is not in the WAL, which holds {window}: a rollback reaches only a point it holds",
         );
     }

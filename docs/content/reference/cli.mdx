@@ -28,22 +28,22 @@ dolos [--config PATH]
 ├── sync
 │   ├── upstream [--peer HOST:PORT] [--stop-epoch N]
 │   ├── mithril [--continue] [--stop-epoch N]
-│   ├── immutabledb PATH [--continue] [--stop-epoch N]
-│   ├── status
-│   ├── recover [--discard-wal] [--dry-run]
-│   ├── dump
-│   └── rollback
+│   └── immutabledb PATH [--continue] [--stop-epoch N]
 ├── data
 │   ├── stats
 │   ├── inspect
 │   ├── dump
 │   │   ├── state
 │   │   ├── logs
-│   │   └── blocks
+│   │   ├── blocks
+│   │   └── wal
 │   ├── check
 │   ├── housekeeping
 │   ├── reset --yes
-│   └── rebuild
+│   ├── rebuild
+│   ├── status
+│   ├── recover [--discard-wal] [--dry-run]
+│   └── rollback
 ├── cache
 │   ├── warm
 │   ├── clear
@@ -68,7 +68,7 @@ A command's result goes to **stdout**: the report, the records of a dump, the en
 
 ### `--format`
 
-`--format text|json` (default `text`) is accepted by every command that prints a report or records: `config check`, `health`, `sync status`, `sync dump`, `sync recover`, `data stats`, `data inspect`, `data dump state|logs|blocks`, `data check`, `cache stats`, `cache verify`, `service install` and `service uninstall`.
+`--format text|json` (default `text`) is accepted by every command that prints a report or records: `config check`, `health`, `data stats`, `data inspect`, `data dump state|logs|blocks|wal`, `data check`, `data status`, `data recover`, `cache stats`, `cache verify`, `service install` and `service uninstall`.
 
 - A report is printed as **one JSON object on one line**.
 - A dump prints **one JSON object per record, one per line** (JSON Lines), so it can be streamed.
@@ -83,11 +83,11 @@ The text form is for people and outside the [compatibility contract](compatibili
 | `0` | the command did what it was asked |
 | `1` | it failed: an error, a refusal of the data it found, a store held by another process |
 | `2` | usage: the command line is malformed (an unknown command or flag, a missing argument, conflicting flags), or asks for something the command won't do as given, such as a destructive command without `--yes` |
-| `3` | the command ran and found the node or its data unhealthy: `health`, `sync status`, `data check` and `cache verify` |
+| `3` | the command ran and found the node or its data unhealthy: `health`, `data status`, `data check` and `cache verify` |
 
 ### Confirmation
 
-A command that destroys data never prompts. Without `--yes` it prints what it would destroy on stderr, changes nothing and exits `2`. The commands that take `--yes` are `data reset`, `data rebuild` (in place) and `sync rollback`.
+A command that destroys data never prompts. Without `--yes` it prints what it would destroy on stderr, changes nothing and exits `2`. The commands that take `--yes` are `data reset`, `data rebuild` (in place) and `data rollback`.
 
 ### How a command opens the stores
 
@@ -102,7 +102,7 @@ The on-disk stores (fjall state and archive, redb WAL and cache) hold exclusive 
 
 ### Features
 
-The release binaries are built with the default features, which give the tree above. A build from source can leave features out: without `mithril` there is no `sync mithril`; without `utils` there is no `init`, no `data` group and no `sync dump`. `bootstrap`, `sync upstream` and `sync immutabledb` need neither.
+The release binaries are built with the default features, which give the tree above. A build from source can leave features out: without `mithril` there is no `sync mithril`; without `utils` there is no `init`, and under `data` only `status`, `recover` and `rollback` exist (`stats`, `inspect`, `dump`, `check`, `housekeeping`, `reset` and `rebuild` need `utils`). `bootstrap`, `sync upstream`, `sync immutabledb`, `data status`, `data recover` and `data rollback` need neither.
 
 ## `dolos`
 
@@ -224,11 +224,11 @@ A secret is never a command-line argument. For a Stelae snapshot source, the Dol
 - **Opens:** inspects existing stores, then writes state, archive and WAL when restoring or seeding. Stop the node first.
 - **Exits:** `0` converged (restored, resumed, skipped or nothing to do); `1` refused or failed (including missing `[bootstrap]`, incompatible store, foreign data, lock held, or WAL seed failure); `2` on malformed flags.
 
-## Synchronization and recovery
+## Synchronization
 
 ### `dolos sync`
 
-Syncs from an upstream peer, Mithril or a local ImmutableDB, and inspects, recovers or rolls back the WAL.
+Syncs from an upstream peer, Mithril or a local ImmutableDB.
 
 ### `dolos sync upstream`
 
@@ -276,67 +276,9 @@ Replays the ImmutableDB of a local Cardano node database through the same replay
 
 A database for another network than the configured one is refused before anything is written.
 
-### `dolos sync status`
-
-Where the WAL, the state and the archive stand, whether they agree, the rollback window, and whether the WAL's blocks chain. It always verifies the whole WAL, which reads every entry, and never repairs anything.
-
-| flag | meaning |
-| ---- | ------- |
-| `--format text\|json` | how to print the report |
-
-- **Opens:** observes. A missing dataset is an error; nothing is created.
-- **Exits:** `0` healthy; `3` when the stores disagree or the WAL verification fails or is partial, with the report on stdout; `1` on an error.
-
-### `dolos sync recover`
-
-Brings the state and the archive up to the WAL tip, as a crash may leave them. It plans first and prints the plan:
-
-- the WAL covers the lag: replay it;
-- the WAL cannot cover it: refuse, naming the gap, unless `--discard-wal` is given and the archive is at or beyond the state cursor; then reset the WAL to the state cursor, warning that its rollback history is lost;
-- the archive is behind the state and the WAL cannot cover it: refuse even with `--discard-wal`, pointing to `data rebuild` or `data reset --yes` followed by `bootstrap`.
-
-Each step commits atomically, so an interrupted run plans again.
-
-| flag | meaning |
-| ---- | ------- |
-| `--discard-wal` | allow the WAL reset described above |
-| `--dry-run` | print the plan and change nothing |
-| `--format text\|json` | how to print the plan |
-
-- **Opens:** repairs; observes under `--dry-run`.
-- **Exits:** `0` recovered, nothing to do, or planned under `--dry-run`; `2` when the WAL cannot cover the lag and `--discard-wal` was not given; `1` refused or failed.
-
-### `dolos sync dump`
-
-Prints the WAL's entries, oldest first. Needs the `utils` feature.
-
-| flag | meaning |
-| ---- | ------- |
-| `--start SLOT` | start at the entry at, or nearest to, this slot |
-| `--limit N` | how many entries, default `100`; `0` prints them all |
-| `--format text\|json` | how to print the entries; JSON is one object per entry |
-
-- **Opens:** observes.
-- **Exits:** `0`; `1` on an error.
-
-### `dolos sync rollback`
-
-Rolls the WAL, the state and the archive back to a block the WAL holds.
-
-| flag | meaning |
-| ---- | ------- |
-| `--slot SLOT` | required: the block's slot |
-| `--hash HASH` | required: the block's hash |
-| `--yes` | go ahead |
-
-- **Opens:** repairs.
-- **Confirmation:** without `--yes`, prints what it would undo and exits `2`.
-- **Refuses** (exit `1`) while the stores disagree, pointing to `sync recover` or `sync upstream`, and a block the WAL does not hold, naming the window it holds.
-- **Exits:** `0` rolled back; `1` refused or failed.
-
 ## Data
 
-The `data` group needs the `utils` feature.
+Under `data`, `stats`, `inspect`, `dump`, `check`, `housekeeping`, `reset` and `rebuild` need the `utils` feature; `status`, `recover` and `rollback` do not.
 
 ### `dolos data`
 
@@ -368,15 +310,14 @@ Prints one entity from the state.
 
 ### `dolos data dump`
 
-Prints records from the state, the archive's logs or its blocks. Every dump is bounded by default:
+Prints records from the state, the archive's logs, its blocks or the WAL. Every dump is bounded by `--limit`:
 
 | flag | meaning |
 | ---- | ------- |
 | `--limit N` | at most this many records, default `100`; `0` streams every one |
-| `--offset N` | skip this many records first, default `0` |
 | `--format text\|json` | text, or one JSON object per record |
 
-`dump state` and `dump logs` also take `--layout table|dbsync` for their text form: a table, or comma-separated rows under cardano-db-sync's column names. `--layout dbsync` with `--format json` is a usage error.
+`dump state`, `dump logs` and `dump blocks` also take `--offset N` (skip this many records first, default `0`). `dump state` and `dump logs` also take `--layout table|dbsync` for their text form: a table, or comma-separated rows under cardano-db-sync's column names. `--layout dbsync` with `--format json` is a usage error.
 
 - **Opens:** observes.
 - **Exits:** `0`; `2` for an unknown namespace or conflicting flags; `1` on an error.
@@ -405,6 +346,16 @@ The archive's blocks.
 | flag | meaning |
 | ---- | ------- |
 | `--from-slot SLOT`, `--to-slot SLOT` | the first and last slot to dump |
+
+### `dolos data dump wal`
+
+Prints the WAL's entries, oldest first.
+
+| flag | meaning |
+| ---- | ------- |
+| `--start SLOT` | start at the entry at, or nearest to, this slot |
+| `--limit N` | how many entries, default `100`; `0` prints them all |
+| `--format text\|json` | how to print the entries; JSON is one object per entry |
 
 ### `dolos data check`
 
@@ -458,6 +409,51 @@ Regenerates the state store by replaying the local archive, offline: no network 
 - **Opens:** repairs. In place (neither `--target` nor `--ephemeral`) it wipes and regenerates the node's state store and resets the WAL; with `--target` or `--ephemeral` it only reads the node's archive.
 - **Confirmation:** in place, without `--yes`, it names what it would rewrite and exits `2`.
 - **Exits:** `0`; `2` for `--stop-epoch` in place or `--chunk 0`; `1` on an error.
+
+### `dolos data status`
+
+Where the WAL, the state and the archive stand, whether they agree, the rollback window, and whether the WAL's blocks chain. It always verifies the whole WAL, which reads every entry, and never repairs anything.
+
+| flag | meaning |
+| ---- | ------- |
+| `--format text\|json` | how to print the report |
+
+- **Opens:** observes. A missing dataset is an error; nothing is created.
+- **Exits:** `0` healthy; `3` when the stores disagree or the WAL verification fails or is partial, with the report on stdout; `1` on an error.
+
+### `dolos data recover`
+
+Brings the state and the archive up to the WAL tip, as a crash may leave them. It plans first and prints the plan:
+
+- the WAL covers the lag: replay it;
+- the WAL cannot cover it: refuse, naming the gap, unless `--discard-wal` is given and the archive is at or beyond the state cursor; then reset the WAL to the state cursor, warning that its rollback history is lost;
+- the archive is behind the state and the WAL cannot cover it: refuse even with `--discard-wal`, pointing to `data rebuild` or `data reset --yes` followed by `bootstrap`.
+
+Each step commits atomically, so an interrupted run plans again.
+
+| flag | meaning |
+| ---- | ------- |
+| `--discard-wal` | allow the WAL reset described above |
+| `--dry-run` | print the plan and change nothing |
+| `--format text\|json` | how to print the plan |
+
+- **Opens:** repairs; observes under `--dry-run`.
+- **Exits:** `0` recovered, nothing to do, or planned under `--dry-run`; `2` when the WAL cannot cover the lag and `--discard-wal` was not given; `1` refused or failed.
+
+### `dolos data rollback`
+
+Rolls the WAL, the state and the archive back to a block the WAL holds.
+
+| flag | meaning |
+| ---- | ------- |
+| `--slot SLOT` | required: the block's slot |
+| `--hash HASH` | required: the block's hash |
+| `--yes` | go ahead |
+
+- **Opens:** repairs.
+- **Confirmation:** without `--yes`, prints what it would undo and exits `2`.
+- **Refuses** (exit `1`) while the stores disagree, pointing to `data recover` or `sync upstream`, and a block the WAL does not hold, naming the window it holds.
+- **Exits:** `0` rolled back; `1` refused or failed.
 
 ## Cache
 

@@ -1,6 +1,6 @@
 Bring the state and the archive up to the WAL tip, as a crash left them
 
-Usage: dolos sync recover [OPTIONS]
+Usage: dolos data recover [OPTIONS]
 
 Options:
       --discard-wal      When the WAL cannot bring the stores to its tip, reset it to the state

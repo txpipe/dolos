@@ -139,12 +139,12 @@ const OPENERS: &[(&[&str], &[Store])] = &[
     (&["daemon"], BOTH),
     (&["serve"], BOTH),
     (&["sync", "upstream"], BOTH),
-    (&["sync", "status"], BOTH),
-    (&["sync", "recover"], BOTH),
-    (&["sync", "recover", "--dry-run"], BOTH),
-    (&["sync", "dump"], BOTH),
+    (&["data", "status"], BOTH),
+    (&["data", "recover"], BOTH),
+    (&["data", "recover", "--dry-run"], BOTH),
+    (&["data", "dump", "wal"], BOTH),
     (
-        &["sync", "rollback", "--slot", "100", "--hash", HASH, "--yes"],
+        &["data", "rollback", "--slot", "100", "--hash", HASH, "--yes"],
         BOTH,
     ),
     (&["data", "stats"], BOTH),
@@ -176,7 +176,7 @@ fn traced(args: &[&str]) -> bool {
 
 /// The commands a config edit is tried with: one that observes, one that
 /// repairs and the node.
-const EDIT_PROBES: [&[&str]; 3] = [&["sync", "status"], &["sync", "recover"], &["daemon"]];
+const EDIT_PROBES: [&[&str]; 3] = [&["data", "status"], &["data", "recover"], &["daemon"]];
 
 /// How long a refusing command may take; one that does not refuse would run
 /// the node.
@@ -528,7 +528,7 @@ fn edits_change_no_outcome(fixture: &Fixture, store: Store, case: Case) -> Vec<S
 
     fixture.declare(Some(SUPPORTED_CONTRACTS[0]));
 
-    let output = fixture.run(&["sync", "status"]);
+    let output = fixture.run(&["data", "status"]);
     if output.status.success() || !reports(&output.stderr, &case.found()) {
         failures.push(format!(
             "{store:?} {case:?} after the edits: {}",
@@ -601,7 +601,7 @@ fn assert_creation(layout: Layout) {
     }
 
     for args in [
-        &["sync", "status"][..],
+        &["data", "status"][..],
         &["data", "stats"],
         &["data", "housekeeping"],
     ] {
@@ -634,7 +634,7 @@ fn assert_creation(layout: Layout) {
         assert_eq!(fixture.recorded(store), current, "{layout:?} {store:?}");
     }
 
-    let output = fixture.run(&["sync", "status"]);
+    let output = fixture.run(&["data", "status"]);
     assert!(
         output.status.success(),
         "{layout:?}: {}",
@@ -705,9 +705,9 @@ fn a_v2_beta_1_store_opens_across_commands() {
     fixture.declare(Some("v2-beta.1"));
 
     // `data stats` observes the v2-beta.1 stores, `bootstrap` skips the
-    // restore and seeds the empty WAL, and `sync status` then finds all three
+    // restore and seeds the empty WAL, and `data status` then finds all three
     // stores healthy and in agreement.
-    for args in [&["data", "stats"][..], &["bootstrap"], &["sync", "status"]] {
+    for args in [&["data", "stats"][..], &["bootstrap"], &["data", "status"]] {
         let output = fixture.run(args);
         assert!(
             output.status.success(),

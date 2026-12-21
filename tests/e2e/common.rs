@@ -275,27 +275,27 @@ pub fn write_custom_genesis(workspace: &ScenarioWorkspace) {
     );
 }
 
-/// The cursors `sync status` reports, over stores a node left healthy.
+/// The cursors `data status` reports, over stores a node left healthy.
 pub fn fetch_summary(workspace: &ScenarioWorkspace) -> dolos::cli::DataSummary {
     let mut cmd = prepare_scenario_process(workspace);
 
     let data = cmd
-        .args(["sync", "status", "--format", "json"])
+        .args(["data", "status", "--format", "json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("failed to get sync status");
+        .expect("failed to get data status");
 
     assert!(
         data.status.success(),
-        "sync status failed for scenario {}: {}{}",
+        "data status failed for scenario {}: {}{}",
         workspace.name(),
         String::from_utf8_lossy(&data.stdout),
         String::from_utf8_lossy(&data.stderr)
     );
 
     serde_json::from_slice::<dolos::cli::DataSummary>(&data.stdout)
-        .expect("failed to parse sync status")
+        .expect("failed to parse data status")
 }
 
 pub struct ProcessGuard(Option<Child>);

@@ -566,8 +566,8 @@ fn plant_store_markers(dir: &Path) -> Vec<PathBuf> {
 const STORE_COMMANDS: [&[&str]; 4] = [
     &["sync", "immutabledb", "db"],
     &["data", "rebuild", "--yes"],
-    &["sync", "recover", "--discard-wal"],
-    &["sync", "status"],
+    &["data", "recover", "--discard-wal"],
+    &["data", "status"],
 ];
 
 fn assert_refused_with_stores_intact(dir: &Path, markers: &[PathBuf], message: &str) {
@@ -877,7 +877,7 @@ fn an_older_file_opens_no_store() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::copy(fixture(name), dir.path().join("dolos.toml")).unwrap();
 
-        let output = run_dolos(dir.path(), &["sync", "status"]);
+        let output = run_dolos(dir.path(), &["data", "status"]);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert!(!output.status.success(), "{name}");
@@ -894,7 +894,7 @@ fn an_older_file_opens_no_store() {
 fn only_the_selected_file_is_read() {
     let dir = tempfile::tempdir().unwrap();
 
-    let output = run_dolos(dir.path(), &["sync", "status"]);
+    let output = run_dolos(dir.path(), &["data", "status"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(!output.status.success());
@@ -906,7 +906,7 @@ fn only_the_selected_file_is_read() {
     let elsewhere = dir.path().join("elsewhere.toml");
     let output = run_dolos(
         dir.path(),
-        &["--config", elsewhere.to_str().unwrap(), "sync", "status"],
+        &["--config", elsewhere.to_str().unwrap(), "data", "status"],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -2178,7 +2178,7 @@ fn an_override_the_binary_refuses_is_named() {
         ("DOLOS_CHAIN__NETWORK", "preveiw", "`preveiw`"),
         ("DOLOS_LOGGING__FILTER", "dolos=loud", "logging.filter"),
     ] {
-        let output = run_dolos_with_env(dir.path(), &["sync", "status"], &[(name, value)]);
+        let output = run_dolos_with_env(dir.path(), &["data", "status"], &[(name, value)]);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert!(!output.status.success(), "{name}: {stderr}");

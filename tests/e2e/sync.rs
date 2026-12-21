@@ -167,7 +167,7 @@ fn printed_target(log: &str) -> Option<u64> {
 }
 
 /// `sync upstream` against a peer whose tip keeps advancing exits 0 once the
-/// stores commit the tip it reached, which `sync status` then shows.
+/// stores commit the tip it reached, which `data status` then shows.
 fn catchup_commits_the_tip_it_reaches(workspace: &ScenarioWorkspace) {
     let peer = local_peer(
         workspace,

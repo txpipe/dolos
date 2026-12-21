@@ -583,7 +583,7 @@ fn the_dumps_refuse_what_they_cannot_print() {
 fn the_old_names_are_gone() {
     let node = Node::new();
 
-    let gone: [&[&str]; 9] = [
+    let gone: [&[&str]; 13] = [
         &["data", "dump-entity"],
         &["data", "dump-state"],
         &["data", "dump-logs"],
@@ -593,6 +593,10 @@ fn the_old_names_are_gone() {
         &["data", "prune-chain"],
         &["doctor", "rebuild-state"],
         &["data", "dump", "blocks", "--from", "1"],
+        &["sync", "status"],
+        &["sync", "recover"],
+        &["sync", "dump"],
+        &["sync", "rollback"],
     ];
 
     for args in gone {

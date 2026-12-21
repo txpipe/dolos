@@ -1,5 +1,6 @@
-//! `dolos data dump`: records from the state, the archive's logs or its
-//! blocks, bounded by `--limit`, as text or as one JSON object per line.
+//! `dolos data dump`: records from the state, the archive's logs, its
+//! blocks or the WAL, bounded by `--limit`, as text or as one JSON object per
+//! line.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use dolos_core::config::RootConfig;
@@ -10,6 +11,7 @@ use dolos::storage::{Access, ArchiveStoreBackend, StateStoreBackend};
 mod blocks;
 mod logs;
 mod state;
+mod wal;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -19,6 +21,8 @@ pub enum Command {
     Logs(logs::Args),
     /// dumps the archive's blocks
     Blocks(blocks::Args),
+    /// dumps the WAL's entries
+    Wal(wal::Args),
 }
 
 #[derive(Debug, Parser)]
@@ -32,6 +36,7 @@ pub fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
         Command::State(x) => state::run(config, x),
         Command::Logs(x) => logs::run(config, x),
         Command::Blocks(x) => blocks::run(config, x),
+        Command::Wal(x) => wal::run(config, x),
     }
 }
 

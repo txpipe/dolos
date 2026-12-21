@@ -146,7 +146,7 @@ fn ephemeral_stores_start_over() {
 }
 
 /// A batch the WAL committed and the other stores did not is recovered by
-/// `sync recover`, a command that does not sync, from the WAL at
+/// `data recover`, a command that does not sync, from the WAL at
 /// `sync.wal_path`.
 #[test]
 fn a_command_that_does_not_sync_recovers_a_crash_from_the_wal() {
@@ -178,7 +178,7 @@ fn a_command_that_does_not_sync_recovers_a_crash_from_the_wal() {
         assert!(storage.join("journal").exists());
         assert!(!storage.join("wal").exists());
 
-        assert_ok(&node.run(&["sync", "recover"]));
+        assert_ok(&node.run(&["data", "recover"]));
 
         assert_eq!(
             store_positions(&node),
