@@ -201,16 +201,14 @@ const WAL_METADATA: TableDefinition<&str, u32> = TableDefinition::new("wal_metad
 
 const WAL_METADATA_VERSION_KEY: &str = "version";
 
-/// Serialized bytes of [`LogValue::origin()`]: three empty bincode collections,
-/// invariant across WAL delta types.
+/// Serialized bytes of [`LogValue::origin()`] (invariant across delta types).
 const ORIGIN_LOG_VALUE: [u8; 24] = [0; 24];
 
 /// What [`probe`] found in a WAL file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalProbe {
     Empty,
-    /// Only the synthetic `Origin` reset entry, as an interrupted genesis
-    /// writes before committing the state cursor.
+    /// Only the synthetic `Origin` entry from an interrupted genesis.
     OriginOnly,
     Entries,
     /// Another process holds the file open, so what it holds can't be read.
@@ -223,7 +221,7 @@ pub enum WalProbe {
 /// this release can't read, so a caller deciding whether to touch the WAL at
 /// all reads it here instead. A file that needs repair is an error.
 pub fn probe(path: impl AsRef<Path>) -> Result<WalProbe, RedbWalError> {
-    use redb::{ReadableDatabase as _, ReadableTable as _};
+    use redb::ReadableDatabase as _;
 
     let db = match redb::ReadOnlyDatabase::open(path) {
         Ok(db) => db,
@@ -231,22 +229,65 @@ pub fn probe(path: impl AsRef<Path>) -> Result<WalProbe, RedbWalError> {
         Err(error) => return Err(error.into()),
     };
 
-    let rx = db.begin_read()?;
+    classify_wal(&db.begin_read()?, false).map_err(RedbWalError::from)
+}
 
+/// Probe an unclean WAL by repairing an in-memory copy without touching disk.
+pub fn probe_repaired(path: impl AsRef<Path>) -> Result<WalProbe, RedbWalError> {
+    use redb::{Database, Error, ReadableDatabase as _, StorageBackend as _};
+    use std::io::Read as _;
+    let res = (|| -> Result<WalProbe, Error> {
+        let path = path.as_ref();
+        check_layout(path)?;
+        let Some(mut held) = crate::layout::locked_shared(path)? else {
+            return Ok(WalProbe::Empty);
+        };
+        match held.file.metadata()?.len() {
+            0 => return Ok(WalProbe::Empty),
+            n if n > 16 << 20 => return Ok(WalProbe::Entries),
+            _ => {}
+        }
+        let mut buf = Vec::new();
+        held.file.read_to_end(&mut buf)?;
+        drop(held);
+        let mem = redb::backends::InMemoryBackend::new();
+        mem.set_len(buf.len() as u64)?;
+        mem.write(0, &buf)?;
+        let db = Database::builder().create_with_backend(mem)?;
+        classify_wal(&db.begin_read()?, true)
+    })();
+    match res {
+        Err(Error::DatabaseAlreadyOpen) => Ok(WalProbe::InUse),
+        other => other.map_err(RedbWalError::from),
+    }
+}
+
+fn classify_wal(rx: &redb::ReadTransaction, strict: bool) -> Result<WalProbe, redb::Error> {
+    use redb::{ReadableTable as _, TableHandle as _};
+    let ok = |t: redb::UntypedTableHandle| matches!(t.name(), "wal" | "wal_metadata");
+    if !rx.list_tables()?.all(ok) || rx.list_multimap_tables()?.next().is_some() {
+        return Ok(WalProbe::Entries);
+    }
+    let cur = rx
+        .open_table(WAL_METADATA)
+        .ok()
+        .and_then(|t| t.get(WAL_METADATA_VERSION_KEY).ok().flatten())
+        .is_some_and(|v| v.value() == CURRENT_WAL_VERSION);
     match rx.open_table(WAL) {
-        Ok(table) => match table.len()? {
-            0 => Ok(WalProbe::Empty),
-            1 if table.first()?.is_some_and(|(key, value)| {
-                ChainPoint::from(key.value()) == ChainPoint::Origin
-                    && value.value() == ORIGIN_LOG_VALUE
-            }) =>
+        Ok(t) => match (t.len()?, t.first()?) {
+            (0, _) if !strict || cur => Ok(WalProbe::Empty),
+            (1, Some((k, v)))
+                if cur
+                    && ChainPoint::from(k.value()) == ChainPoint::Origin
+                    && v.value() == ORIGIN_LOG_VALUE =>
             {
                 Ok(WalProbe::OriginOnly)
             }
             _ => Ok(WalProbe::Entries),
         },
+        Err(redb::TableError::TableDoesNotExist(_)) if strict => Ok(WalProbe::Entries),
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(WalProbe::Empty),
-        Err(error) => Err(error.into()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1586,6 +1627,99 @@ mod tests {
             wx.commit().unwrap();
         }
         assert_eq!(probe(&corrupt_origin).unwrap(), WalProbe::Entries);
+
+        // Origin entry under an older WAL version is Entries, not OriginOnly.
+        let old_origin = dir.path().join("old-origin.redb");
+        {
+            let db = open_raw_db(&old_origin);
+            let wx = db.begin_write().unwrap();
+            {
+                let mut meta = wx.open_table(WAL_METADATA).unwrap();
+                meta.insert(WAL_METADATA_VERSION_KEY, CURRENT_WAL_VERSION - 1)
+                    .unwrap();
+                let mut table = wx.open_table(WAL).unwrap();
+                table
+                    .insert(
+                        DbChainPoint::from(ChainPoint::Origin),
+                        ORIGIN_LOG_VALUE.to_vec(),
+                    )
+                    .unwrap();
+            }
+            wx.commit().unwrap();
+        }
+        assert_eq!(probe(&old_origin).unwrap(), WalProbe::Entries);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_repaired_reads_unclean_wal_without_modifying_file() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unclean Origin-only WAL (copied while open).
+        let live_origin = dir.path().join("live-origin.redb");
+        let store = open_test_store(&live_origin).unwrap();
+        store.reset_to(&ChainPoint::Origin).unwrap();
+        let unclean_origin = dir.path().join("unclean-origin.redb");
+        std::fs::copy(&live_origin, &unclean_origin).unwrap();
+        assert_eq!(probe_repaired(&live_origin).unwrap(), WalProbe::InUse);
+        drop(store);
+
+        assert!(crate::handle::needs_repair(
+            &probe(&unclean_origin).unwrap_err()
+        ));
+        let before = std::fs::read(&unclean_origin).unwrap();
+        assert_eq!(
+            probe_repaired(&unclean_origin).unwrap(),
+            WalProbe::OriginOnly
+        );
+        assert_eq!(std::fs::read(&unclean_origin).unwrap(), before);
+
+        // 2. Unclean empty initialized WAL.
+        let live_empty = dir.path().join("live-empty.redb");
+        let store = open_test_store(&live_empty).unwrap();
+        let unclean_empty = dir.path().join("unclean-empty.redb");
+        std::fs::copy(&live_empty, &unclean_empty).unwrap();
+        drop(store);
+        assert!(crate::handle::needs_repair(
+            &probe(&unclean_empty).unwrap_err()
+        ));
+        let before = std::fs::read(&unclean_empty).unwrap();
+        assert_eq!(probe_repaired(&unclean_empty).unwrap(), WalProbe::Empty);
+        assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+
+        // 3. Unclean WAL with a non-origin entry.
+        let live_specific = dir.path().join("live-specific.redb");
+        let store = open_test_store(&live_specific).unwrap();
+        store
+            .reset_to(&ChainPoint::Specific(10, [1u8; 32].into()))
+            .unwrap();
+        let unclean_specific = dir.path().join("unclean-specific.redb");
+        std::fs::copy(&live_specific, &unclean_specific).unwrap();
+        drop(store);
+        let before = std::fs::read(&unclean_specific).unwrap();
+        assert_eq!(
+            probe_repaired(&unclean_specific).unwrap(),
+            WalProbe::Entries
+        );
+        assert_eq!(std::fs::read(&unclean_specific).unwrap(), before);
+
+        // 4. Unclean foreign redb DB (table other than `wal` / `wal_metadata`).
+        let live_foreign = dir.path().join("live-foreign.redb");
+        let db = open_raw_db(&live_foreign);
+        let wx = db.begin_write().unwrap();
+        {
+            let mut t = wx
+                .open_table(TableDefinition::<&str, &str>::new("foreign"))
+                .unwrap();
+            t.insert("k", "v").unwrap();
+        }
+        wx.commit().unwrap();
+        let unclean_foreign = dir.path().join("unclean-foreign.redb");
+        std::fs::copy(&live_foreign, &unclean_foreign).unwrap();
+        drop(db);
+        let before = std::fs::read(&unclean_foreign).unwrap();
+        assert_eq!(probe_repaired(&unclean_foreign).unwrap(), WalProbe::Entries);
+        assert_eq!(std::fs::read(&unclean_foreign).unwrap(), before);
     }
 
     /// A file with no WAL table, as a fresh redb file is, holds no entry.

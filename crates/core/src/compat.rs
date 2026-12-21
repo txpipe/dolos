@@ -36,15 +36,6 @@ pub struct IncompatibleStore {
     pub found_format: Option<u32>,
 }
 
-/// The identifiers this release opens, formatted for a diagnostic.
-fn supported_identities() -> String {
-    SUPPORTED_CONTRACTS
-        .iter()
-        .map(|contract| format!("`{contract}`"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 impl Display for IncompatibleStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "the {} store at {} ", self.store, self.path.display())?;
@@ -64,11 +55,11 @@ impl Display for IncompatibleStore {
 
         write!(
             f,
-            "; this dolos opens stores that record {}. Clear the stores (`dolos data reset \
+            "; this dolos opens stores that record `{}`. Clear the stores (`dolos data reset \
              --yes`), then restore from a snapshot (`dolos bootstrap` with `[bootstrap.stelae]`), \
              replay a Cardano node database (`dolos bootstrap immutabledb --source <db>`), or \
              sync from genesis (`dolos daemon`); see {MIGRATION_GUIDE_URL}",
-            supported_identities()
+            SUPPORTED_CONTRACTS.join("`, `")
         )
     }
 }

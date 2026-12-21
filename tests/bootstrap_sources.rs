@@ -650,6 +650,127 @@ fn continue_resumes_an_interrupted_genesis_replay() {
         "{}",
         stderr(&refused)
     );
+
+    // 4. Actual crash state (unclean redb WAL copied while its writer is open):
+    //    unclean Origin-only WAL (with empty or partial genesis state) resumes
+    //    under `--continue`, while unclean non-origin WAL and unclean Origin WAL
+    //    with archive data remain refused without modifying the WAL file.
+    #[cfg(unix)]
+    {
+        let copy_unclean_wal = |target: &Node, point: &ChainPoint| {
+            let donor_dir = tempfile::tempdir().unwrap();
+            let mut donor_cfg = target.config.clone();
+            donor_cfg.storage.path = donor_dir.path().to_path_buf();
+            donor_cfg.sync.wal_path = None;
+            let donor_wal =
+                dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&donor_cfg).unwrap();
+            donor_wal.reset_to(point).unwrap();
+            let dst = target.config.wal_path().unwrap();
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::copy(donor_cfg.wal_path().unwrap(), &dst).unwrap();
+            drop(donor_wal);
+            assert_eq!(
+                dolos::storage::inspect_storage(&target.config).unwrap().wal,
+                dolos::storage::WalState::Unclean
+            );
+        };
+
+        // 4a. Unclean Origin-only WAL with empty admitted state.
+        let crashed = fixture.node();
+        crashed.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+            source: Some("file:///unused".to_owned()),
+            ..Default::default()
+        });
+        let state = dolos::storage::open_state_store(&crashed.config).unwrap();
+        state.shutdown().unwrap();
+        drop(state);
+        copy_unclean_wal(&crashed, &ChainPoint::Origin);
+        let wal_before = std::fs::read(crashed.config.wal_path().unwrap()).unwrap();
+
+        let bare = crashed.bootstrap();
+        assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+        assert!(
+            said(&bare).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&bare)
+        );
+        assert_eq!(
+            std::fs::read(crashed.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+
+        let fresh = immutabledb(&crashed, &fixture.source(), &[]);
+        assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+        assert!(said(&fresh).contains("--continue"), "{}", stderr(&fresh));
+        assert_eq!(
+            std::fs::read(crashed.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+
+        assert_ok(&immutabledb(&crashed, &fixture.source(), &["--continue"]));
+        let resumed = contents(&crashed);
+        assert_eq!(resumed.cursor, Some(fixture.tip()));
+        assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+        assert_healthy_at(&crashed, &fixture.tip());
+
+        // 4b. Unclean Origin-only WAL with partial genesis state rows.
+        let crashed_mid = fixture.node();
+        copy_unclean_wal(&crashed_mid, &ChainPoint::Origin);
+        let state = dolos::storage::open_state_store(&crashed_mid.config).unwrap();
+        let writer = state.start_writer().unwrap();
+        writer
+            .write_entity_typed(&(), &dolos_cardano::GovState::default())
+            .unwrap();
+        writer.commit().unwrap();
+        state.shutdown().unwrap();
+        drop(state);
+
+        assert_ok(&immutabledb(
+            &crashed_mid,
+            &fixture.source(),
+            &["--continue"],
+        ));
+        assert_eq!(contents(&crashed_mid).cursor, Some(fixture.tip()));
+        assert_healthy_at(&crashed_mid, &fixture.tip());
+
+        // 4c. Unclean non-origin WAL remains refused without modifying disk.
+        let crashed_specific = fixture.node();
+        copy_unclean_wal(
+            &crashed_specific,
+            &ChainPoint::Specific(1, [7u8; 32].into()),
+        );
+        let wal_before = std::fs::read(crashed_specific.config.wal_path().unwrap()).unwrap();
+        let refused = immutabledb(&crashed_specific, &fixture.source(), &["--continue"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+        assert!(
+            said(&refused).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&refused)
+        );
+        assert_eq!(
+            std::fs::read(crashed_specific.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+
+        // 4d. Unclean Origin-only WAL beside archive blocks remains refused
+        //     without modifying the WAL file.
+        let crashed_archive = fixture.node();
+        fixture.populate(&crashed_archive, 2);
+        std::fs::remove_dir_all(crashed_archive.config.storage.state_path().unwrap()).unwrap();
+        copy_unclean_wal(&crashed_archive, &ChainPoint::Origin);
+        let wal_before = std::fs::read(crashed_archive.config.wal_path().unwrap()).unwrap();
+        let refused = immutabledb(&crashed_archive, &fixture.source(), &["--continue"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+        assert!(
+            said(&refused).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&refused)
+        );
+        assert_eq!(
+            std::fs::read(crashed_archive.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+    }
 }
 
 /// `--stop-epoch` stops the replay on the epoch's first block, and

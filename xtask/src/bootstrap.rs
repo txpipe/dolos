@@ -2,8 +2,10 @@
 //!
 //! Bootstraps a Dolos instance from a pre-downloaded Mithril snapshot.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -11,7 +13,7 @@ use dolos::storage::Removal;
 use dolos_core::config::RootConfig;
 use pallas::interop::hardano::storage::immutable;
 use pallas::network::miniprotocols::Point;
-use xshell::{cmd, Shell};
+use xshell::Shell;
 
 use crate::config::{load_xtask_config, Network};
 use crate::util::{copy_dir_recursive, dir_has_entries, resolve_path};
@@ -45,21 +47,88 @@ pub struct BootstrapArgs {
 }
 
 /// Run the bootstrap-mithril-local command.
-pub fn run(sh: &Shell, args: &BootstrapArgs) -> Result<()> {
+pub fn run(_sh: &Shell, args: &BootstrapArgs) -> Result<()> {
     let repo_root = std::env::current_dir().context("detecting repo root")?;
-    let sh = sh.clone();
-    let _dir_guard = sh.push_dir(&repo_root);
     run_with(&repo_root, args, |dolos_args| {
-        cmd!(sh, "cargo run --release --bin dolos -- {dolos_args...}")
-            .run()
-            .map_err(Into::into)
+        let ok = dolos_command(&repo_root, "cargo")
+            .args(["run", "--release", "--bin", "dolos", "--"])
+            .args(dolos_args)
+            .status()?
+            .success();
+        anyhow::ensure!(ok, "dolos command failed");
+        Ok(())
     })
 }
 
-fn run_with<F>(repo_root: &Path, args: &BootstrapArgs, mut run_dolos: F) -> Result<()>
-where
-    F: FnMut(&[OsString]) -> Result<()>,
-{
+/// Child command with `DOLOS_*` overrides removed so `data reset` stays scoped.
+fn dolos_command(repo_root: &Path, program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.current_dir(repo_root);
+    for (k, _) in std::env::vars_os() {
+        let b = k.as_encoded_bytes();
+        if b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"DOLOS_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
+
+/// Validate stop epoch, ImmutableDB source, placement, and idle store locks.
+fn preflight(cfg: &RootConfig, snap: &Path, stop: u64, resume: bool) -> Result<PathBuf> {
+    if stop == 0 {
+        bail!("--stop-epoch 0 is already behind the replay");
+    }
+    let resolved = dolos::storage::resolve_parent_dirs(snap)?;
+    let imm = resolved.join("immutable");
+    if !imm.is_dir() {
+        bail!("{} holds no `immutable` directory", resolved.display());
+    }
+    let root = &cfg.storage.path;
+    for dir in [&resolved, &imm] {
+        let real = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        for p in [dir, &real] {
+            if Removal::of_readable(p)?.takes(root)? || Removal::of_readable(root)?.takes(p)? {
+                bail!("snapshot {} overlaps storage", resolved.display());
+            }
+        }
+    }
+    let err = |e: &dyn std::fmt::Display| anyhow::anyhow!("{e}");
+    if immutable::get_tip(&imm).map_err(|e| err(&e))?.is_none() {
+        bail!("ImmutableDB at {} holds no blocks", imm.display());
+    }
+    if !resume {
+        let mut it = immutable::read_blocks_from_point(&imm, Point::Origin)
+            .map_err(|e| err(&e))
+            .with_context(|| format!("{} does not start at the chain's origin", imm.display()))?;
+        if it.next().transpose().map_err(|e| err(&e))?.is_none() {
+            bail!("{} holds no blocks", imm.display());
+        }
+    }
+    if root.exists() {
+        let st = &cfg.storage;
+        let mem = st.resolve(cfg.mempool.path.as_ref(), "mempool");
+        let cache = st
+            .resolve(st.cache.path.as_ref(), "cache")
+            .join("cache.redb");
+        let fjall = [st.state_path(), st.archive_path().map(|p| p.join("index"))]
+            .into_iter()
+            .flatten()
+            .find(|db| dolos_fjall::view::lock_out(db).is_err());
+        let redb = cfg.wal_path().into_iter().chain([mem, cache]).find(|p| {
+            File::open(p).is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock)))
+        });
+        if let Some(p) = fjall.or(redb) {
+            bail!("store at {} is in use by another process", p.display());
+        }
+    }
+    Ok(resolved)
+}
+
+fn run_with(
+    repo_root: &Path,
+    args: &BootstrapArgs,
+    mut run_dolos: impl FnMut(&[&OsStr]) -> Result<()>,
+) -> Result<()> {
     let xtask_config = load_xtask_config(repo_root)?;
     let instances_root = resolve_path(repo_root, &xtask_config.instances_root);
 
@@ -85,24 +154,16 @@ where
         .seeds
         .path_for_network(&args.network)
         .map(|p| resolve_path(repo_root, p));
-    let active_seed = if args.skip_seed {
-        None
-    } else {
-        seed_path.as_deref()
-    };
-    let will_seed = active_seed.is_some();
+    let active_seed = (!args.skip_seed).then_some(seed_path.as_deref()).flatten();
 
-    if data_dir.exists() && dir_has_entries(&data_dir)? && !args.force && !will_seed {
+    if data_dir.exists() && dir_has_entries(&data_dir)? && !args.force && active_seed.is_none() {
         bail!(
             "instance data already exists (use --force to overwrite): {}",
             data_dir.display()
         );
     }
-
-    if let Some(seed) = active_seed {
-        if !seed.exists() {
-            bail!("seed directory not found: {}", seed.display());
-        }
+    if let Some(seed) = active_seed.filter(|s| !s.exists()) {
+        bail!("seed directory not found: {}", seed.display());
     }
 
     let template_path = repo_root
@@ -122,10 +183,8 @@ where
         ouroboros.listen_path = instance_dir.join("dolos.socket");
     }
 
-    let snapshot_dir = validate_replay_inputs(&config, &snapshot_dir, args.stop_epoch, will_seed)?;
-    if data_dir.exists() {
-        check_stores_idle(&config)?;
-    }
+    let seeded = active_seed.is_some();
+    let snapshot_dir = preflight(&config, &snapshot_dir, args.stop_epoch, seeded)?;
 
     std::fs::create_dir_all(&instance_dir)
         .with_context(|| format!("creating instance dir: {}", instance_dir.display()))?;
@@ -135,11 +194,9 @@ where
         .with_context(|| format!("writing config: {}", config_path.display()))?;
 
     // Only use seed if not skipped and configured
-    let mut seeded = false;
     if let Some(seed) = active_seed {
         println!("Copying seed data: {}", seed.display());
         copy_dir_recursive(seed, &data_dir)?;
-        seeded = true;
     } else if args.skip_seed {
         println!("Skipping seed (--skip-seed specified), bootstrapping from scratch");
     }
@@ -155,219 +212,20 @@ where
         }
     }
 
-    // A seeded instance resumes the replay from the seed's position; otherwise
-    // `--force` clears managed stores through `dolos data reset --yes`.
+    let (cfg, s) = (config_path.as_os_str(), OsStr::new);
+    let ep = args.stop_epoch.to_string();
     if !seeded && args.force && data_dir.exists() {
-        run_dolos(&[
-            "--config".into(),
-            config_path.as_os_str().to_owned(),
-            "data".into(),
-            "reset".into(),
-            "--yes".into(),
-        ])?;
+        run_dolos(&[s("--config"), cfg, s("data"), s("reset"), s("--yes")])?;
     }
-
-    let mut dolos_args: Vec<OsString> = vec![
-        "--config".into(),
-        config_path.as_os_str().to_owned(),
-        "bootstrap".into(),
-    ];
-    if args.verbose {
-        dolos_args.push("--verbose".into());
-    }
-    dolos_args.extend([
-        "mithril".into(),
-        "--skip-download".into(),
-        "--skip-validation".into(),
-        "--retain-snapshot".into(),
-        "--download-dir".into(),
-        snapshot_dir.as_os_str().to_owned(),
-        "--stop-epoch".into(),
-        args.stop_epoch.to_string().into(),
-    ]);
-    if seeded {
-        dolos_args.push("--continue".into());
-    }
-
-    run_dolos(&dolos_args)?;
+    let mut replay = vec![s("--config"), cfg, s("bootstrap")];
+    replay.extend(args.verbose.then_some(s("--verbose")));
+    replay.extend(["mithril", "--skip-download", "--skip-validation"].map(s));
+    replay.extend(["--retain-snapshot", "--download-dir"].map(s));
+    replay.extend([snapshot_dir.as_os_str(), s("--stop-epoch"), s(&ep)]);
+    replay.extend(seeded.then_some(s("--continue")));
+    run_dolos(&replay)?;
 
     println!("Bootstrap complete: {}", instance_dir.display());
-
-    Ok(())
-}
-
-/// Validate stop epoch and local ImmutableDB source before modifying instance
-/// state or clearing existing data.
-fn validate_replay_inputs(
-    config: &RootConfig,
-    snapshot_dir: &Path,
-    stop_epoch: u64,
-    resume: bool,
-) -> Result<PathBuf> {
-    if stop_epoch == 0 {
-        bail!(
-            "--stop-epoch 0 is already behind the replay: a stop fires on entering a later epoch"
-        );
-    }
-
-    let resolved = dolos::storage::resolve_parent_dirs(snapshot_dir)
-        .with_context(|| format!("resolving snapshot directory: {}", snapshot_dir.display()))?;
-    let immutable = resolved.join("immutable");
-    if !immutable.is_dir() {
-        bail!(
-            "{} holds no `immutable` directory, so it is no Cardano node database",
-            resolved.display()
-        );
-    }
-
-    check_snapshot_placement(config, &resolved, &immutable)?;
-
-    let tip = immutable::get_tip(&immutable)
-        .map_err(|err| anyhow::anyhow!("{err}"))
-        .with_context(|| format!("reading ImmutableDB tip at {}", immutable.display()))?;
-    if tip.is_none() {
-        bail!(
-            "the ImmutableDB at {} holds no blocks or fails to open",
-            immutable.display()
-        );
-    }
-
-    if !resume {
-        let first = immutable::read_blocks_from_point(&immutable, Point::Origin)
-            .map_err(|err| anyhow::anyhow!("{err}"))
-            .with_context(|| {
-                format!(
-                    "the ImmutableDB at {} does not start at the chain's origin",
-                    immutable.display()
-                )
-            })?
-            .next();
-        match first {
-            Some(Ok(_)) => {}
-            Some(Err(err)) => bail!(
-                "reading the first block of ImmutableDB at {}: {err}",
-                immutable.display()
-            ),
-            None => bail!("the ImmutableDB at {} holds no blocks", immutable.display()),
-        }
-    }
-
-    Ok(resolved)
-}
-
-/// Refuse a snapshot directory that overlaps the instance's storage root or
-/// managed stores.
-fn check_snapshot_placement(config: &RootConfig, db: &Path, immutable: &Path) -> Result<()> {
-    let mut stores: Vec<PathBuf> = [
-        config.storage.state_path(),
-        config.wal_path(),
-        config.mempool_path(),
-        config.storage.cache_path(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if config.keeps_archive() {
-        stores.extend(
-            [config.storage.archive_path(), config.storage.blocks_path()]
-                .into_iter()
-                .flatten(),
-        );
-    }
-
-    for dir in [db, immutable] {
-        let real = std::fs::canonicalize(dir).ok();
-        for name in std::iter::once(dir).chain(real.as_deref()) {
-            let removal = Removal::of_readable(name)
-                .with_context(|| format!("reading {}", name.display()))?;
-            for store in std::iter::once(&config.storage.path).chain(&stores) {
-                if removal.takes(store)? {
-                    bail!(
-                        "snapshot directory {} overlaps storage at {}",
-                        dir.display(),
-                        store.display()
-                    );
-                }
-            }
-        }
-    }
-
-    for store in &stores {
-        let removal =
-            Removal::of_readable(store).with_context(|| format!("reading {}", store.display()))?;
-        for dir in [db, immutable] {
-            if removal.takes(dir)? {
-                bail!(
-                    "snapshot directory {} lies inside store at {}",
-                    dir.display(),
-                    store.display()
-                );
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Refuse to reset or overwrite stores currently held open by another process.
-fn check_stores_idle(config: &RootConfig) -> Result<()> {
-    for db in [
-        config.storage.state_path(),
-        config.storage.archive_path().map(|path| path.join("index")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Err(err) = dolos_fjall::view::lock_out(&db) {
-            bail!(
-                "store at {} is in use by another process ({err}); stop it before replacing data",
-                db.display()
-            );
-        }
-    }
-
-    let mut redb_files: Vec<PathBuf> = [
-        config.wal_path(),
-        Some(
-            config
-                .storage
-                .resolve(config.mempool.path.as_ref(), "mempool"),
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let cache_dir = config
-        .storage
-        .resolve(config.storage.cache.path.as_ref(), "cache");
-    if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-        redb_files.extend(
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "redb")),
-        );
-    }
-
-    for path in redb_files {
-        if !path.is_file() {
-            continue;
-        }
-        match std::fs::File::open(&path) {
-            Ok(file) => match file.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => bail!(
-                    "store at {} is in use by another process; stop it before replacing data",
-                    path.display()
-                ),
-                Err(std::fs::TryLockError::Error(err))
-                    if err.kind() == std::io::ErrorKind::Unsupported => {}
-                Err(err) => return Err(err).with_context(|| format!("locking {}", path.display())),
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).with_context(|| format!("opening {}", path.display())),
-        }
-    }
 
     Ok(())
 }
@@ -382,6 +240,9 @@ mod tests {
         blocks::write_immutable_chunks,
         synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
     };
+    use std::ffi::OsString;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const TEMPLATE: &str = r#"
 compatibility = "v2-beta.6"
@@ -496,6 +357,30 @@ preprod = "./snapshots/preprod"
         }
     }
 
+    struct EnvGuard(Vec<(String, Option<OsString>)>);
+
+    impl EnvGuard {
+        fn set(vars: &[(&str, PathBuf)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for (k, v) in vars {
+                prev.push(((*k).to_owned(), std::env::var_os(k)));
+                std::env::set_var(k, v);
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(&k, val),
+                    None => std::env::remove_var(&k),
+                }
+            }
+        }
+    }
+
     #[test]
     fn bad_source_or_stop_epoch_refuses_without_clearing_existing_data() {
         // 1. Snapshot directory exists without `immutable/`.
@@ -567,6 +452,20 @@ preprod = "./snapshots/preprod"
         .unwrap_err();
         assert!(err.to_string().contains("overlaps storage"), "{err}");
         overlapping.assert_dataset_preserved();
+
+        // 6. Symlinked `immutable/` pointing into instance storage.
+        #[cfg(unix)]
+        {
+            let sym = Fixture::new("./snapshots/preview");
+            std::fs::create_dir_all(&sym.snapshot).unwrap();
+            std::os::unix::fs::symlink(&sym.data_dir, sym.snapshot.join("immutable")).unwrap();
+            let err = run_with(sym.root.path(), &sym.args(1), |cmd| {
+                panic!("dolos must not run when immutable symlink overlaps storage: {cmd:?}")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("overlaps storage"), "{err}");
+            sym.assert_dataset_preserved();
+        }
     }
 
     #[test]
@@ -601,7 +500,7 @@ preprod = "./snapshots/preprod"
         drop(held_archive);
         fixture.assert_dataset_preserved();
 
-        // Held WAL store.
+        // Held WAL store (exclusive writer and shared read-only holder).
         let held_wal = open_wal_store::<CardanoDelta>(&fixture.config).unwrap();
         let err = run_with(fixture.root.path(), &fixture.args(1), |cmd| {
             panic!("dolos must not run while WAL is held: {cmd:?}")
@@ -612,6 +511,35 @@ preprod = "./snapshots/preprod"
             "{err}"
         );
         drop(held_wal);
+        fixture.assert_dataset_preserved();
+
+        let ro_wal = File::open(fixture.config.wal_path().unwrap()).unwrap();
+        ro_wal.try_lock_shared().unwrap();
+        let err = run_with(fixture.root.path(), &fixture.args(1), |cmd| {
+            panic!("dolos must not run while WAL has a shared reader: {cmd:?}")
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("in use by another process"),
+            "{err}"
+        );
+        drop(ro_wal);
+        fixture.assert_dataset_preserved();
+
+        // Held mempool file even when `mempool.persistent` is false in template.
+        let mempool_path = fixture.data_dir.join("mempool");
+        let held_mempool = File::create(&mempool_path).unwrap();
+        held_mempool.try_lock().unwrap();
+        let err = run_with(fixture.root.path(), &fixture.args(1), |cmd| {
+            panic!("dolos must not run while mempool is held: {cmd:?}")
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("in use by another process"),
+            "{err}"
+        );
+        drop(held_mempool);
+        std::fs::remove_file(&mempool_path).unwrap();
         fixture.assert_dataset_preserved();
 
         // Held read-only fjall view.
@@ -650,15 +578,50 @@ preprod = "./snapshots/preprod"
         })
         .unwrap();
 
+        let expected_config = std::fs::canonicalize(fixture.instance_dir.join("dolos.toml"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_snapshot = std::fs::canonicalize(&fixture.snapshot)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert_eq!(calls[0][0], "--config");
         assert_eq!(
-            std::fs::canonicalize(&calls[0][1]).unwrap(),
-            std::fs::canonicalize(fixture.instance_dir.join("dolos.toml")).unwrap()
+            std::fs::canonicalize(&calls[0][1])
+                .unwrap()
+                .to_string_lossy(),
+            expected_config
         );
         assert_eq!(&calls[0][2..], ["data", "reset", "--yes"]);
-        assert!(calls[1].contains(&"bootstrap".to_owned()), "{calls:?}");
-        assert!(calls[1].contains(&"mithril".to_owned()), "{calls:?}");
+
+        assert_eq!(calls[1][0], "--config");
+        assert_eq!(
+            std::fs::canonicalize(&calls[1][1])
+                .unwrap()
+                .to_string_lossy(),
+            expected_config
+        );
+        assert_eq!(
+            &calls[1][2..8],
+            [
+                "bootstrap",
+                "mithril",
+                "--skip-download",
+                "--skip-validation",
+                "--retain-snapshot",
+                "--download-dir",
+            ]
+        );
+        assert_eq!(
+            std::fs::canonicalize(&calls[1][8])
+                .unwrap()
+                .to_string_lossy(),
+            expected_snapshot
+        );
+        assert_eq!(&calls[1][9..], ["--stop-epoch", "1"]);
         assert!(!calls[1].contains(&"--force".to_owned()), "{calls:?}");
         assert!(
             !calls[1].contains(&"--skip-if-data".to_owned()),
@@ -674,5 +637,116 @@ preprod = "./snapshots/preprod"
         .unwrap_err();
         assert_eq!(reset_calls, 1);
         assert!(err.to_string().contains("simulated reset refusal"), "{err}");
+    }
+
+    #[test]
+    fn ambient_dolos_overrides_cannot_redirect_child_reset_or_replay() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new("./snapshots/preview");
+        fixture.write_valid_snapshot();
+
+        let innocent = tempfile::tempdir().unwrap();
+        let innocent_root = innocent.path().join("other-root");
+        let innocent_state = innocent.path().join("other-state");
+        let innocent_archive = innocent.path().join("other-archive");
+        let innocent_blocks = innocent.path().join("other-blocks");
+        let innocent_wal = innocent.path().join("other-wal");
+        let innocent_cache = innocent.path().join("other-cache");
+        let innocent_mempool = innocent.path().join("other-mempool");
+
+        let overrides = [
+            ("DOLOS_STORAGE__PATH", innocent_root.clone()),
+            ("DOLOS_STORAGE__STATE__PATH", innocent_state.clone()),
+            ("DOLOS_STORAGE__ARCHIVE__PATH", innocent_archive.clone()),
+            (
+                "DOLOS_STORAGE__ARCHIVE__BLOCKS_PATH",
+                innocent_blocks.clone(),
+            ),
+            ("DOLOS_SYNC__WAL_PATH", innocent_wal.clone()),
+            ("DOLOS_STORAGE__CACHE__PATH", innocent_cache.clone()),
+            ("DOLOS_MEMPOOL__PATH", innocent_mempool.clone()),
+        ];
+
+        // Non-ASCII env key whose byte 6 is not a UTF-8 char boundary must not panic.
+        let _utf8 = EnvGuard::set(&[("a€€", innocent_root.clone())]);
+
+        // 1. Root override alone, then all per-store overrides together.
+        for slice in [&overrides[..1], &overrides[1..], &overrides[..]] {
+            let _env = EnvGuard::set(slice);
+
+            let cmd = dolos_command(fixture.root.path(), "cargo");
+            let removed: std::collections::HashSet<String> = cmd
+                .get_envs()
+                .filter(|(_, v)| v.is_none())
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .collect();
+            for (name, _) in slice {
+                assert!(
+                    removed.contains(*name),
+                    "dolos_command did not scrub {name}: {removed:?}"
+                );
+            }
+
+            // Spawn a real child process through `dolos_command` and verify
+            // `dolos_core::config::load` resolves every store path to the
+            // intended instance rather than any innocent override path.
+            let mut probe = dolos_command(fixture.root.path(), std::env::current_exe().unwrap());
+            probe
+                .args([
+                    "--exact",
+                    "bootstrap::tests::env_probe_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(
+                    "XTASK_ENV_PROBE_CONFIG",
+                    fixture.instance_dir.join("dolos.toml"),
+                )
+                .env("XTASK_ENV_PROBE_DATA", &fixture.data_dir);
+            let output = probe.output().unwrap();
+            assert!(
+                output.status.success(),
+                "child probe failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "helper child process invoked by ambient_dolos_overrides_cannot_redirect_child_reset_or_replay"]
+    fn env_probe_child() {
+        let Some(config_path) = std::env::var_os("XTASK_ENV_PROBE_CONFIG") else {
+            return;
+        };
+        let expected_data = PathBuf::from(std::env::var_os("XTASK_ENV_PROBE_DATA").unwrap());
+        assert!(
+            dolos_core::config::override_variables().unwrap().is_empty(),
+            "ambient DOLOS_ overrides leaked into child"
+        );
+        let loaded = dolos_core::config::load(Some(Path::new(&config_path))).unwrap();
+        assert_eq!(loaded.storage.path, expected_data);
+        assert_eq!(
+            loaded.storage.state_path(),
+            Some(expected_data.join("state"))
+        );
+        assert_eq!(
+            loaded.storage.archive_path(),
+            Some(expected_data.join("archive"))
+        );
+        assert_eq!(loaded.wal_path(), Some(expected_data.join("wal")));
+        assert_eq!(loaded.storage.blocks_path(), None);
+        assert_eq!(
+            loaded
+                .storage
+                .resolve(loaded.mempool.path.as_ref(), "mempool"),
+            expected_data.join("mempool")
+        );
+        assert_eq!(
+            loaded
+                .storage
+                .resolve(loaded.storage.cache.path.as_ref(), "cache"),
+            expected_data.join("cache")
+        );
     }
 }

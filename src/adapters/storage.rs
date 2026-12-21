@@ -366,57 +366,37 @@ pub fn normalize(path: &Path) -> std::io::Result<PathBuf> {
 /// What the on-disk WAL holds when storage is inspected.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum WalState {
-    /// No persistent WAL is configured (ephemeral state).
     #[default]
     Ephemeral,
-    /// The WAL file is absent, empty, or an uninitialised zero-byte file.
     Empty,
-    /// The WAL holds entries.
     Populated,
-    /// The WAL was not shut down cleanly and needs redb repair before reading.
     Unclean,
-    /// The WAL path exists but failed to probe for another reason.
     Unreadable(String),
 }
 
 /// What storage holds when `dolos bootstrap` decides how to converge it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StorageState {
-    /// The state cursor when storage already holds a finished node.
     pub cursor: Option<ChainPoint>,
-    /// Managed store paths holding data.
     pub held: Vec<PathBuf>,
-    /// What the archive's index holds, for checking a resumed restore's
-    /// recorded layers.
     pub index: ArchiveIndex,
-    /// What the on-disk WAL holds.
     pub wal: WalState,
 }
 
 /// What storage holds, as a bootstrap decides about it.
 #[derive(Default)]
 struct Found {
-    /// The state cursor when the state holds a finished node.
-    cursor: Option<ChainPoint>,
+    state: StorageState,
     /// The state failed to open for a reason other than its identity, or its
     /// cursor failed to read.
     unreadable: Option<Error>,
     /// The WAL, when another process holds it open.
     wal_in_use: Option<PathBuf>,
-    /// What the on-disk WAL holds.
-    wal: WalState,
-    /// The WAL holds only the synthetic `Origin` reset entry from genesis.
     wal_origin_only: bool,
-    /// The archive index or block segments hold data.
+    state_held: bool,
     archive_held: bool,
     /// The first identity refusal.
     refused: Option<Error>,
-    /// The WAL, state, archive and segment directories holding data: a store
-    /// with data or one this release refuses, a WAL or an archive that fails
-    /// to open, or block segments.
-    held: Vec<PathBuf>,
-    /// What the archive's index holds, for a resume's recorded layers.
-    index: ArchiveIndex,
 }
 
 /// What the archive's index holds, as a resume checks its recorded layers
@@ -461,12 +441,13 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
         match opened {
             Ok(state) => match state.read_cursor() {
                 Ok(cursor) => {
-                    found.cursor = cursor;
+                    found.state.cursor = cursor;
 
                     // Rows that fail to read count as data, as the archive's
                     // do, and are left to the command that uses the state.
                     if state.holds_data().unwrap_or(true) {
-                        found.held.push(path);
+                        found.state_held = true;
+                        found.state.held.push(path);
                     }
                 }
                 // A cursor that fails to read can't tell a node from none.
@@ -474,42 +455,35 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
             },
             Err(error @ Error::StateError(StateError::IncompatibleStore(_))) => {
                 found.refused = Some(error);
-                found.held.push(path);
+                found.state.held.push(path);
             }
             Err(error) => found.unreadable = Some(error),
         }
     }
 
-    if let Some(path) = config.wal_path() {
-        if !path.exists() {
-            found.wal = WalState::Empty;
-        } else {
-            use dolos_redb3::handle::{is_uninitialised, needs_repair};
-            use dolos_redb3::wal::WalProbe;
+    if config.wal_path().is_some() {
+        found.state.wal = WalState::Empty;
+    }
+    if let Some(path) = config.wal_path().filter(|path| path.exists()) {
+        use dolos_redb3::handle::{is_uninitialised, needs_repair};
+        use dolos_redb3::wal::WalProbe;
 
-            match dolos_redb3::wal::probe(&path) {
-                Ok(WalProbe::Empty) => found.wal = WalState::Empty,
-                Ok(WalProbe::InUse) => found.wal_in_use = Some(path),
-                Ok(WalProbe::OriginOnly) => {
-                    found.wal = WalState::Populated;
-                    found.wal_origin_only = true;
-                    found.held.push(path);
-                }
-                Ok(WalProbe::Entries) => {
-                    found.wal = WalState::Populated;
-                    found.held.push(path);
-                }
-                Err(error) if is_uninitialised(&error) && is_empty(&path) => {
-                    found.wal = WalState::Empty;
-                }
-                Err(error) if needs_repair(&error) => {
-                    found.wal = WalState::Unclean;
-                    found.held.push(path);
-                }
-                Err(error) => {
-                    found.wal = WalState::Unreadable(error.to_string());
-                    found.held.push(path);
-                }
+        match dolos_redb3::wal::probe(&path) {
+            Ok(WalProbe::Empty) => {}
+            Ok(WalProbe::InUse) => found.wal_in_use = Some(path),
+            Ok(p @ (WalProbe::OriginOnly | WalProbe::Entries)) => {
+                found.state.wal = WalState::Populated;
+                found.wal_origin_only = p == WalProbe::OriginOnly;
+                found.state.held.push(path);
+            }
+            Err(e) if is_uninitialised(&e) && is_empty(&path) => {}
+            Err(e) => {
+                found.state.wal = if needs_repair(&e) {
+                    WalState::Unclean
+                } else {
+                    WalState::Unreadable(e.to_string())
+                };
+                found.state.held.push(path);
             }
         }
     }
@@ -535,14 +509,14 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
 
         let segments = config.storage.blocks_path().unwrap_or_else(|| path.clone());
 
-        found.index = ArchiveIndex {
+        found.state.index = ArchiveIndex {
             holds_data,
             missing_segment: newest.and_then(|location| missing_segment(&segments, location)),
         };
 
         if holds_data || holds_segments(&path) {
             found.archive_held = true;
-            found.held.push(path);
+            found.state.held.push(path);
         }
     }
 
@@ -552,7 +526,7 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
         .filter(|path| holds_segments(path))
     {
         found.archive_held = true;
-        found.held.push(path);
+        found.state.held.push(path);
     }
 
     Ok(found)
@@ -624,68 +598,50 @@ pub fn has_existing_data(config: &RootConfig) -> Result<bool, Error> {
         return Err(error);
     }
 
-    Ok(found.cursor.is_some())
+    Ok(found.state.cursor.is_some())
 }
 
-/// Inspect storage for declarative `dolos bootstrap` convergence without
-/// mutating a refused store.
-///
-/// Refuses incompatible stores, an unreadable state store, or a WAL held open
-/// by another process.
+/// Inspect storage for `dolos bootstrap` without mutating a refused store.
 pub fn inspect_storage(config: &RootConfig) -> Result<StorageState, Error> {
-    let found = found_or_refused(config)?;
-
-    Ok(StorageState {
-        cursor: found.cursor,
-        held: found.held,
-        index: found.index,
-        wal: found.wal,
-    })
+    Ok(found_or_refused(config)?.state)
 }
 
-/// Inspect storage before an imperative replay (`bootstrap mithril` or
-/// `bootstrap immutabledb`).
-///
-/// Without `resume`, any store holding data is refused, naming `dolos data
-/// reset --yes` (and `--continue` when a committed cursor or an interrupted
-/// genesis checkpoint exists). With `resume`, empty storage, a node with a
-/// committed cursor, or an interrupted genesis (WAL holding only `Origin` and
-/// no archive data) proceeds; other cursorless data is refused. A store this
-/// release refuses is always an error.
+/// Inspect storage before an imperative replay (`mithril` or `immutabledb`).
 pub fn inspect_for_replay(config: &RootConfig, resume: bool) -> Result<(), Error> {
+    use dolos_redb3::wal::{probe_repaired, WalProbe};
     let found = found_or_refused(config)?;
-
-    if found.held.is_empty() {
+    if found.state.held.is_empty() {
         return Ok(());
     }
-
-    let resumable = found.cursor.is_some() || (found.wal_origin_only && !found.archive_held);
+    let mut resumable =
+        found.state.cursor.is_some() || (found.wal_origin_only && !found.archive_held);
+    if !resumable && !found.archive_held && found.state.wal == WalState::Unclean {
+        if let Some(wal) = config.wal_path() {
+            match probe_repaired(&wal) {
+                Ok(WalProbe::InUse) => return Err(wal_in_use(&wal)),
+                Ok(WalProbe::OriginOnly) => resumable = true,
+                Ok(WalProbe::Empty) => resumable = !found.state_held,
+                _ => {}
+            }
+        }
+    }
     if resume && resumable {
         return Ok(());
     }
-
     let held: Vec<_> = found
+        .state
         .held
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    let detected = format!("existing data detected in storage ({})", held.join(", "));
-
-    if resume {
-        return Err(Error::message(format!(
-            "{detected}, but no node: there is no committed state cursor to resume from. Run \
-             `dolos data reset --yes` to clear it"
-        )));
-    }
-
-    if resumable {
-        return Err(Error::message(format!(
-            "{detected}. Pass `--continue` to resume, or run `dolos data reset --yes` to clear it"
-        )));
-    }
-
+    let suffix = match (resume, resumable) {
+        (true, _) => ", but no node: no committed state cursor to resume from. Run `dolos data reset --yes` to clear it",
+        (false, true) => ". Pass `--continue` to resume, or run `dolos data reset --yes` to clear it",
+        (false, false) => ". Run `dolos data reset --yes` to clear it",
+    };
     Err(Error::message(format!(
-        "{detected}. Run `dolos data reset --yes` to clear it"
+        "existing data detected in storage ({}){suffix}",
+        held.join(", ")
     )))
 }
 
@@ -4765,6 +4721,32 @@ mod tests {
             let state = inspect_storage(&with_wal(unclean.clone())).unwrap();
             assert_eq!(state.wal, WalState::Unclean);
             assert!(state.held.contains(&unclean));
+
+            // Unclean Origin-only WAL without cursor is resumable for replay
+            // (and leaves the file untouched when refusing without --continue).
+            let before = std::fs::read(&unclean).unwrap();
+            let cfg = with_wal(unclean.clone());
+            let err = inspect_for_replay(&cfg, false).unwrap_err().to_string();
+            assert!(err.contains("--continue"), "{err}");
+            assert_eq!(std::fs::read(&unclean).unwrap(), before);
+            inspect_for_replay(&cfg, true).unwrap();
+            assert_eq!(std::fs::read(&unclean).unwrap(), before);
+
+            // Unclean non-origin WAL without cursor is refused under --continue.
+            let held_specific = with_wal(elsewhere.join("held-specific"));
+            let wal = open_wal_store::<dolos_cardano::CardanoDelta>(&held_specific).unwrap();
+            wal.reset_to(&ChainPoint::Specific(10, [1u8; 32].into()))
+                .unwrap();
+            let unclean_specific = elsewhere.join("unclean-specific");
+            std::fs::copy(elsewhere.join("held-specific"), &unclean_specific).unwrap();
+            wal.shutdown().unwrap();
+
+            let before = std::fs::read(&unclean_specific).unwrap();
+            let err = inspect_for_replay(&with_wal(unclean_specific.clone()), true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dolos data reset --yes"), "{err}");
+            assert_eq!(std::fs::read(&unclean_specific).unwrap(), before);
         }
     }
 

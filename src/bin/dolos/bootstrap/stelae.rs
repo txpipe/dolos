@@ -10,23 +10,19 @@
 //!
 //! The snapshot is in the root's `dolos` repository and the blocks of its
 //! closed epochs in its `blocks` repository: `oci://HOST/PATH` reads
-//! `PATH/dolos` and `PATH/blocks`, and `file://DIR` reads `DIR/dolos` and
-//! `DIR/blocks`, each an OCI image layout. `file://DIR` and `oci://HOST/PATH`
-//! differ in where the bytes come from and in nothing else: the same plan, the
-//! same refusals, the same store writes, the same checkpoints. Only two things
-//! are the registry's alone — `point`, which names which snapshot in a
-//! repository to read, and `insecure`, which is for a registry on a loopback
-//! address.
+//! `PATH/dolos` and `PATH/blocks`, and `file://DIR` reads `DIR/dolos` and `DIR/blocks`, each an
+//! OCI image layout. `file://DIR` and `oci://HOST/PATH` differ in where the
+//! bytes come from and in nothing else: the same plan, the same refusals, the
+//! same store writes, the same checkpoints. Only two things are the registry's
+//! alone — `point`, which names which snapshot in a repository to read, and
+//! `insecure`, which is for a registry on a loopback address.
 //!
 //! ## Resuming an interrupted restore
 //!
 //! A restore records, beside its progress file, the source it reads and the
-//! snapshot's sequence and digest. On the next `dolos bootstrap` run,
-//! [`unfinished`] detects those records and resumes that snapshot — by its
-//! epoch tag in a registry and never `latest` — skipping the layers the
-//! progress file names and refusing when the configuration disagrees, the
-//! snapshot is gone, or the records can't be trusted. Starting over is always
-//! `dolos data reset --yes`.
+//! snapshot's sequence and digest. [`unfinished`] resumes that snapshot by its
+//! epoch tag, skipping recorded layers; starting over is `dolos data reset
+//! --yes`.
 
 use std::path::{Path, PathBuf};
 
@@ -38,7 +34,8 @@ use miette::{Context as _, IntoDiagnostic as _};
 use dolos_snapshot::{
     facade::{self as snapshot, RestoreInput, SnapshotRepository},
     node,
-    registry::{self, Auth, Point, Repository},
+    progress::Observer,
+    registry::{self, Auth, Checked, Point, Repository},
     restore::{
         blocks_dir, blocks_wanted, profile_repository, ResumeRefusal, Source, SourceRecord,
         BLOCKS_REPOSITORY, DOLOS_REPOSITORY,
@@ -50,36 +47,16 @@ use crate::{
     registry::CredentialArgs,
 };
 
-/// What a completed snapshot restore left in storage.
-pub(super) struct Restored {
-    pub sequence: u64,
-    pub cursor: dolos_core::ChainPoint,
+fn source(args: &StelaeBootstrapConfig, net: Option<&KnownNetwork>) -> miette::Result<Source> {
+    node::stelae_source(args, net.map(|n| n.stelae.registry))
+        .map_err(|r| miette::miette!("invalid `bootstrap.stelae.source`: {r}"))?
+        .ok_or_else(|| miette::miette!("custom network requires `bootstrap.stelae.source`"))
 }
 
-/// The snapshot to restore: what `[bootstrap.stelae].source` names, else the
-/// known network's official repository.
-pub(super) fn source(
-    stelae: &StelaeBootstrapConfig,
-    network: Option<&KnownNetwork>,
-) -> miette::Result<Source> {
-    let official = network.map(|network| network.stelae.registry);
-
-    match node::stelae_source(stelae, official)
-        .map_err(|reason| miette::miette!("invalid `bootstrap.stelae.source`: {reason}"))?
-    {
-        Some(source) => Ok(source),
-        None => miette::bail!(
-            "a custom network has no default snapshot repository; set `bootstrap.stelae.source`"
-        ),
-    }
-}
-
-/// The configured snapshot point (`latest` or `epoch-N`).
-fn point(stelae: &StelaeBootstrapConfig) -> miette::Result<Point> {
-    stelae
-        .point
+fn point(args: &StelaeBootstrapConfig) -> miette::Result<Point> {
+    args.point
         .parse()
-        .map_err(|reason: String| miette::miette!("invalid `bootstrap.stelae.point`: {reason}"))
+        .map_err(|r: String| miette::miette!("invalid `bootstrap.stelae.point`: {r}"))
 }
 
 /// Where a restore reads the snapshot and its blocks from, with the credentials
@@ -121,7 +98,6 @@ pub(super) struct Inputs {
     resuming: Option<Resuming>,
 }
 
-/// What a converged resume continues.
 pub(super) struct Resuming {
     record: SourceRecord,
     /// The record's source, parsed.
@@ -130,12 +106,10 @@ pub(super) struct Resuming {
     layers: usize,
 }
 
-/// Resolves the source and, for a repository, the credentials, before the
-/// restore opens the stores. When `resuming` is `Some`, reads the recorded
-/// source and snapshot epoch rather than `latest`.
+/// Resolves source and credentials before opening stores.
 pub(super) fn resolve(
     config: &RootConfig,
-    stelae: &StelaeBootstrapConfig,
+    args: &StelaeBootstrapConfig,
     credentials: &CredentialArgs,
     network: Option<&KnownNetwork>,
     resuming: Option<Resuming>,
@@ -145,7 +119,7 @@ pub(super) fn resolve(
             resuming.source.clone(),
             Point::Epoch(resuming.record.sequence),
         ),
-        None => (source(stelae, network)?, point(stelae)?),
+        None => (source(args, network)?, point(args)?),
     };
 
     let (reader, source) = match source {
@@ -189,13 +163,10 @@ pub(super) fn resolve(
     })
 }
 
-/// What an interrupted restore left to resume: the source record with the
-/// layers its progress file records, once `[bootstrap.stelae]` agrees with it
-/// and the stores still hold what was recorded. Returns `Ok(None)` when no
-/// restore records exist.
+/// Returns the interrupted restore to resume, or `None` when none exists.
 pub(super) fn unfinished(
     config: &RootConfig,
-    stelae: &StelaeBootstrapConfig,
+    args: &StelaeBootstrapConfig,
     network: Option<&KnownNetwork>,
     storage: &StorageState,
 ) -> miette::Result<Option<Resuming>> {
@@ -220,7 +191,7 @@ pub(super) fn unfinished(
                 })
             })?;
 
-            agrees(stelae, network, &record)?;
+            agrees(args, network, &record)?;
 
             let layers = progress.map_or(0, |progress| progress.completed.len());
             still_holds(config, storage, layers)?;
@@ -263,7 +234,9 @@ fn still_holds(config: &RootConfig, storage: &StorageState, layers: usize) -> mi
         return Ok(());
     }
 
-    if !storage.index.holds_data {
+    let index = &storage.index;
+
+    if !index.holds_data {
         miette::bail!(
             "the restore progress in {} records {layers} layers, and the archive index they were \
              written to holds no data. Run `dolos data reset --yes` to start over",
@@ -271,7 +244,7 @@ fn still_holds(config: &RootConfig, storage: &StorageState, layers: usize) -> mi
         );
     }
 
-    if let Some(segment) = &storage.index.missing_segment {
+    if let Some(segment) = &index.missing_segment {
         miette::bail!(
             "the restore progress in {} records {layers} layers, and {}, where the archive index \
              locates their newest block, is missing or ends before that block. Run `dolos data \
@@ -284,50 +257,23 @@ fn still_holds(config: &RootConfig, storage: &StorageState, layers: usize) -> mi
     Ok(())
 }
 
-/// Refuse a `[bootstrap.stelae]` configuration whose source or explicit
-/// `epoch-N` point disagrees with the interrupted restore's record. `point =
-/// "latest"` always agrees: the record pins the snapshot, and the moving tag
-/// isn't read.
 fn agrees(
-    stelae: &StelaeBootstrapConfig,
-    network: Option<&KnownNetwork>,
-    record: &SourceRecord,
+    args: &StelaeBootstrapConfig,
+    net: Option<&KnownNetwork>,
+    rec: &SourceRecord,
 ) -> miette::Result<()> {
-    let configured = match source(stelae, network)? {
-        Source::Dir(dir) => Source::Dir(
-            dolos::storage::resolve_parent_dirs(&dir)
-                .into_diagnostic()
-                .context("resolving `bootstrap.stelae.source`")?,
-        ),
+    let cfg = match source(args, net)? {
+        Source::Dir(d) => Source::Dir(dolos::storage::resolve_parent_dirs(&d).into_diagnostic()?),
         repo => repo,
     };
-
-    if configured.to_string() != record.source {
-        miette::bail!(
-            help = "restore `bootstrap.stelae.source` to match the interrupted restore, or run \
-                    `dolos data reset --yes` to start over from this one",
-            "`bootstrap.stelae.source` ({configured}) is not the source of the interrupted \
-             restore ({})",
-            record.source
-        );
+    if cfg.to_string() != rec.source {
+        miette::bail!("`bootstrap.stelae.source` ({cfg}) does not match interrupted restore ({}); restore it or run `dolos data reset --yes`", rec.source);
     }
-
-    if let Point::Epoch(epoch) = point(stelae)? {
-        if epoch != record.sequence {
-            let help = format!(
-                "set `bootstrap.stelae.point` to `latest` or `epoch-{}`, or run `dolos data \
-                 reset --yes` to start over from this one",
-                record.sequence
-            );
-            miette::bail!(
-                help = help,
-                "`bootstrap.stelae.point` (epoch-{epoch}) is not the snapshot of the interrupted \
-                 restore (epoch-{})",
-                record.sequence
-            );
+    if let Point::Epoch(epoch) = point(args)? {
+        if epoch != rec.sequence {
+            miette::bail!("`bootstrap.stelae.point` (epoch-{epoch}) does not match interrupted restore (epoch-{}); set `latest` or run `dolos data reset --yes`", rec.sequence);
         }
     }
-
     Ok(())
 }
 
@@ -347,10 +293,10 @@ fn refused(refusal: ResumeRefusal) -> miette::Report {
 
 /// The network root `root`, once it holds a `dolos` and a `blocks` image
 /// layout, the first's latest snapshot resolves, chain and all, and the second
-/// holds the blocks snapshot that Dolos snapshot reads, when it reads one. An
-/// image layout alone is not a snapshot: a refused publish leaves one with no
-/// tags. The restore reads the root by the path checked, with any `..` in it
-/// resolved.
+/// holds the blocks snapshot that Dolos snapshot reads, when it reads one.
+/// An image layout alone is not a snapshot:
+/// a refused publish leaves one with no tags. The restore reads the root by
+/// the path checked, with any `..` in it resolved.
 fn check_dir(config: &RootConfig, root: &Path) -> miette::Result<PathBuf> {
     use dolos_snapshot::dir::SnapshotDir;
 
@@ -392,6 +338,34 @@ fn check_dir(config: &RootConfig, root: &Path) -> miette::Result<PathBuf> {
     Ok(root)
 }
 
+fn check_repo(
+    config: &RootConfig,
+    args: &StelaeBootstrapConfig,
+    repositories: &Repositories,
+    auth: &Auth,
+    point: Point,
+    observer: &Observer,
+) -> miette::Result<Checked> {
+    let scratch = node::scratch_dir(&config.storage, args.scratch_dir.as_deref());
+
+    let (dolos, blocks) = repositories.open(|repo| {
+        SnapshotRepository::open(
+            repo,
+            args.insecure,
+            auth.clone(),
+            scratch.clone(),
+            registry::Tuning::default(),
+        )
+        .into_diagnostic()
+        .with_context(|| format!("opening the repository {repo}"))
+    })?;
+
+    dolos
+        .check(point, Some(&blocks), config.history.max_slots(), observer)
+        .into_diagnostic()
+        .with_context(|| format!("checking the snapshot at {point} in {}", repositories.dolos))
+}
+
 /// Refuse a network root whose `name` directory, `dir`, is absent or is not
 /// a directory. Any other fault reading it, such as a permission or a
 /// symlink loop, is refused with its own cause rather than read as absent.
@@ -420,9 +394,6 @@ fn check_root_dir(root: &Path, dir: &Path, name: &str) -> miette::Result<()> {
 }
 
 /// What every restore needs before it can read a layer, whatever the source is.
-///
-/// Opens only the state and archive stores — never the WAL, which is seeded
-/// only after the restore finishes cleanly.
 struct Node {
     root: PathBuf,
     state: StateStoreBackend,
@@ -445,14 +416,8 @@ impl Node {
             .context("creating the storage directory")?;
 
         let genesis = crate::common::open_genesis(config)?;
-
-        let state = crate::common::open_state_store(config)
-            .into_diagnostic()
-            .context("opening the state store")?;
-
-        let archive = dolos::storage::open_archive_store(config)
-            .into_diagnostic()
-            .context("opening the archive store")?;
+        let state = crate::common::open_state_store(config)?;
+        let archive = dolos::storage::open_archive_store(config)?;
 
         Ok(Self {
             root,
@@ -464,15 +429,8 @@ impl Node {
     }
 
     fn shutdown(self) -> miette::Result<()> {
-        self.state
-            .shutdown()
-            .into_diagnostic()
-            .context("closing the state store")?;
-        self.archive
-            .shutdown()
-            .into_diagnostic()
-            .context("closing the archive store")?;
-        Ok(())
+        self.state.shutdown().into_diagnostic()?;
+        self.archive.shutdown().into_diagnostic()
     }
 
     /// What this node knows about itself, as the restore driver takes it.
@@ -525,10 +483,10 @@ impl Node {
 
 fn restore(
     config: &RootConfig,
-    stelae: &StelaeBootstrapConfig,
+    args: &StelaeBootstrapConfig,
     inputs: Inputs,
     options: RestoreOptions<'_>,
-) -> miette::Result<Restored> {
+) -> miette::Result<(u64, dolos_core::ChainPoint)> {
     let progress = RestoreProgress::for_stderr(options.feedback);
     let observer = progress.observer();
 
@@ -544,48 +502,38 @@ fn restore(
             dolos.display().to_string(),
         ),
         Reader::Repo { repositories, auth } => {
-            // Staging resolution remains node policy. The profile facade
-            // receives the resolved inputs and never reads configuration or
-            // environment on its own. Both repositories stage in the same
-            // directory, which the preflight sizes for the two.
-            let scratch = node::scratch_dir(&config.storage, stelae.scratch_dir.as_deref());
-            let open = |repo: &Repository| {
-                SnapshotRepository::open(
-                    repo,
-                    stelae.insecure,
-                    auth.clone(),
-                    scratch.clone(),
-                    registry::Tuning::default(),
-                )
-                .into_diagnostic()
-                .with_context(|| format!("opening the repository {repo}"))
-            };
-
-            let pair = opened.insert(repositories.open(open)?);
-            report_source(repositories, inputs.point);
-
-            // For a fresh restore, resolve and check the snapshot before
-            // opening stores so an absent repository or tag fails with its
-            // diagnostic and creates no storage directories.
-            let input = if inputs.resuming.is_none() {
-                let resolved = pair
-                    .0
-                    .check(
-                        inputs.point,
-                        Some(&pair.1),
-                        config.history.max_slots(),
-                        &observer,
-                    )
-                    .into_diagnostic()
-                    .with_context(|| {
-                        format!(
-                            "checking the snapshot at {} in {}",
-                            inputs.point, repositories.dolos
+            let input = match inputs.resuming.is_none() {
+                true => {
+                    report_source(repositories, inputs.point);
+                    let c = check_repo(config, args, repositories, auth, inputs.point, &observer)?;
+                    RestoreInput::Checked(checked.insert(c))
+                }
+                false => {
+                    // Staging resolution remains node policy. The profile
+                    // facade receives the resolved inputs and never reads
+                    // configuration or environment on its own. Both
+                    // repositories stage in the same directory, which the
+                    // preflight sizes for the two.
+                    let scratch = node::scratch_dir(&config.storage, args.scratch_dir.as_deref());
+                    let open = |repo: &Repository| {
+                        SnapshotRepository::open(
+                            repo,
+                            args.insecure,
+                            auth.clone(),
+                            scratch.clone(),
+                            registry::Tuning::default(),
                         )
-                    })?;
-                RestoreInput::Checked(checked.insert(resolved))
-            } else {
-                repository_input(pair, inputs.point)
+                        .into_diagnostic()
+                        .with_context(|| format!("opening the repository {repo}"))
+                    };
+
+                    let input =
+                        repository_input(opened.insert(repositories.open(open)?), inputs.point);
+
+                    report_source(repositories, inputs.point);
+
+                    input
+                }
             };
 
             (input, repositories.dolos.to_string())
@@ -610,14 +558,8 @@ fn restore(
 
     report(&outcome.plan, &outcome.outlook, &outcome.summary);
 
-    let restored = Restored {
-        sequence: outcome.plan.sequence,
-        cursor: outcome.plan.position.point.clone(),
-    };
-
     node.shutdown()?;
-
-    Ok(restored)
+    Ok((outcome.plan.sequence, outcome.plan.position.point))
 }
 
 /// A registry restore's input: the snapshot at `point` in the first repository
@@ -707,17 +649,17 @@ fn report(
 
 pub(super) fn run(
     config: &RootConfig,
-    stelae: &StelaeBootstrapConfig,
+    args: &StelaeBootstrapConfig,
     inputs: Inputs,
     feedback: &Feedback,
-) -> miette::Result<Restored> {
+) -> miette::Result<(u64, dolos_core::ChainPoint)> {
     let options = RestoreOptions {
         feedback,
-        skip_space_check: stelae.skip_space_check,
+        skip_space_check: args.skip_space_check,
         read_ahead: None,
     };
 
-    restore(config, stelae, inputs, options)
+    restore(config, args, inputs, options)
 }
 
 #[cfg(test)]

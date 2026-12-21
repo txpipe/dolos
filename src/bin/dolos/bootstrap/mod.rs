@@ -6,7 +6,7 @@ use tracing::info;
 
 use crate::feedback::Feedback;
 use crate::registry::CredentialArgs;
-use dolos::storage::{StorageState, WalState};
+use dolos::storage::WalState;
 use dolos_cardano::networks::KnownNetwork;
 use dolos_core::config::RootConfig;
 use dolos_core::{seed_wal_from_state, WalSeed};
@@ -51,150 +51,102 @@ pub struct Args {
     command: Option<Command>,
 }
 
-/// A replay command with its inputs resolved before the run starts.
-enum ResolvedReplay<'a> {
+enum Resolved<'a> {
     #[cfg(feature = "mithril")]
     Mithril(&'a mithril::Args, dolos_mithril::MithrilSource, PathBuf),
     Immutabledb(&'a immutabledb::Args, PathBuf),
 }
 
-fn resolve_replay<'a>(
-    config: &RootConfig,
-    command: &'a Command,
-) -> miette::Result<ResolvedReplay<'a>> {
+fn resolve<'a>(config: &RootConfig, command: &'a Command) -> miette::Result<Resolved<'a>> {
     let resolved = match command {
         #[cfg(feature = "mithril")]
         Command::Mithril(args) => {
             let network = KnownNetwork::by_name(&config.chain.network);
             let (source, download_dir) = mithril::resolve(config, args, network)?;
-            ResolvedReplay::Mithril(args, source, download_dir)
+            Resolved::Mithril(args, source, download_dir)
         }
         Command::Immutabledb(args) => {
-            ResolvedReplay::Immutabledb(args, immutabledb::resolve(config, args)?)
+            Resolved::Immutabledb(args, immutabledb::resolve(config, args)?)
         }
     };
 
     Ok(resolved)
 }
 
-fn run_replay(config: &RootConfig, command: &Command, feedback: &Feedback) -> miette::Result<()> {
-    crate::common::refuse_interrupted_restore(config)?;
-    dolos::storage::inspect_for_replay(config, command.resumes()).into_diagnostic()?;
-
-    match resolve_replay(config, command)? {
+fn dispatch(
+    config: &RootConfig,
+    resolved: Resolved<'_>,
+    feedback: &Feedback,
+) -> miette::Result<()> {
+    match resolved {
         #[cfg(feature = "mithril")]
-        ResolvedReplay::Mithril(args, source, download_dir) => {
+        Resolved::Mithril(args, source, download_dir) => {
             mithril::run(config, args, &source, &download_dir, feedback)
         }
-        ResolvedReplay::Immutabledb(args, immutable) => {
+        Resolved::Immutabledb(args, immutable) => {
             immutabledb::run(config, args, &immutable, feedback)
         }
     }
 }
 
-/// Inspect storage for declarative convergence, keeping incompatibility and
-/// lock refusals verbatim and pointing other state-open failures at
-/// `dolos data reset --yes`.
-fn inspect_storage_for_converge(config: &RootConfig) -> miette::Result<StorageState> {
+/// Converge storage to `[bootstrap]` from the stores' own state.
+fn converge(config: &RootConfig, creds: &CredentialArgs, fb: &Feedback) -> miette::Result<()> {
     use dolos::prelude::Error;
     use dolos_core::{ArchiveError, StateError};
 
-    match dolos::storage::inspect_storage(config) {
-        Ok(storage) => Ok(storage),
-        Err(
-            error @ (Error::InUse { .. }
-            | Error::Message(_)
-            | Error::StateError(StateError::IncompatibleStore(_))
-            | Error::ArchiveError(ArchiveError::IncompatibleStore(_))),
-        ) => Err(error).into_diagnostic(),
-        Err(error) => Err(miette::miette!(
-            help = "clear storage with `dolos data reset --yes`, then run `dolos bootstrap`",
-            "{error}"
-        )),
-    }
-}
-
-/// Converge storage to `[bootstrap]` from the stores' own state.
-fn converge(
-    config: &RootConfig,
-    credentials: &CredentialArgs,
-    feedback: &Feedback,
-) -> miette::Result<()> {
     let Some(bootstrap) = &config.bootstrap else {
         bail!(
-            help = "run `dolos init` to create a configuration with `[bootstrap]`, or add a \
-                    `[bootstrap]` section to `dolos.toml`",
+            help = "run `dolos init` or add `[bootstrap]` to `dolos.toml`",
             "no `[bootstrap]` section in configuration"
         );
     };
-
-    let Some(stelae_config) = &bootstrap.stelae else {
+    let Some(stelae_cfg) = &bootstrap.stelae else {
         println!("bootstrap: nothing to do (no `[bootstrap.stelae]` configured)");
         return Ok(());
     };
-
-    let storage = inspect_storage_for_converge(config)?;
+    let reset = "clear storage with `dolos data reset --yes`, then run `dolos bootstrap`";
+    let storage = dolos::storage::inspect_storage(config).map_err(|e| match e {
+        Error::InUse { .. }
+        | Error::Message(_)
+        | Error::StateError(StateError::IncompatibleStore(_))
+        | Error::ArchiveError(ArchiveError::IncompatibleStore(_)) => e.into(),
+        other => miette::miette!(help = reset, "{other}"),
+    })?;
     let network = KnownNetwork::by_name(&config.chain.network);
-
-    // Check for an unfinished restore before treating a state cursor as a
-    // finished node: a restore killed between writing the cursor and removing
-    // its records still needs its cleanup, and a restore whose stores another
-    // writer touched must be refused rather than silently skipped.
-    if let Some(resuming) = stelae::unfinished(config, stelae_config, network, &storage)? {
-        let inputs = stelae::resolve(config, stelae_config, credentials, network, Some(resuming))?;
-        let restored = stelae::run(config, stelae_config, inputs, feedback)?;
-        seed_wal(config)?;
-        println!(
-            "bootstrap: resumed snapshot restore (epoch-{}, cursor {})",
-            restored.sequence, restored.cursor
-        );
-        return Ok(());
-    }
-
-    if let Some(cursor) = &storage.cursor {
-        match &storage.wal {
-            WalState::Empty => {
-                seed_wal(config)?;
-                println!("bootstrap: skipped restore, seeded WAL (node at {cursor})");
+    let resuming = stelae::unfinished(config, stelae_cfg, network, &storage)?;
+    if resuming.is_none() {
+        if let Some(cursor) = &storage.cursor {
+            match &storage.wal {
+                WalState::Empty => {
+                    seed_wal(config)?;
+                    println!("bootstrap: skipped restore, seeded WAL (node at {cursor})");
+                }
+                WalState::Unreadable(r) => bail!(
+                    help = "fix the WAL or run `dolos data reset --yes`",
+                    "cannot read WAL at {}: {r}",
+                    config.wal_path().unwrap_or_default().display()
+                ),
+                _ => println!("bootstrap: skipped restore (node at {cursor})"),
             }
-            WalState::Populated | WalState::Unclean | WalState::Ephemeral => {
-                println!("bootstrap: skipped restore (node at {cursor})");
-            }
-            WalState::Unreadable(reason) => {
-                let wal = config.wal_path().unwrap_or_default();
-                bail!(
-                    help = "fix the WAL or clear storage with `dolos data reset --yes`",
-                    "cannot read WAL at {}: {reason}",
-                    wal.display()
-                );
-            }
+            return Ok(());
         }
-
-        return Ok(());
+        if !storage.held.is_empty() {
+            let held = itertools::join(storage.held.iter().map(|p| p.display()), ", ");
+            bail!(
+                help = reset,
+                "storage holds data ({held}) that is neither a node nor a resumable restore"
+            );
+        }
     }
-
-    if !storage.held.is_empty() {
-        let held: Vec<_> = storage
-            .held
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-
-        bail!(
-            help = "clear storage with `dolos data reset --yes`, then run `dolos bootstrap`",
-            "storage holds data ({}) that is neither a node nor a resumable snapshot restore",
-            held.join(", ")
-        );
-    }
-
-    let inputs = stelae::resolve(config, stelae_config, credentials, network, None)?;
-    let restored = stelae::run(config, stelae_config, inputs, feedback)?;
+    let verb = if resuming.is_some() {
+        "resumed snapshot restore"
+    } else {
+        "restored snapshot"
+    };
+    let inputs = stelae::resolve(config, stelae_cfg, creds, network, resuming)?;
+    let (seq, cursor) = stelae::run(config, stelae_cfg, inputs, fb)?;
     seed_wal(config)?;
-    println!(
-        "bootstrap: restored snapshot (epoch-{}, cursor {})",
-        restored.sequence, restored.cursor
-    );
-
+    println!("bootstrap: {verb} (epoch-{seq}, cursor {cursor})");
     Ok(())
 }
 
@@ -203,28 +155,16 @@ fn converge(
 ///
 /// The seed itself is [`dolos_core::seed_wal_from_state`], beside the bulk
 /// import that leaves the gap; what is here is opening the two stores and
-/// propagating any failure fatally.
+/// saying what happened.
 fn seed_wal(config: &RootConfig) -> miette::Result<()> {
-    let state = crate::common::open_state_store(config)
-        .into_diagnostic()
-        .context("opening the state store to seed the WAL")?;
-    let wal = crate::common::open_wal_store(config)
-        .into_diagnostic()
-        .context("opening the WAL store to seed it")?;
-
-    let seeded = seed_wal_from_state(&state, &wal)
-        .into_diagnostic()
-        .context("seeding the WAL from the state cursor");
-
-    let shutdown = state
-        .shutdown()
-        .into_diagnostic()
-        .context("closing the state store after seeding the WAL");
-
-    let outcome = seeded?;
-    shutdown?;
-
-    match outcome {
+    let state = crate::common::open_state_store(config).context("opening state to seed WAL")?;
+    let wal = crate::common::open_wal_store(config).context("opening WAL to seed it")?;
+    let outcome = seed_wal_from_state(&state, &wal).into_diagnostic();
+    let closed = state.shutdown().into_diagnostic();
+    match outcome
+        .and_then(|o| closed.map(|()| o))
+        .context("seeding the WAL")?
+    {
         WalSeed::NoCursor => info!("no state cursor after bootstrap, skipping WAL seed"),
         WalSeed::Seeded(cursor) => info!(%cursor, "seeded WAL from state cursor"),
     }
@@ -248,7 +188,12 @@ pub fn run(config: &RootConfig, args: &Args, feedback: &Feedback) -> miette::Res
     let _tracing = setup_tracing(config, args.verbose)?;
 
     match &args.command {
-        Some(command) => run_replay(config, command, feedback),
+        Some(command) => {
+            crate::common::refuse_interrupted_restore(config)?;
+            dolos::storage::inspect_for_replay(config, command.resumes()).into_diagnostic()?;
+            let resolved = resolve(config, command)?;
+            dispatch(config, resolved, feedback)
+        }
         None => converge(config, &args.credentials, feedback),
     }
 }
