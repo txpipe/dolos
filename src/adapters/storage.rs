@@ -4747,6 +4747,47 @@ mod tests {
                 .to_string();
             assert!(err.contains("dolos data reset --yes"), "{err}");
             assert_eq!(std::fs::read(&unclean_specific).unwrap(), before);
+
+            // Unclean initialized empty WAL resumes only when state holds no
+            // cursorless rows, and always leaves the WAL file untouched.
+            let held_empty = with_wal(elsewhere.join("held-empty"));
+            let wal = open_wal_store::<dolos_cardano::CardanoDelta>(&held_empty).unwrap();
+            let unclean_empty = elsewhere.join("unclean-empty");
+            std::fs::copy(elsewhere.join("held-empty"), &unclean_empty).unwrap();
+            wal.shutdown().unwrap();
+
+            let before = std::fs::read(&unclean_empty).unwrap();
+            let mut empty_state = config_over(&temp.path().join("unclean-empty-state"));
+            empty_state.sync.wal_path = Some(unclean_empty.clone());
+            open_state_store(&empty_state).unwrap().shutdown().unwrap();
+            for cfg in [with_wal(unclean_empty.clone()), empty_state] {
+                assert_eq!(inspect_storage(&cfg).unwrap().wal, WalState::Unclean);
+                let err = inspect_for_replay(&cfg, false).unwrap_err().to_string();
+                assert!(err.contains("--continue"), "{err}");
+                assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+                inspect_for_replay(&cfg, true).unwrap();
+                assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+            }
+
+            let mut foreign_state = config_over(&temp.path().join("unclean-empty-foreign"));
+            foreign_state.sync.wal_path = Some(unclean_empty.clone());
+            written_state_without_cursor(&foreign_state);
+            assert_eq!(
+                inspect_storage(&foreign_state).unwrap().wal,
+                WalState::Unclean
+            );
+            let err = inspect_for_replay(&foreign_state, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dolos data reset --yes"), "{err}");
+            assert!(!err.contains("--continue"), "{err}");
+            assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+            let err = inspect_for_replay(&foreign_state, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no committed state cursor"), "{err}");
+            assert!(err.contains("dolos data reset --yes"), "{err}");
+            assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
         }
     }
 
