@@ -17,9 +17,9 @@ Dolos is configured with one TOML file (`dolos.toml`) and run with the `dolos` C
 
 - [Configuration introduction](https://docs.txpipe.io/dolos/configuration/introduction): where the TOML file is read from, environment overrides and validation
 - [Configuration schema](https://docs.txpipe.io/dolos/configuration/schema): every section and field, including the `[serve.*]` tables that enable each API
-- [Bootstrap](https://docs.txpipe.io/dolos/bootstrap): filling the stores from a Stelae snapshot (minutes), Mithril or a local ImmutableDB (hours) instead of syncing from genesis
-- [Mithril bootstrap](https://docs.txpipe.io/dolos/bootstrap/mithril): bootstrapping from a Mithril-certified ImmutableDB
-- [Local ImmutableDB bootstrap](https://docs.txpipe.io/dolos/bootstrap/local): bootstrapping from a local Cardano node database
+- [Bootstrap](https://docs.txpipe.io/dolos/bootstrap): converging stores from `[bootstrap]` in `dolos.toml` (`dolos bootstrap` for Stelae snapshots and cache warming), plus imperative `dolos sync` sources
+- [Mithril](https://docs.txpipe.io/dolos/bootstrap/mithril): syncing from a Mithril-certified ImmutableDB with `dolos sync mithril`
+- [Local ImmutableDB](https://docs.txpipe.io/dolos/bootstrap/local): syncing from a local Cardano node database with `dolos sync immutabledb`
 
 ## APIs
 
@@ -37,7 +37,7 @@ Dolos is configured with one TOML file (`dolos.toml`) and run with the `dolos` C
 ## Operations
 
 - [Operations](https://docs.txpipe.io/dolos/operations): running and operating an instance
-- [Operation modes](https://docs.txpipe.io/dolos/operations/modes): `daemon` (sync and serve), `sync catchup` (sync to the upstream tip and exit, or keep following with `--follow`) and `serve` (serve only)
+- [Operation modes](https://docs.txpipe.io/dolos/operations/modes): `daemon` (sync and serve), `sync upstream` (sync to the upstream tip and exit) and `serve` (serve only)
 - [Logging](https://docs.txpipe.io/dolos/operations/logging): log levels and output
 - [Tracing](https://docs.txpipe.io/dolos/operations/tracing): exporting OpenTelemetry traces
 - [Performance](https://docs.txpipe.io/dolos/operations/performance): expected sync time, resource use and query latency, with practical guidance

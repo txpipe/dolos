@@ -8,9 +8,9 @@ sidebar:
 
 There are three very different sync profiles in Dolos:
 
-- **Stelae bootstrap** (`dolos bootstrap stelae`) is the fastest way to initialize a node. Restoring a recent Stelae snapshot can complete in minutes.
-- **Mithril bootstrap** is the fastest trust-minimized cold start currently documented for mainnet. Under normal conditions, it can initialize a mainnet node in under 20 hours.
-- **Sync from origin** (`dolos daemon` or `dolos sync catchup` with empty stores, from a relay or a local node) is the slowest path because Dolos must pull and process the full chain history block by block. Depending on network, hardware, and peer quality, this can take from several hours to several days.
+- **Stelae bootstrap** (`dolos bootstrap` with `[bootstrap.stelae]`) is the fastest way to initialize a node. Restoring a recent Stelae snapshot can complete in minutes.
+- **Mithril sync** (`dolos sync mithril`) is the fastest trust-minimized cold start currently documented for mainnet. Under normal conditions, it can initialize a mainnet node in under 20 hours.
+- **Sync from origin** (`dolos daemon` or `dolos sync upstream` with empty stores, from a relay or a local node) is the slowest path because Dolos must pull and process the full chain history block by block. Depending on network, hardware, and peer quality, this can take from several hours to several days.
 
 Initial bootstrap and steady-state syncing are different workloads. Catching up from origin is dominated by chain download and historical processing, while a node that is already near tip usually only needs to ingest new blocks as they arrive.
 
@@ -84,7 +84,7 @@ The rollback window is not configurable: the WAL always keeps the protocol's mut
 - `mode = "rolling"` with a `window` keeps that many slots behind the tip. The window bounds the archive's block bodies, its logs, and its index keyspaces (`archive-tags`, `index-exact` and `index-entity`) alike: housekeeping removes the index entries of pruned blocks in a sweep of those keyspaces, run once the prune cutoff has advanced by a sixteenth of the window since the last sweep rather than every round. A rolling-history node restored from a full-history Stelae snapshot pays one whole-keyspace scan on its first sweep, then only window-sized ones.
 - `mode = "full"`, the default, keeps everything, and `mode = "none"` keeps no archive.
 
-Bootstrap commands also provide flags such as `--continue` and `--skip-if-data` to help operators resume or safely avoid repeating work when data already exists. See the [bootstrap overview](../bootstrap).
+`dolos bootstrap` converges from the stores' own state, skipping a restore when a node is already present and resuming an interrupted snapshot restore automatically; `dolos sync mithril` and `dolos sync immutabledb` also accept `--continue` to resume an interrupted replay. See the [bootstrap overview](../bootstrap).
 
 ## Compatibility with current network load
 

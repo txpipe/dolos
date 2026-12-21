@@ -151,6 +151,17 @@ path = "status.json"          # relative to storage.path
 write_interval_seconds = 5
 max_stall_seconds = 1800      # max_write_age_seconds and max_tip_age_seconds are optional
 max_lag_slots = 300
+
+# [bootstrap.stelae]
+# source = "oci://oci.stelae.store/cardano/mainnet" # default: the known network's official root
+# point = "latest"              # latest | epoch-N
+# insecure = false
+# scratch_dir = "scratch"       # default <storage.path>/scratch
+# skip_space_check = false
+#
+# [bootstrap.cache]
+# once = []                     # e.g. ["totals", "assets"] (requires history.mode = "full")
+# every_start = []              # e.g. ["pool-offchain", "drep-offchain", "proposal-offchain"]
 ```
 
 The [`examples/`](https://github.com/txpipe/dolos/tree/main/examples) directory of the repository holds this file, the ordinary node for each known network, a custom network and an ephemeral node as complete configurations, and CI runs `dolos config check` over each of them.
@@ -161,7 +172,7 @@ A relative path resolves against one of three bases, named for every path field 
 
 | base | fields |
 | ---- | ------ |
-| the working directory | `storage.path`, `serve.ouroboros.listen_path` |
+| the working directory | `storage.path`, `serve.ouroboros.listen_path`, `bootstrap.stelae.scratch_dir` (when set; defaults to `<storage.path>/scratch`) |
 | `storage.path` | `storage.state.path`, `storage.archive.path`, `storage.archive.blocks_path`, `storage.cache.path`, `sync.wal_path`, `mempool.path`, `health.path` |
 | the configuration file's directory | `chain.cardano.genesis.*_path` |
 
@@ -313,7 +324,7 @@ How a pipeline stage retries a step that failed.
 
 Retry `n` waits `backoff_unit_seconds × backoff_factor^n` seconds, at most `max_backoff_seconds`. Once `max_retries` is reached the stage stops, unless `dismissible` is on, which skips the failed step and carries on.
 
-The stages that talk to the upstream peer count failed attempts in a row instead: the pull stage (chain-sync and block-fetch) and, under `sync catchup --follow` and in `dolos daemon`, the submit stage (tx-submission). A failed attempt is a connection that fails, an intersection the pull stage cannot find, or a session that ends before it delivers anything: a block or the upstream tip for the pull stage, headers alone not counting, and the peer's first request for the submit stage. Attempt `n` in a row waits `backoff_unit_seconds × backoff_factor^n` seconds, at most `max_backoff_seconds`, whatever failed. `max_retries` failed attempts in a row are retried, and one more stops the sync, which exits 1, in `dolos daemon` too; `dismissible` does not apply. One failed intersection stops the sync at once: a WAL holding one point alone, as a reset or a bootstrap leaves it, which a peer past that point doesn't hold. No retry can find it, so the error names `dolos data reset --yes` and `dolos bootstrap` instead (see [the data layer](../architecture/data-layer#store-identity)). A session that delivered something reconnects at once, and the count starts again. The submit stage's count also starts again whenever the pull stage delivers between two of its failed attempts. A cardano-node asks for transactions only about a minute into a session, so on a link that drops sessions sooner every tx-submission session fails, while the peer still serves the sync.
+The stages that talk to the upstream peer count failed attempts in a row instead: the pull stage (chain-sync and block-fetch) and, in `dolos daemon`, the submit stage (tx-submission). A failed attempt is a connection that fails, an intersection the pull stage cannot find, or a session that ends before it delivers anything: a block or the upstream tip for the pull stage, headers alone not counting, and the peer's first request for the submit stage. Attempt `n` in a row waits `backoff_unit_seconds × backoff_factor^n` seconds, at most `max_backoff_seconds`, whatever failed. `max_retries` failed attempts in a row are retried, and one more stops the sync, which exits 1, in `dolos daemon` too; `dismissible` does not apply. One failed intersection stops the sync at once: a WAL holding one point alone, as a reset or a bootstrap leaves it, which a peer past that point doesn't hold. No retry can find it, so the error names `dolos data reset --yes` and `dolos bootstrap` instead (see [the data layer](../architecture/data-layer#store-identity)). A session that delivered something reconnects at once, and the count starts again. The submit stage's count also starts again whenever the pull stage delivers between two of its failed attempts. A cardano-node asks for transactions only about a minute into a session, so on a link that drops sessions sooner every tx-submission session fails, while the peer still serves the sync.
 
 ```toml
 [sync]
@@ -645,6 +656,55 @@ write_interval_seconds = 10
 max_lag_slots = 60
 ```
 
+## `bootstrap`
+
+Declarative volume preparation read by `dolos bootstrap`. Both subtables are optional; without `[bootstrap]`, `dolos bootstrap` exits `1` and names `dolos init`. With `[bootstrap]` present and neither subtable configured (or `bootstrap.cache` empty), `dolos bootstrap` exits `0` with nothing to do.
+
+### `bootstrap.stelae`
+
+Settings for restoring a node from a Stelae snapshot.
+
+| field | type | default |
+| ----- | ---- | ------- |
+| `source` | string (`oci://HOST/PATH` or `file://DIR`) | the known network's official Stelae root (`oci://oci.stelae.store/cardano/<network>`); required on `custom` |
+| `point` | string (`latest` or `epoch-N`) | `"latest"` |
+| `insecure` | boolean | `false` |
+| `scratch_dir` | path, relative to the working directory | `<storage.path>/scratch` |
+| `skip_space_check` | boolean | `false` |
+
+- `source` names a Stelae network root holding `dolos` and `blocks` repositories. On a `custom` network, `source` is required when `[bootstrap.stelae]` is present.
+- `point` selects either the latest snapshot (`"latest"`) or a specific epoch cut (`"epoch-N"`).
+- `insecure = true` allows plaintext HTTP when reading an OCI registry (for loopback or in-cluster mirrors only).
+- `scratch_dir` sets where OCI registry layers are staged before they are applied; unset, it defaults to `<storage.path>/scratch`.
+- `skip_space_check = true` skips the disk-space preflight estimate before restoring.
+
+### `bootstrap.cache`
+
+Cache namespaces warmed by `dolos bootstrap` after the store step.
+
+| field | type | default |
+| ----- | ---- | ------- |
+| `once` | array of strings | `[]` |
+| `every_start` | array of strings | `[]` |
+
+Known namespaces are the archive-backed namespaces (`totals`, `assets`) and the off-chain metadata namespaces (`pool-offchain`, `drep-offchain`, `proposal-offchain`). Unknown names, duplicates within a list, and namespaces listed in both `once` and `every_start` are refused on load.
+
+The failure behaviour of each list is fixed (there are no error-policy keys):
+
+- `once` warms each namespace once per volume and namespace format version, recording completion in `cache.redb`'s `cache-warmed` table (see [Cache](../operations/cache)). A failure while warming a `once` namespace stops `dolos bootstrap` with exit `1` and leaves the namespace unmarked so the next run retries it.
+- `every_start` warms each namespace on every `dolos bootstrap` run without writing to `cache-warmed`. A failure while warming an `every_start` namespace logs a warning and continues, leaving `dolos bootstrap` to finish (`0` unless another error occurred).
+
+Off-chain namespaces read `<bootstrap.stelae.source>/anchors` (inheriting `bootstrap.stelae.insecure` and `bootstrap.stelae.scratch_dir`), or the configured known network's official anchors repository when `bootstrap.stelae.source` or `[bootstrap.stelae]` is absent. Archive-backed namespaces (`totals`, `assets`) require `history.mode = "full"`.
+
+```toml
+[bootstrap.stelae]
+point = "latest"
+
+[bootstrap.cache]
+once = ["totals", "assets"]
+every_start = ["pool-offchain", "drep-offchain", "proposal-offchain"]
+```
+
 ## Rules across fields
 
 Besides each field's own type and range, loading refuses:
@@ -659,7 +719,11 @@ Besides each field's own type and range, loading refuses:
 - `history.window` without `mode = "rolling"`, and `rolling` without a `window`;
 - `serve.max_concurrent_queries` or `serve.max_concurrent_heavy_scans` outside 1 to 64, and `serve.heavy_scan_queue_seconds` above 60;
 - `request_timeout_seconds` of `serve.minibf` or `serve.minikupo` outside 1 to 3600;
-- `health.max_write_age_seconds` at or below `health.write_interval_seconds`.
+- `health.max_write_age_seconds` at or below `health.write_interval_seconds`;
+- `[bootstrap.stelae]` on `network = "custom"` without `source`, an invalid `source` URL (`file://DIR` or `oci://HOST/PATH`), or a `point` other than `latest` or `epoch-N`;
+- unknown or duplicate namespaces in `bootstrap.cache.once` or `bootstrap.cache.every_start`, or a namespace present in both lists;
+- non-empty `bootstrap.cache` lists while `storage.cache.enabled = false`;
+- archive-backed namespaces (`totals`, `assets`) in `bootstrap.cache` when `history.mode` is `none` or `rolling`.
 
 Each error names the keys involved, and is reported before any store opens.
 
@@ -684,8 +748,8 @@ Where a bootstrap reads from is an input of its command, defaulted per known net
 
 | input | argument | environment |
 | ----- | -------- | ----------- |
-| Mithril aggregator | `dolos bootstrap mithril --aggregator` | `DOLOS_MITHRIL_AGGREGATOR` |
-| Mithril genesis key | `dolos bootstrap mithril --genesis-vkey` | `DOLOS_MITHRIL_GENESIS_VKEY` |
+| Mithril aggregator | `dolos sync mithril --aggregator` | `DOLOS_MITHRIL_AGGREGATOR` |
+| Mithril genesis key | `dolos sync mithril --genesis-vkey` | `DOLOS_MITHRIL_GENESIS_VKEY` |
 | registry user | `--registry-user` | `DOLOS_STELAE_USER` |
 | registry secret | `--registry-credentials-file` | `DOLOS_STELAE_PASSWORD`, `DOLOS_STELAE_TOKEN` |
 
@@ -693,7 +757,7 @@ The registry inputs apply to `dolos bootstrap` (and `dolos cache warm`); the pub
 
 ### Stopping
 
-`dolos daemon` runs until stopped, or until its sync gives up on the upstream peer under [`sync.retry`](#syncretry), when it exits 1. `dolos sync catchup` stops once the stores commit the upstream tip it reached, or with `--follow` runs until stopped or until it gives up the same way, unless told otherwise:
+`dolos daemon` runs until stopped, or until its sync gives up on the upstream peer under [`sync.retry`](#syncretry), when it exits 1. `dolos sync upstream` stops once the stores commit the upstream tip it reached, and `dolos sync mithril` and `dolos sync immutabledb` stop at the ImmutableDB tip, unless told otherwise:
 
 | argument | effect |
 | -------- | ------ |

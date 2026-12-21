@@ -52,7 +52,7 @@ In this guide we're going to learn how to go from zero to a running Dolos instan
     dolos init
     ```
 
-    Then fill its stores with the history of the chain. With no source named, the command asks which one to use: a Stelae snapshot, Mithril or a local ImmutableDB.
+    Then fill its stores with the history of the chain. When `dolos init` configured `[bootstrap]` (for a Stelae snapshot and optional cache warming), `dolos bootstrap` converges the stores from `dolos.toml`; otherwise run the `dolos sync` command `init` printed (for Mithril, a local ImmutableDB or an upstream peer).
 
     ```sh
     dolos bootstrap

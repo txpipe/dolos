@@ -106,3 +106,14 @@ path = "status.json"          # relative to storage.path
 write_interval_seconds = 5
 max_stall_seconds = 1800      # max_write_age_seconds and max_tip_age_seconds are optional
 max_lag_slots = 300
+
+# [bootstrap.stelae]
+# source = "oci://oci.stelae.store/cardano/mainnet" # default: the known network's official root
+# point = "latest"              # latest | epoch-N
+# insecure = false
+# scratch_dir = "scratch"       # default <storage.path>/scratch
+# skip_space_check = false
+#
+# [bootstrap.cache]
+# once = []                     # e.g. ["totals", "assets"] (requires history.mode = "full")
+# every_start = []              # e.g. ["pool-offchain", "drep-offchain", "proposal-offchain"]

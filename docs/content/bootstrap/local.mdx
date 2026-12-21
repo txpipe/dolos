@@ -8,25 +8,26 @@ import { Aside } from '@astrojs/starlight/components';
 
 A Cardano node keeps the settled part of the chain in its _ImmutableDB_. If you run a `cardano-node`, or hold a database a Mithril download left, Dolos can replay it directly: no download, and no network until the replay is done.
 
-`bootstrap immutabledb` runs the same replay as [`bootstrap mithril`](./mithril) does after its download. What differs is the trust: nothing certifies a local database, so the one check is that it belongs to the configured network. The network magic the node records beside `immutable/`, in `protocolMagicId`, must be the configuration's; a database of another network is refused before anything is written.
+`dolos sync immutabledb` runs the same replay as [`dolos sync mithril`](./mithril) does after its download. What differs is the trust: nothing certifies a local database, so the one check is that it belongs to the configured network. The network magic the node records beside `immutable/`, in `protocolMagicId`, must be the configuration's; a database of another network is refused before anything is written.
 
 ## Execution
 
 Point the command at the node's database directory, the one holding `immutable/` and `protocolMagicId`:
 
 ```sh
-dolos bootstrap immutabledb --source /var/lib/cardano/db
+dolos sync immutabledb /var/lib/cardano/db
 ```
 
-The database is only read, never written. The replay imports every block into the archive and rebuilds the ledger state from them, which takes from minutes to hours depending on the network.
+The database is only read, never written. The replay imports every block into the archive and rebuilds the ledger state from them, which takes from minutes to hours depending on the network. Existing data in storage is refused without `--continue`; to start over, run `dolos data reset --yes` first.
 
-In addition to the [bootstrap flags](../bootstrap), the command takes:
+The command takes:
 
 | arg | description | default |
 | --- | ----------- | ------- |
-| `--source <PATH>` | the node database directory; required | |
+| `<PATH>` | the node database directory; required | |
 | `--continue` | resume an interrupted replay from its committed position | `false` |
 | `--stop-epoch <N>` | stop once the ledger reaches epoch `N` | none |
+| `--verbose` | enable verbose logging output | `false` |
 | `--chunk-size <N>` | blocks per batch; more is faster but uses more memory | `500` |
 
 <Aside type="note">
@@ -46,4 +47,4 @@ peer_address = "localhost:30000"
 dolos daemon
 ```
 
-See [operation modes](../operations/modes) for `daemon`, `serve` and `sync catchup`.
+See [operation modes](../operations/modes) for `daemon`, `serve` and `sync upstream`.

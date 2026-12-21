@@ -211,7 +211,7 @@ Converges the stores to the `[bootstrap]` section of `dolos.toml`, deciding from
 - **Finished node (state cursor present):** skip the restore; if the WAL is empty or absent, seed it from the state cursor (leaving a populated or unclean WAL untouched).
 - **Other data (neither a finished node nor a resumable restore):** refuse, naming `dolos data reset --yes`.
 
-A WAL-seeding failure is fatal in every case, including the finished-node skip. With no `[bootstrap]` section in `dolos.toml`, `dolos bootstrap` refuses (exit `1`) and names `dolos init`. With `[bootstrap]` present and no `[bootstrap.stelae]`, it leaves the stores untouched and exits `0` with a summary. On success it prints a one-line summary of what it did on stdout. Clearing existing data is always `dolos data reset --yes`.
+A WAL-seeding failure is fatal in every case, including the finished-node skip. With `[bootstrap.cache]` configured and storage holding a node, `dolos bootstrap` then warms `once` namespaces not yet stamped in `cache.redb`'s `cache-warmed` table (stopping on failure without stamping) and `every_start` namespaces (logging a warning and continuing on failure). With no `[bootstrap]` section in `dolos.toml`, `dolos bootstrap` refuses (exit `1`) and names `dolos init`. With `[bootstrap]` present and no `[bootstrap.stelae]`, an empty store exits `0` with a summary and does not warm caches; a finished node runs `[bootstrap.cache]`. On success it prints a one-line summary of what it did on stdout. Clearing existing data is always `dolos data reset --yes`.
 
 | flag | environment | meaning |
 | ---- | ----------- | ------- |
