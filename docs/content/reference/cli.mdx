@@ -120,18 +120,23 @@ dolos [--config PATH] <COMMAND>
 
 ### `dolos init`
 
-Writes a configuration file, at `--config` or `./dolos.toml`, and nothing else. On a terminal it asks for each setting, offering the flags' values as defaults; without one, the flags are the whole answer. It opens no store and never bootstraps: run [`bootstrap`](#dolos-bootstrap) afterwards.
+Writes a configuration file, at `--config` or `./dolos.toml`, and nothing else. On a terminal it asks for each setting, offering the flags' values as defaults; without one, the flags are the whole answer. It opens no store and never bootstraps: for a Stelae snapshot it writes `[bootstrap.stelae]` (and `[bootstrap.cache]` when warm namespaces are chosen) and points to [`bootstrap`](#dolos-bootstrap); for Mithril, a local ImmutableDB or an upstream peer it omits `[bootstrap.stelae]` and points to [`sync`](#dolos-sync) instead.
 
 | flag | meaning |
 | ---- | ------- |
 | `--known-network NAME` | `mainnet`, `preprod` or `preview` |
 | `--remote-peer HOST:PORT` | the upstream peer, default the network's |
 | `--max-chain-history SLOTS` | keep a rolling history window of this many slots |
+| `--bootstrap snapshot\|mithril\|immutabledb\|upstream` | how the node loads its initial chain data; defaults to `snapshot` on a known network, none otherwise |
+| `--snapshot-source URL` | Stelae snapshot source (`oci://HOST/PATH` or `file://DIR`), written only when not the network's default |
+| `--snapshot-point POINT` | Stelae snapshot point (`latest` or `epoch-N`), written only when not `latest` |
+| `--warm-once NS...` | cache namespaces to warm once per volume |
+| `--warm-every-start NS...` | cache namespaces to warm on every `dolos bootstrap` run |
 | `--serve-grpc`, `--serve-minibf`, `--serve-minikupo`, `--serve-trp`, `--serve-ouroboros` `true\|false` | which APIs to serve |
 | `--enable-relay true\|false` | serve other nodes as a relay |
 
 - **Opens:** nothing. It writes only the configuration file. A file that is there but does not load is refused and left as it is.
-- **Exits:** `0` written; `1` on a refused file or a write error; `2` with no terminal and no `--known-network`.
+- **Exits:** `0` written; `1` on a refused file or a write error; `2` with no terminal and no `--known-network`, or on contradictory flags.
 
 ### `dolos config`
 

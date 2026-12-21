@@ -75,7 +75,7 @@ fn check_loaded(config: &RootConfig) -> Result<(), ConfigError> {
     log_filter(&config.logging).map(|_| ())
 }
 
-fn check_bootstrap(config: &RootConfig) -> Result<(), ConfigError> {
+pub(crate) fn check_bootstrap(config: &RootConfig) -> Result<(), ConfigError> {
     use dolos_snapshot::registry::Point;
     use dolos_snapshot::restore::{
         Source, ANCHORS_REPOSITORY, BLOCKS_REPOSITORY, DOLOS_REPOSITORY,

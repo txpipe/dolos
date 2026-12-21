@@ -9,10 +9,23 @@ Options:
           Remote peer to use as source
       --max-chain-history <MAX_CHAIN_HISTORY>
           How much history of the chain to keep on disk
+      --bootstrap <BOOTSTRAP>
+          How the node loads its initial chain data (default: snapshot on a known network) [possible
+          values: snapshot, mithril, immutabledb, upstream]
+      --snapshot-source <URL>
+          Stelae snapshot source (`oci://HOST/PATH` or `file://DIR`)
+      --snapshot-point <POINT>
+          Stelae snapshot point (`latest` or `epoch-N`)
+      --warm-once <NS>...
+          Cache namespaces to warm once per volume
+      --warm-every-start <NS>...
+          Cache namespaces to warm on every bootstrap run
       --serve-grpc <SERVE_GRPC>
           Serve clients via gRPC [possible values: true, false]
       --serve-minibf <SERVE_MINIBF>
           Serve clients minibf via HTTP [possible values: true, false]
+  -c, --config <CONFIG>
+          
       --serve-minikupo <SERVE_MINIKUPO>
           Serve clients via a MiniKupo-compatible HTTP endpoint [possible values: true, false]
       --serve-trp <SERVE_TRP>
@@ -21,7 +34,5 @@ Options:
           Serve clients via Ouroboros [possible values: true, false]
       --enable-relay <ENABLE_RELAY>
           Enable relay operations [possible values: true, false]
-  -c, --config <CONFIG>
-          
   -h, --help
           Print help
