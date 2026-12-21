@@ -1,5 +1,5 @@
 //! Node-level workloads: a `dolos` binary driven through the paths an
-//! operator's node takes — `bootstrap immutabledb` over a node immutable
+//! operator's node takes — `sync immutabledb` over a node immutable
 //! directory for ingestion, and `serve` with minibf for reads — so two
 //! revisions can be measured on the same host, corpus, durability and
 //! concurrency. The binaries are given as `LABEL=PATH[:STORAGE_VERSION]`,
@@ -146,6 +146,10 @@ pub struct Bin {
     /// The binary predates the v2 `data` group, whatever configuration it
     /// reads: assumed from the version until [`Bin::probe_cli`] asks it.
     pub legacy_cli: bool,
+    /// The binary replays an ImmutableDB through `bootstrap immutabledb
+    /// --source` rather than `sync immutabledb`: assumed from the version
+    /// until [`Bin::probe_cli`] asks it.
+    pub legacy_import: bool,
 }
 
 impl Bin {
@@ -169,30 +173,40 @@ impl Bin {
             storage_version: version.to_string(),
             legacy_config,
             legacy_cli: legacy_config,
+            legacy_import: legacy_config,
         })
     }
 
-    /// Ask the binary which `data` commands it has: one that lists no
-    /// `rebuild` under `data --help` predates the v2 `data` group, as
-    /// builds from v2 configuration up to it do.
+    /// Ask the binary which `data` and replay commands it has: one that lists
+    /// no `rebuild` under `data --help` predates the v2 `data` group, and one
+    /// that lists no `immutabledb` under `sync --help` replays through
+    /// `bootstrap immutabledb --source`.
     pub fn probe_cli(&mut self) -> io::Result<()> {
+        let data_help = self.help_output("data")?;
+        self.legacy_cli = !lists_subcommand(&data_help, "rebuild");
+
+        let sync_help = self.help_output("sync")?;
+        self.legacy_import = !lists_subcommand(&sync_help, "immutabledb");
+
+        Ok(())
+    }
+
+    fn help_output(&self, subcommand: &str) -> io::Result<String> {
         // Uncoloured, so each subcommand starts its line as plain text.
         let output = Command::new(&self.path)
-            .args(["data", "--help"])
+            .args([subcommand, "--help"])
             .env("NO_COLOR", "1")
             .env_remove("CLICOLOR_FORCE")
             .output()?;
 
         if !output.status.success() {
             return Err(io::Error::other(format!(
-                "{} data --help exited with {}",
+                "{} {subcommand} --help exited with {}",
                 self.label, output.status
             )));
         }
 
-        self.legacy_cli = !lists_subcommand(&String::from_utf8_lossy(&output.stdout), "rebuild");
-
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn identity(&self) -> io::Result<Value> {
@@ -951,7 +965,7 @@ impl Selection {
     }
 }
 
-/// One measured `bootstrap immutabledb` over a staged database: its shape
+/// One measured `sync immutabledb` over a staged database: its shape
 /// and what the corpus says about the blocks it covers.
 #[derive(Clone, Copy)]
 struct ImportJob<'a> {
@@ -962,7 +976,7 @@ struct ImportJob<'a> {
     name: &'a str,
 }
 
-/// A Cardano node database over the corpus at `immutable`, as `bootstrap
+/// A Cardano node database over the corpus at `immutable`, as `sync
 /// immutabledb` reads one: the corpus linked in as `immutable/`, beside the
 /// `magic` it is for.
 fn stage_database(dir: &Path, immutable: &Path, magic: u64) -> io::Result<()> {
@@ -1056,7 +1070,8 @@ impl Instance {
         cmd
     }
 
-    /// `dolos bootstrap immutabledb`, measured.
+    /// `dolos sync immutabledb` (or `dolos bootstrap immutabledb --source` for
+    /// older binaries), measured.
     fn import(&self, bin: &Bin, job: &ImportJob) -> io::Result<Value> {
         let ImportJob {
             database,
@@ -1068,17 +1083,19 @@ impl Instance {
         let mut cmd = self.command(bin);
         let metrics_path = self.dir.join("import-metrics.json");
         cmd.env("DOLOS_ARCHIVE_BENCH_METRICS", &metrics_path);
-        cmd.args(["bootstrap", "immutabledb", "--source"])
-            .arg(database)
-            .arg("--chunk-size")
-            .arg(chunk.to_string());
+        cmd.args(import_args(bin, database, chunk));
         let started = Instant::now();
         let mut child = cmd.spawn()?;
         let usage = wait_child(&mut child)?;
         let wall = started.elapsed().as_secs_f64();
         if usage.status != 0 {
+            let command = if bin.legacy_import {
+                "bootstrap immutabledb"
+            } else {
+                "sync immutabledb"
+            };
             return Err(io::Error::other(format!(
-                "{} bootstrap immutabledb exited with {}",
+                "{} {command} exited with {}",
                 bin.label, usage.status
             )));
         }
@@ -1161,6 +1178,21 @@ fn strip_styles(text: &str) -> String {
     }
 
     plain
+}
+
+/// `sync immutabledb <database> --chunk-size <chunk>`, or `bootstrap
+/// immutabledb --source <database> --chunk-size <chunk>` for a binary that
+/// predates `sync immutabledb`.
+fn import_args(bin: &Bin, database: &Path, chunk: usize) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = if bin.legacy_import {
+        vec!["bootstrap".into(), "immutabledb".into(), "--source".into()]
+    } else {
+        vec!["sync".into(), "immutabledb".into()]
+    };
+    args.push(database.as_os_str().to_os_string());
+    args.push("--chunk-size".into());
+    args.push(chunk.to_string().into());
+    args
 }
 
 /// `data dump blocks` over `first..=last`, every block, or `data
@@ -1299,7 +1331,8 @@ fn summary(m: &Value) -> String {
     }
 }
 
-/// The binaries under measurement, each asked which `data` commands it has.
+/// The binaries under measurement, each asked which `data` and replay commands
+/// it has.
 fn parse_bins(specs: &[String]) -> anyhow::Result<Vec<Bin>> {
     specs
         .iter()
@@ -1599,6 +1632,21 @@ mod tests {
                 "9"
             ]
         );
+        assert_eq!(
+            import_args(&legacy, Path::new("/db"), 500),
+            [
+                "bootstrap",
+                "immutabledb",
+                "--source",
+                "/db",
+                "--chunk-size",
+                "500"
+            ]
+        );
+        assert_eq!(
+            import_args(&current, Path::new("/db"), 500),
+            ["sync", "immutabledb", "/db", "--chunk-size", "500"]
+        );
     }
 
     /// A binary is asked which `data` commands it has: a v2-configuration
@@ -1663,19 +1711,144 @@ mod tests {
         assert!(!bin.legacy_cli);
     }
 
-    /// A stand-in binary whose `data --help` lists `listed`.
+    /// A stand-in binary whose `data --help` lists `listed` and `sync --help`
+    /// lists `immutabledb`.
     #[cfg(unix)]
     fn fake_bin(dir: &Path, name: &str, listed: &str) -> PathBuf {
+        fake_cli_bin(dir, name, listed, "immutabledb")
+    }
+
+    /// A stand-in binary whose `data --help` lists `data_listed` and
+    /// `sync --help` lists `sync_listed`.
+    #[cfg(unix)]
+    fn fake_cli_bin(dir: &Path, name: &str, data_listed: &str, sync_listed: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
 
         let path = dir.join(name);
         std::fs::write(
             &path,
-            format!("#!/bin/sh\nprintf 'Commands:\\n  stats  Show\\n  {listed}  Do\\n'\n"),
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  data) printf 'Commands:\\n  stats  Show\\n  {data_listed}  Do\\n' ;;\n  sync) printf 'Commands:\\n  status  Show\\n  {sync_listed}  Do\\n' ;;\n  *) exit 1 ;;\nesac\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paired_import_uses_each_binarys_replay_command() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        std::fs::create_dir_all(&db).unwrap();
+
+        let historical = dir.path().join("historical");
+        std::fs::write(
+            &historical,
+            "#!/bin/sh
+if [ \"$1\" = \"data\" ] && [ \"$2\" = \"--help\" ]; then
+  printf 'Commands:\\n  stats  Show\\n  rebuild  Do\\n'
+  exit 0
+fi
+if [ \"$1\" = \"sync\" ] && [ \"$2\" = \"--help\" ]; then
+  printf 'Commands:\\n  status  Show\\n  catchup  Do\\n'
+  exit 0
+fi
+if [ \"$#\" -eq 8 ] && [ \"$1\" = \"--config\" ] && [ \"$3\" = \"bootstrap\" ] && [ \"$4\" = \"immutabledb\" ] && [ \"$5\" = \"--source\" ] && [ \"$7\" = \"--chunk-size\" ]; then
+  mkdir -p data/archive
+  printf 'seg' > data/archive/00000.segment
+  exit 0
+fi
+exit 2
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&historical, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let current = dir.path().join("current");
+        std::fs::write(
+            &current,
+            "#!/bin/sh
+if [ \"$1\" = \"data\" ] && [ \"$2\" = \"--help\" ]; then
+  printf 'Commands:\\n  stats  Show\\n  rebuild  Do\\n'
+  exit 0
+fi
+if [ \"$1\" = \"sync\" ] && [ \"$2\" = \"--help\" ]; then
+  printf 'Commands:\\n  status  Show\\n  immutabledb  Do\\n'
+  exit 0
+fi
+if [ \"$#\" -eq 7 ] && [ \"$1\" = \"--config\" ] && [ \"$3\" = \"sync\" ] && [ \"$4\" = \"immutabledb\" ] && [ \"$6\" = \"--chunk-size\" ]; then
+  mkdir -p data/archive
+  printf 'seg' > data/archive/00000.segment
+  exit 0
+fi
+exit 2
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sync_failing = dir.path().join("sync-failing");
+        std::fs::write(
+            &sync_failing,
+            "#!/bin/sh
+case \"$1\" in
+  data) printf 'Commands:\\n  stats  Show\\n  rebuild  Do\\n' ;;
+  sync) exit 1 ;;
+  *) exit 1 ;;
+esac
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sync_failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(parse_bins(&[format!("broken={}", sync_failing.display())]).is_err());
+
+        let bins = parse_bins(&[
+            format!("baseline={}", historical.display()),
+            format!("candidate={}", current.display()),
+        ])
+        .unwrap();
+        assert!(bins[0].legacy_import && !bins[0].legacy_cli && !bins[0].legacy_config);
+        assert!(!bins[1].legacy_import && !bins[1].legacy_cli && !bins[1].legacy_config);
+
+        let job = ImportJob {
+            database: &db,
+            chunk: 500,
+            blocks: 10,
+            raw_bytes: 100,
+            name: "import-500",
+        };
+
+        for bin in &bins {
+            let instance = Instance::create(&dir.path().join(&bin.label), "").unwrap();
+            let metrics = instance.import(bin, &job).unwrap();
+            assert_eq!(metrics["kind"], "node-import");
+            assert!(metrics["segment_bytes"].as_u64().unwrap() > 0);
+        }
+
+        let mut wrong_baseline = bins[0].clone();
+        wrong_baseline.legacy_import = false;
+        let baseline_inst = Instance::create(&dir.path().join("baseline-wrong"), "").unwrap();
+        let err = baseline_inst.import(&wrong_baseline, &job).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("baseline sync immutabledb exited with"),
+            "{err}"
+        );
+
+        let mut wrong_candidate = bins[1].clone();
+        wrong_candidate.legacy_import = true;
+        let candidate_inst = Instance::create(&dir.path().join("candidate-wrong"), "").unwrap();
+        let err = candidate_inst.import(&wrong_candidate, &job).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("candidate bootstrap immutabledb exited with"),
+            "{err}"
+        );
     }
 
     #[test]

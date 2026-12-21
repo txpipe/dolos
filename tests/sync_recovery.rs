@@ -1251,7 +1251,7 @@ fn a_start_refuses_an_archive_without_a_state() {
     let stranded = (None, None, Some(tip.slot()));
     assert_eq!(store_positions(&node), stranded);
 
-    for args in [&["sync", "catchup"][..], &["daemon"], &["serve"]] {
+    for args in [&["sync", "upstream"][..], &["daemon"], &["serve"]] {
         let output = node.run(args);
         let message = stderr_words(&output);
 
@@ -1493,7 +1493,7 @@ fn a_wal_holding_the_block_an_archive_lacks_at_its_tip_slot_is_kept() {
     }
 }
 
-/// A start, as `sync catchup` makes one, stops on a WAL a store still needs
+/// A start, as `sync upstream` makes one, stops on a WAL a store still needs
 /// before it reaches for a peer, and leaves it byte for byte.
 #[test]
 #[cfg_attr(
@@ -1507,7 +1507,7 @@ fn a_start_stops_on_a_wal_a_store_still_needs() {
     let wal = node.config.wal_path().unwrap();
     let before = std::fs::read(&wal).unwrap();
 
-    let output = node.run(&["sync", "catchup"]);
+    let output = node.run(&["sync", "upstream"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(1), "{message}");
 
@@ -1525,7 +1525,7 @@ fn a_start_stops_on_a_wal_a_store_still_needs() {
 /// A WAL of another version that no store needs is reset, and the start
 /// seeds it at the state cursor: one point, with none before it to roll back
 /// to. A peer past that point that doesn't hold it, as after a fork dropped
-/// the node's last block, ends `sync catchup` at its first answer, naming a
+/// the node's last block, ends `sync upstream` at its first answer, naming a
 /// forced bootstrap as the fix.
 #[test]
 #[cfg_attr(
@@ -1562,7 +1562,7 @@ fn a_reset_wal_whose_point_a_fork_dropped_stops_the_sync_naming_a_forced_bootstr
     );
     std::fs::write(&config_path, toml::to_string(&document).unwrap()).unwrap();
 
-    let output = node.run(&["sync", "catchup"]);
+    let output = node.run(&["sync", "upstream"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(1), "{message}");
 
@@ -1665,13 +1665,13 @@ fn an_archive_ahead_of_the_wal_points_to_a_sync() {
     ]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(1), "{message}");
-    assert!(message.contains("dolos sync catchup"), "{message}");
+    assert!(message.contains("dolos sync upstream"), "{message}");
     assert!(!message.contains("sync recover"), "{message}");
 
     let output = node.run(&["sync", "recover"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(0), "{message}");
-    assert!(message.contains("dolos sync catchup"), "{message}");
+    assert!(message.contains("dolos sync upstream"), "{message}");
 
     assert_eq!(
         store_positions(&node),
@@ -1784,7 +1784,7 @@ fn a_rollback_with_only_the_archive_behind_points_to_recover() {
     assert!(message.contains("archive, at slot"), "{message}");
     assert!(message.contains("is behind the WAL tip"), "{message}");
     assert!(message.contains("dolos sync recover"), "{message}");
-    assert!(!message.contains("sync catchup"), "{message}");
+    assert!(!message.contains("sync upstream"), "{message}");
     assert_eq!(
         store_positions(&node),
         (Some(tip.clone()), Some(tip), Some(to.slot()))
@@ -1887,7 +1887,7 @@ fn an_emptied_rolling_archive_with_nothing_to_replay_waits_for_a_sync() {
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(0), "{message}");
     assert_eq!(json(&output)["action"], "none");
-    assert!(message.contains("dolos sync catchup"), "{message}");
+    assert!(message.contains("dolos sync upstream"), "{message}");
     assert_eq!(store_positions(&node), emptied);
 
     let domain = start(&node, &genesis);
@@ -1977,14 +1977,14 @@ fn listed_options(help: &str) -> Vec<&str> {
 }
 
 #[test]
-fn catchup_takes_only_follow_and_stop_epoch_and_daemon_no_stop_flag() {
+fn upstream_takes_only_peer_and_stop_epoch_and_daemon_no_stop_flag() {
     let node = Node::new();
 
-    let output = node.run(&["sync", "catchup", "--help"]);
+    let output = node.run(&["sync", "upstream", "--help"]);
     assert_eq!(code(&output), Some(0));
     assert_eq!(
         listed_options(&stdout(&output)),
-        ["--follow", "--stop-epoch", "--config", "--help"],
+        ["--peer", "--stop-epoch", "--config", "--help"],
         "{}",
         stdout(&output)
     );
@@ -2002,7 +2002,9 @@ fn catchup_takes_only_follow_and_stop_epoch_and_daemon_no_stop_flag() {
         &["daemon", "--stop-epoch", "1"][..],
         &["daemon", "--until-tip"],
         &["daemon", "--max-blocks", "1"],
-        &["sync", "catchup", "--until-tip"],
+        &["sync", "upstream", "--follow"],
+        &["sync", "upstream", "--until-tip"],
+        &["sync", "catchup"],
     ] {
         let output = node.run(removed);
         assert_eq!(code(&output), Some(2), "{removed:?}");
@@ -2025,12 +2027,12 @@ fn emulator_node() -> Node {
 }
 
 /// An emulator produces the chain itself: there is no upstream tip to catch
-/// up to, so only `--follow` or a stop epoch syncs from one.
+/// up to, so only `--stop-epoch` or `--peer` runs `sync upstream` on one.
 #[test]
-fn catchup_refuses_an_emulator_upstream_without_follow() {
+fn upstream_refuses_an_emulator_without_stop_epoch_or_peer() {
     let node = emulator_node();
 
-    let output = node.run(&["sync", "catchup"]);
+    let output = node.run(&["sync", "upstream"]);
     assert_eq!(code(&output), Some(2), "{}", stderr_words(&output));
     assert!(
         stderr_words(&output).contains("an emulator upstream has no tip to catch up to"),
@@ -2038,9 +2040,74 @@ fn catchup_refuses_an_emulator_upstream_without_follow() {
         stderr_words(&output)
     );
     assert!(
+        !stderr_words(&output).contains("--follow"),
+        "{}",
+        stderr_words(&output)
+    );
+    assert!(
         !node.root.path().join("data").exists(),
         "the refusal opened the stores"
     );
+}
+
+/// `--peer` overrides `[upstream]` (peer or emulator) for this run only and
+/// leaves `dolos.toml` untouched.
+#[test]
+#[cfg_attr(
+    feature = "debug",
+    ignore = "the debug feature's console subscriber panics a sync built without tokio_unstable"
+)]
+fn upstream_peer_overrides_configured_upstream() {
+    use dolos_testing::peer::{PeerFixture, PeerOptions};
+
+    let peer = PeerFixture::start(
+        "127.0.0.1:0",
+        2,
+        PeerOptions {
+            initial_blocks: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let peer_addr = peer.address().to_string();
+
+    // Case 1: overrides a configured unreachable peer.
+    let node = Node::new();
+    let config_path = node.config_path();
+    let mut document: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    document["upstream"] = toml::from_str("peer_address = \"127.0.0.1:1\"").unwrap();
+    document.as_table_mut().unwrap().insert(
+        "sync".into(),
+        toml::from_str("retry = { max_retries = 0, backoff_unit_seconds = 0 }").unwrap(),
+    );
+    let config_before = toml::to_string(&document).unwrap();
+    std::fs::write(&config_path, &config_before).unwrap();
+
+    let output = node.run(&["sync", "upstream", "--peer", &peer_addr]);
+    assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
+    assert_eq!(store_positions(&node).0, Some(peer.tip()));
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        config_before
+    );
+
+    // Case 2: overrides a configured emulator (no --stop-epoch needed).
+    let emu = emulator_node();
+    let emu_config_before = std::fs::read_to_string(emu.config_path()).unwrap();
+    let output = emu.run(&["sync", "upstream", "--peer", &peer_addr]);
+    assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
+    assert_eq!(store_positions(&emu).0, Some(peer.tip()));
+    assert_eq!(
+        std::fs::read_to_string(emu.config_path()).unwrap(),
+        emu_config_before
+    );
+
+    // Case 3: empty --peer is a usage error and creates no data directory.
+    let empty = Node::new();
+    let output = empty.run(&["sync", "upstream", "--peer", ""]);
+    assert_eq!(code(&output), Some(2), "{}", stderr_words(&output));
+    assert!(!empty.root.path().join("data").exists());
 }
 
 /// Shorten the emulator node's epochs to `slots`, with a security parameter
@@ -2064,7 +2131,7 @@ fn shorten_epochs(node: &Node, slots: u64) {
     });
 }
 
-/// With a stop epoch, `sync catchup` syncs from an emulator until the ledger
+/// With a stop epoch, `sync upstream` syncs from an emulator until the ledger
 /// reaches it, and exits 0: the emulator is not refused, and its run has no
 /// catch-up target to wait for.
 #[test]
@@ -2072,17 +2139,17 @@ fn shorten_epochs(node: &Node, slots: u64) {
     feature = "debug",
     ignore = "the debug feature's console subscriber panics a sync built without tokio_unstable"
 )]
-fn catchup_syncs_from_an_emulator_to_a_stop_epoch() {
+fn upstream_syncs_from_an_emulator_to_a_stop_epoch() {
     let node = emulator_node();
     shorten_epochs(&node, 10);
 
-    let log = node.root.path().join("catchup.log");
+    let log = node.root.path().join("upstream.log");
 
     let mut child = spawn(
         std::process::Command::new(env!("CARGO_BIN_EXE_dolos"))
             .arg("--config")
             .arg(node.config_path())
-            .args(["sync", "catchup", "--stop-epoch", "1"])
+            .args(["sync", "upstream", "--stop-epoch", "1"])
             .stdout(std::process::Stdio::null())
             .stderr(std::fs::File::create(&log).unwrap()),
     );
@@ -2122,12 +2189,24 @@ fn listed_commands(help: &str) -> Vec<&str> {
 #[test]
 fn sync_lists_its_commands_and_runs_none_bare() {
     let node = Node::new();
+    let expected = [
+        "upstream",
+        #[cfg(feature = "mithril")]
+        "mithril",
+        "immutabledb",
+        "status",
+        "recover",
+        #[cfg(feature = "utils")]
+        "dump",
+        "rollback",
+        "help",
+    ];
 
     let output = node.run(&["sync", "--help"]);
     assert_eq!(code(&output), Some(0));
     assert_eq!(
         listed_commands(&stdout(&output)),
-        ["catchup", "status", "recover", "dump", "rollback", "help"],
+        expected,
         "{}",
         stdout(&output)
     );
@@ -2135,15 +2214,13 @@ fn sync_lists_its_commands_and_runs_none_bare() {
     let output = node.run(&["sync"]);
     let help = String::from_utf8_lossy(&output.stderr);
     assert_eq!(code(&output), Some(2), "{help}");
-    assert_eq!(
-        listed_commands(&help),
-        ["catchup", "status", "recover", "dump", "rollback", "help"],
-        "{help}"
-    );
+    assert_eq!(listed_commands(&help), expected, "{help}");
 
     for removed in [
         &["sync", "--until-tip"][..],
-        &["sync", "catchup", "--max-blocks", "1"],
+        &["sync", "catchup"],
+        &["sync", "upstream", "--follow"],
+        &["sync", "upstream", "--max-blocks", "1"],
     ] {
         let output = node.run(removed);
         assert_eq!(code(&output), Some(2), "{removed:?}");

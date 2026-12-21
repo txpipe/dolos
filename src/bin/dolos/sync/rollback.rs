@@ -47,7 +47,7 @@ pub fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
     let disagreements = positions.disagreements();
     if !disagreements.is_empty() {
         let help = if positions.only_archive_ahead() {
-            "sync past the archive tip with `dolos sync catchup` first"
+            "sync past the archive tip with `dolos sync upstream` first"
         } else {
             "run `dolos sync recover` first"
         };

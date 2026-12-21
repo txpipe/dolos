@@ -1,7 +1,7 @@
 //! Acquiring immutable chain data from a mithril aggregator.
 //!
 //! One aggregator client, one download plan, one verification, for any
-//! caller that fetches — `dolos bootstrap mithril` wrapping [`fetch_snapshot`]
+//! caller that fetches — `dolos sync mithril` wrapping [`fetch_snapshot`]
 //! in a runtime of its own, or a daemon replaying immutable files in bounded
 //! windows. What the bytes are for is no concern of this crate's.
 //!

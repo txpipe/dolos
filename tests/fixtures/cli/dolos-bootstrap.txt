@@ -1,12 +1,6 @@
-Converge the node's stores from `[bootstrap]` in the configuration, or replay from Mithril or a
-local ImmutableDB
+Converge the node's stores from `[bootstrap]` in the configuration
 
-Usage: dolos bootstrap [OPTIONS] [COMMAND]
-
-Commands:
-  mithril      Download a Mithril-certified ImmutableDB and replay it
-  immutabledb  Replay the ImmutableDB of a local Cardano node database
-  help         Print this message or the help of the given subcommand(s)
+Usage: dolos bootstrap [OPTIONS]
 
 Options:
       --verbose

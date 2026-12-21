@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use miette::{bail, Context, IntoDiagnostic};
 use tracing::info;
 
@@ -12,82 +12,16 @@ use dolos_core::config::RootConfig;
 use dolos_core::{seed_wal_from_state, WalSeed};
 
 mod cache;
-mod immutable;
-mod immutabledb;
-#[cfg(feature = "mithril")]
-pub(crate) mod mithril;
 mod stelae;
-
-#[derive(Debug, Subcommand, Clone)]
-pub enum Command {
-    /// Download a Mithril-certified ImmutableDB and replay it
-    #[cfg(feature = "mithril")]
-    Mithril(mithril::Args),
-
-    /// Replay the ImmutableDB of a local Cardano node database
-    Immutabledb(immutabledb::Args),
-}
-
-impl Command {
-    /// `--continue`, which each replay source takes.
-    fn resumes(&self) -> bool {
-        match self {
-            #[cfg(feature = "mithril")]
-            Command::Mithril(args) => args.replay.resume,
-            Command::Immutabledb(args) => args.replay.resume,
-        }
-    }
-}
 
 #[derive(Debug, Parser, Default)]
 pub struct Args {
     /// Enable verbose logging output
-    #[arg(long, action, global = true)]
+    #[arg(long, action)]
     verbose: bool,
 
     #[command(flatten)]
     credentials: CredentialArgs,
-
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-enum Resolved<'a> {
-    #[cfg(feature = "mithril")]
-    Mithril(&'a mithril::Args, dolos_mithril::MithrilSource, PathBuf),
-    Immutabledb(&'a immutabledb::Args, PathBuf),
-}
-
-fn resolve<'a>(config: &RootConfig, command: &'a Command) -> miette::Result<Resolved<'a>> {
-    let resolved = match command {
-        #[cfg(feature = "mithril")]
-        Command::Mithril(args) => {
-            let network = KnownNetwork::by_name(&config.chain.network);
-            let (source, download_dir) = mithril::resolve(config, args, network)?;
-            Resolved::Mithril(args, source, download_dir)
-        }
-        Command::Immutabledb(args) => {
-            Resolved::Immutabledb(args, immutabledb::resolve(config, args)?)
-        }
-    };
-
-    Ok(resolved)
-}
-
-fn dispatch(
-    config: &RootConfig,
-    resolved: Resolved<'_>,
-    feedback: &Feedback,
-) -> miette::Result<()> {
-    match resolved {
-        #[cfg(feature = "mithril")]
-        Resolved::Mithril(args, source, download_dir) => {
-            mithril::run(config, args, &source, &download_dir, feedback)
-        }
-        Resolved::Immutabledb(args, immutable) => {
-            immutabledb::run(config, args, &immutable, feedback)
-        }
-    }
 }
 
 fn inspect_for_bootstrap(
@@ -245,16 +179,7 @@ fn setup_tracing(
 
 pub fn run(config: &RootConfig, args: &Args, feedback: &Feedback) -> miette::Result<()> {
     let _tracing = setup_tracing(config, args.verbose)?;
-
-    match &args.command {
-        Some(command) => {
-            crate::common::refuse_interrupted_restore(config)?;
-            dolos::storage::inspect_for_replay(config, command.resumes()).into_diagnostic()?;
-            let resolved = resolve(config, command)?;
-            dispatch(config, resolved, feedback)
-        }
-        None => converge(config, &args.credentials, feedback),
-    }
+    converge(config, &args.credentials, feedback)
 }
 
 #[cfg(test)]
@@ -266,31 +191,18 @@ mod tests {
     }
 
     #[test]
-    fn continue_belongs_to_each_replay_source() {
-        let sources = [
-            #[cfg(feature = "mithril")]
-            &["mithril", "--continue"][..],
-            &["immutabledb", "--source", "db", "--continue"][..],
-        ];
-
-        for flags in sources {
-            let command = parsed(flags).unwrap().command.unwrap();
-            assert!(command.resumes(), "{flags:?}");
-        }
-
-        // A replay source's flag, not `bootstrap`'s.
-        assert_eq!(parsed(&["--continue"]).unwrap_err().exit_code(), 2);
-    }
-
-    #[test]
-    fn retired_flags_and_stelae_subcommand_are_usage_errors() {
+    fn retired_flags_and_subcommands_are_usage_errors() {
         for flags in [
+            &["--continue"][..],
             &["--force"][..],
             &["--skip-if-data"][..],
             &["stelae"][..],
             &["stelae", "--continue"][..],
-            &["--force", "immutabledb", "--source", "db"][..],
-            &["immutabledb", "--source", "db", "--skip-if-data"][..],
+            &["mithril"][..],
+            &["mithril", "--continue"][..],
+            &["immutabledb"][..],
+            &["immutabledb", "db"][..],
+            &["immutabledb", "--source", "db"][..],
         ] {
             assert_eq!(parsed(flags).unwrap_err().exit_code(), 2, "{flags:?}");
         }
@@ -304,8 +216,7 @@ mod tests {
             &["--registry-user", "reader"][..],
             &["--registry-credentials-file", "creds.toml"][..],
         ] {
-            let args = parsed(flags).unwrap();
-            assert!(args.command.is_none(), "{flags:?}");
+            assert!(parsed(flags).is_ok(), "{flags:?}");
         }
     }
 }

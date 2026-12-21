@@ -217,9 +217,9 @@ fn run_with(
     if !seeded && args.force && data_dir.exists() {
         run_dolos(&[s("--config"), cfg, s("data"), s("reset"), s("--yes")])?;
     }
-    let mut replay = vec![s("--config"), cfg, s("bootstrap")];
+    let mut replay = vec![s("--config"), cfg, s("sync"), s("mithril")];
     replay.extend(args.verbose.then_some(s("--verbose")));
-    replay.extend(["mithril", "--skip-download", "--skip-validation"].map(s));
+    replay.extend(["--skip-download", "--skip-validation"].map(s));
     replay.extend(["--retain-snapshot", "--download-dir"].map(s));
     replay.extend([snapshot_dir.as_os_str(), s("--stop-epoch"), s(&ep)]);
     replay.extend(seeded.then_some(s("--continue")));
@@ -607,7 +607,7 @@ preprod = "./snapshots/preprod"
         assert_eq!(
             &calls[1][2..8],
             [
-                "bootstrap",
+                "sync",
                 "mithril",
                 "--skip-download",
                 "--skip-validation",

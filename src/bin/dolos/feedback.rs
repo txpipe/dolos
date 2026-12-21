@@ -308,7 +308,7 @@ impl Progress for SnapshotProgress {
 
 /// The mithril client's download and validation as progress bars.
 ///
-/// Built for `bootstrap mithril` so each download's bars are its own.
+/// Built for `sync mithril` so each download's bars are its own.
 #[cfg(feature = "mithril")]
 pub struct MithrilFeedback {
     aggregate_pb: indicatif::ProgressBar,

@@ -1,6 +1,7 @@
-//! `sync catchup`: pull the chain from the upstream peer until the WAL and the
-//! state commit the tip it reported on reaching it, or on with `--follow`.
+//! `sync upstream`: pull the chain from the upstream peer until the WAL and the
+//! state commit the tip it reported on reaching it, or until `--stop-epoch`.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use dolos::adapters::DomainAdapter;
@@ -14,9 +15,13 @@ use crate::output::Usage;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// Keep following the chain once the upstream tip is committed
-    #[arg(long)]
-    follow: bool,
+    /// Override `[upstream]` with this peer address for this run only
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
+    )]
+    peer: Option<String>,
 
     /// Stop once the ledger reaches this epoch, on its first block: the only
     /// state a Stelae snapshot of that epoch is cut from
@@ -25,27 +30,27 @@ pub struct Args {
 }
 
 impl Args {
-    fn sync_limit(&self) -> SyncLimit {
-        if self.follow {
-            SyncLimit::Follow
-        } else {
-            SyncLimit::CatchUp
-        }
-    }
-
     /// What the sync ends on, said of a sync that ended without it. An
     /// emulator upstream has no catch-up target, only a stop epoch.
     fn unmet(&self, emulator: bool) -> &'static str {
-        let target = self.sync_limit() == SyncLimit::CatchUp && !emulator;
-
-        match (target, self.stop_epoch) {
+        match (!emulator, self.stop_epoch) {
             (true, None) => "before the stores committed the catch-up target",
             (true, Some(_)) => {
                 "before the stores committed the catch-up target or the ledger reached the stop epoch"
             }
-            (false, Some(_)) => "before the ledger reached the stop epoch",
-            (false, None) => "while following the chain",
+            (false, _) => "before the ledger reached the stop epoch",
         }
+    }
+}
+
+fn effective_config<'a>(config: &'a RootConfig, peer: Option<&str>) -> Cow<'a, RootConfig> {
+    match peer {
+        Some(address) => {
+            let mut overridden = config.clone();
+            overridden.upstream = Some(UpstreamConfig::peer(address));
+            Cow::Owned(overridden)
+        }
+        None => Cow::Borrowed(config),
     }
 }
 
@@ -56,24 +61,32 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub async fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
     crate::common::refuse_interrupted_restore(config)?;
 
-    let limit = args.sync_limit();
-    let emulator = matches!(config.upstream, Some(UpstreamConfig::Emulator(_)));
+    let effective = effective_config(config, args.peer.as_deref());
+    let emulator = matches!(effective.upstream, Some(UpstreamConfig::Emulator(_)));
 
-    if limit == SyncLimit::CatchUp && args.stop_epoch.is_none() && emulator {
+    if args.stop_epoch.is_none() && emulator {
         return Err(Usage::new(
             "an emulator upstream has no tip to catch up to",
-            Some("pass `--follow` or `--stop-epoch` to sync from it".into()),
+            Some(
+                "pass `--stop-epoch` to sync from it, `--peer` to pull from a peer, or run `dolos daemon` to follow"
+                    .into(),
+            ),
         )
         .into());
     }
 
-    let telemetry = crate::common::setup_tracing(config)?;
+    let telemetry = crate::common::setup_tracing(&effective)?;
 
-    let domain = crate::common::setup_domain_with_stop_epoch(config, args.stop_epoch)?;
+    let domain = crate::common::setup_domain_with_stop_epoch(&effective, args.stop_epoch)?;
 
-    let sync = dolos::sync::pipeline(config, limit, domain.clone(), telemetry.metrics_flush())
-        .into_diagnostic()
-        .context("bootstrapping sync pipeline")?;
+    let sync = dolos::sync::pipeline(
+        &effective,
+        SyncLimit::CatchUp,
+        domain.clone(),
+        telemetry.metrics_flush(),
+    )
+    .into_diagnostic()
+    .context("bootstrapping sync pipeline")?;
 
     let progress = sync.progress;
     let _gauges = sync.gauges;
@@ -89,7 +102,7 @@ pub async fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
 
     eprintln!("committed: {}", committed(&domain));
 
-    if progress.succeeded(limit) {
+    if progress.succeeded(SyncLimit::CatchUp) {
         return Ok(());
     }
 
@@ -186,5 +199,64 @@ fn describe(point: &ChainPoint) -> String {
         ChainPoint::Origin => "Origin".into(),
         ChainPoint::Slot(slot) => format!("slot {slot}"),
         ChainPoint::Specific(slot, hash) => format!("slot {slot}, block {hash}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use dolos_core::config::{ChainConfig, EmulatorConfig};
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn parsed(flags: &[&str]) -> Result<Args, clap::Error> {
+        Cli::try_parse_from(std::iter::once("upstream").chain(flags.iter().copied()))
+            .map(|c| c.args)
+    }
+
+    #[test]
+    fn effective_config_overrides_upstream_without_mutating_input() {
+        let base = RootConfig::new(ChainConfig::known("preview"));
+        let peer_cfg = {
+            let mut cfg = base.clone();
+            cfg.upstream = Some(UpstreamConfig::peer("127.0.0.1:3000"));
+            cfg
+        };
+        let emulator_cfg = {
+            let mut cfg = base.clone();
+            cfg.upstream = Some(UpstreamConfig::Emulator(EmulatorConfig {
+                block_production_interval: 1,
+            }));
+            cfg
+        };
+
+        for config in [&base, &peer_cfg, &emulator_cfg] {
+            let before = config.upstream.clone();
+            let effective = effective_config(config, Some("127.0.0.1:9000"));
+            assert_eq!(
+                effective.upstream,
+                Some(UpstreamConfig::peer("127.0.0.1:9000"))
+            );
+            assert_eq!(config.upstream, before);
+        }
+
+        let untouched = effective_config(&peer_cfg, None);
+        assert!(matches!(untouched, Cow::Borrowed(_)));
+        assert_eq!(untouched.upstream, peer_cfg.upstream);
+    }
+
+    #[test]
+    fn args_accept_peer_and_stop_epoch_and_reject_follow_or_empty_peer() {
+        let args = parsed(&["--peer", "127.0.0.1:3001", "--stop-epoch", "2"]).unwrap();
+        assert_eq!(args.peer.as_deref(), Some("127.0.0.1:3001"));
+        assert_eq!(args.stop_epoch, Some(2));
+
+        assert_eq!(parsed(&["--follow"]).unwrap_err().exit_code(), 2);
+        assert_eq!(parsed(&["--peer", ""]).unwrap_err().exit_code(), 2);
     }
 }

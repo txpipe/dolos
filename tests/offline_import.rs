@@ -10,7 +10,7 @@ use dolos_testing::{
     toy_domain::{FjallStores, ToyDomain},
 };
 
-/// `bootstrap immutabledb` keeps two blocks sharing a slot, a Byron epoch
+/// `sync immutabledb` keeps two blocks sharing a slot, a Byron epoch
 /// boundary block and the block after it, in the database's order. A resume
 /// from the block after the boundary block, which pallas finds only by its
 /// slot, carries on past it, and one from the tip imports nothing twice.
@@ -39,7 +39,7 @@ fn immutabledb_bootstrap_preserves_same_slot_byron_order_and_resume() {
         let status = std::process::Command::new(env!("CARGO_BIN_EXE_dolos"))
             .arg("--config")
             .arg(node.config_path())
-            .args(["bootstrap", "immutabledb", "--source"])
+            .args(["sync", "immutabledb"])
             .arg(source.path())
             .args(["--chunk-size", "3"])
             .args(resume)

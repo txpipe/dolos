@@ -25,10 +25,10 @@ dolos [--config PATH]
 ├── serve
 ├── health --live | --ready [--check-ports]
 ├── bootstrap
-│   ├── mithril [--continue] [--stop-epoch N]
-│   └── immutabledb --source PATH [--continue] [--stop-epoch N]
 ├── sync
-│   ├── catchup [--follow] [--stop-epoch N]
+│   ├── upstream [--peer HOST:PORT] [--stop-epoch N]
+│   ├── mithril [--continue] [--stop-epoch N]
+│   ├── immutabledb PATH [--continue] [--stop-epoch N]
 │   ├── status
 │   ├── recover [--discard-wal] [--dry-run]
 │   ├── dump
@@ -102,7 +102,7 @@ The on-disk stores (fjall state and archive, redb WAL and cache) hold exclusive 
 
 ### Features
 
-The release binaries are built with the default features, which give the tree above. A build from source can leave features out: without `mithril` there is no `bootstrap mithril`; without `utils` there is no `init`, no `data` group and no `sync dump`. `bootstrap` and `bootstrap immutabledb` need neither.
+The release binaries are built with the default features, which give the tree above. A build from source can leave features out: without `mithril` there is no `sync mithril`; without `utils` there is no `init`, no `data` group and no `sync dump`. `bootstrap`, `sync upstream` and `sync immutabledb` need neither.
 
 ## `dolos`
 
@@ -219,7 +219,27 @@ A secret is never a command-line argument. For a Stelae snapshot source, the Dol
 - **Opens:** inspects existing stores, then writes state, archive and WAL when restoring or seeding. Stop the node first.
 - **Exits:** `0` converged (restored, resumed, skipped or nothing to do); `1` refused or failed (including missing `[bootstrap]`, incompatible store, foreign data, lock held, or WAL seed failure); `2` on malformed flags.
 
-### `dolos bootstrap mithril`
+## Synchronization and recovery
+
+### `dolos sync`
+
+Syncs from an upstream peer, Mithril or a local ImmutableDB, and inspects, recovers or rolls back the WAL.
+
+### `dolos sync upstream`
+
+Pulls blocks until it reaches the tip the upstream peer reports when chain-sync first gets there, and exits once the WAL and the state have committed that point. A tip that moves on meanwhile is not waited for. It prints the target on stderr when it fixes it, and the committed point when it exits. It submits no mempool transactions. There is no `--follow`: following the chain is `dolos daemon`.
+
+| flag | meaning |
+| ---- | ------- |
+| `--peer HOST:PORT` | override `[upstream]` with this peer address for this run only |
+| `--stop-epoch N` | stop once the ledger reaches epoch `N`, on its first block; reached first, it wins |
+
+Disconnects are retried as [`sync.retry`](../configuration/schema#syncretry) allows.
+
+- **Opens:** runs the node's open.
+- **Exits:** `0` once the target (or `--stop-epoch`) is committed; `1` on exhausted retries, an interruption or any error; `2` against an emulator upstream without `--stop-epoch` or `--peer`, since an emulator has no tip.
+
+### `dolos sync mithril`
 
 Downloads a Mithril-certified ImmutableDB and replays it. Needs the `mithril` feature. Refuses existing data without `--continue`, naming `dolos data reset --yes`. See [Mithril](../bootstrap/mithril).
 
@@ -234,40 +254,22 @@ Downloads a Mithril-certified ImmutableDB and replays it. Needs the `mithril` fe
 | `--download-start N`, `--download-end N` | | download only this range of immutable files (inclusive) |
 | `--continue` | | resume an interrupted replay from its committed position |
 | `--stop-epoch N` | | stop once the ledger reaches epoch `N` |
+| `--verbose` | | log more |
 | `--chunk-size N` | | blocks per replay batch, default `500` |
 
-### `dolos bootstrap immutabledb`
+### `dolos sync immutabledb`
 
-Replays the ImmutableDB of a local Cardano node database through the same replay as `bootstrap mithril`. Refuses existing data without `--continue`, naming `dolos data reset --yes`. See [Local ImmutableDB](../bootstrap/local).
+Replays the ImmutableDB of a local Cardano node database through the same replay as `sync mithril`. Refuses existing data without `--continue`, naming `dolos data reset --yes`. See [Local ImmutableDB](../bootstrap/local).
 
-| flag | meaning |
-| ---- | ------- |
-| `--source PATH` | required: the node database directory, holding `immutable/` and `protocolMagicId`; only read |
+| argument / flag | meaning |
+| --------------- | ------- |
+| `<PATH>` | required: the node database directory, holding `immutable/` and `protocolMagicId`; only read |
 | `--continue` | resume an interrupted replay from its committed position |
 | `--stop-epoch N` | stop once the ledger reaches epoch `N` |
+| `--verbose` | log more |
 | `--chunk-size N` | blocks per replay batch, default `500` |
 
 A database for another network than the configured one is refused before anything is written.
-
-## Synchronization and recovery
-
-### `dolos sync`
-
-Syncs from the upstream peer, and inspects, recovers or rolls back the WAL.
-
-### `dolos sync catchup`
-
-Pulls blocks until it reaches the tip the upstream peer reports when chain-sync first gets there, and exits once the WAL and the state have committed that point. A tip that moves on meanwhile is not waited for. It prints the target on stderr when it fixes it, and the committed point when it exits. It submits no mempool transactions.
-
-| flag | meaning |
-| ---- | ------- |
-| `--follow` | keep following the chain past the target, submitting transactions, until stopped |
-| `--stop-epoch N` | stop once the ledger reaches epoch `N`, on its first block; reached first, it wins |
-
-Disconnects are retried as [`sync.retry`](../configuration/schema#syncretry) allows.
-
-- **Opens:** runs the node's open.
-- **Exits:** `0` once the target (or `--stop-epoch`) is committed; `1` on exhausted retries, an interruption or any error; `2` against an emulator upstream without `--follow` or `--stop-epoch`, since an emulator has no tip.
 
 ### `dolos sync status`
 
@@ -324,7 +326,7 @@ Rolls the WAL, the state and the archive back to a block the WAL holds.
 
 - **Opens:** repairs.
 - **Confirmation:** without `--yes`, prints what it would undo and exits `2`.
-- **Refuses** (exit `1`) while the stores disagree, pointing to `sync recover` or `sync catchup`, and a block the WAL does not hold, naming the window it holds.
+- **Refuses** (exit `1`) while the stores disagree, pointing to `sync recover` or `sync upstream`, and a block the WAL does not hold, naming the window it holds.
 - **Exits:** `0` rolled back; `1` refused or failed.
 
 ## Data

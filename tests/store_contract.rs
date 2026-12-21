@@ -138,7 +138,7 @@ const HASH: &str = "000000000000000000000000000000000000000000000000000000000000
 const OPENERS: &[(&[&str], &[Store])] = &[
     (&["daemon"], BOTH),
     (&["serve"], BOTH),
-    (&["sync", "catchup"], BOTH),
+    (&["sync", "upstream"], BOTH),
     (&["sync", "status"], BOTH),
     (&["sync", "recover"], BOTH),
     (&["sync", "recover", "--dry-run"], BOTH),
@@ -160,8 +160,8 @@ const OPENERS: &[(&[&str], &[Store])] = &[
     (&["cache", "stats"], BOTH),
     (&["cache", "verify"], BOTH),
     (&["bootstrap"], BOTH),
-    (&["bootstrap", "immutabledb", "--source", "db"], BOTH),
-    (&["bootstrap", "mithril"], BOTH),
+    (&["sync", "immutabledb", "db"], BOTH),
+    (&["sync", "mithril"], BOTH),
 ];
 
 /// Whether `args` starts the node's full tracing. Under the debug feature its
@@ -170,7 +170,7 @@ const OPENERS: &[(&[&str], &[Store])] = &[
 fn traced(args: &[&str]) -> bool {
     matches!(
         args,
-        ["daemon"] | ["serve"] | ["sync", "catchup"] | ["data", "housekeeping"]
+        ["daemon"] | ["serve"] | ["sync", "upstream"] | ["data", "housekeeping"]
     )
 }
 

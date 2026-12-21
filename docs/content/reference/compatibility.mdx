@@ -71,10 +71,10 @@ Exit codes mean the same for every command (see [exit codes](cli#exit-codes)): `
 | `dolos serve` | none | `0`, `1`, `2` |
 | `dolos health` | `--format json`, a report, except the `status` it embeds | `0`, `1`, `2`, `3` |
 | `dolos bootstrap` | none | `0`, `1`, `2` |
-| `dolos bootstrap mithril` | none | `0`, `1`, `2` |
-| `dolos bootstrap immutabledb` | none | `0`, `1`, `2` |
 | `dolos sync` | none | `0`, `2` |
-| `dolos sync catchup` | none | `0`, `1`, `2` |
+| `dolos sync upstream` | none | `0`, `1`, `2` |
+| `dolos sync mithril` | none | `0`, `1`, `2` |
+| `dolos sync immutabledb` | none | `0`, `1`, `2` |
 | `dolos sync status` | `--format json`, a report | `0`, `1`, `2`, `3` |
 | `dolos sync recover` | `--format json`, a report | `0`, `1`, `2` |
 | `dolos sync dump` | `--format json`, JSON Lines | `0`, `1`, `2` |
@@ -116,13 +116,13 @@ What the current binary does with a configuration or a dataset written by anothe
 
 | written by | refused by | remediation |
 | ---------- | ---------- | ----------- |
-| Dolos v1.6.x | the configuration gate: the file has the v1 shape and no `compatibility`; then the store identity: its stores record none | write a v2 configuration (`dolos init`, or by hand from the [migration guide](../migration/dolos-v2)), then fill empty stores with `dolos bootstrap` (with `[bootstrap.stelae]`), `dolos bootstrap mithril` or `dolos bootstrap immutabledb`, or re-sync with `dolos daemon` |
+| Dolos v1.6.x | the configuration gate: the file has the v1 shape and no `compatibility`; then the store identity: its stores record none | write a v2 configuration (`dolos init`, or by hand from the [migration guide](../migration/dolos-v2)), then fill empty stores with `dolos bootstrap` (with `[bootstrap.stelae]`), `dolos sync mithril` or `dolos sync immutabledb`, or re-sync with `dolos daemon` |
 | Dolos v1.7.0-alpha.* | the configuration gate, as for v1.6.x; then the store identity: its stores record none | as for v1.6.x |
 | Dolos v2.0.0-alpha.0 | the configuration gate: the file has the v2.0.0-alpha.0 shape and no `compatibility`; then the store identity: its stores record none | as for v1.6.x |
 | a prerelease identifier the binary does not implement, `v2-alpha.2` and every other `v2-alpha.N` or `v2-beta.N` included | the configuration gate (`unsupported compatibility`), then the store identity, which names the identifier the store records | declare the binary's identifier in the configuration, then refill the stores as for v1.6.x |
 | a store holding data but recording no identity | the store identity | refill the store as for v1.6.x |
 
-`dolos init` writes a new configuration and refuses to overwrite a file that does not load, so move the old file aside first. A refused store stays refused until it is replaced: `dolos data reset --yes` clears the storage root so you can restore with `dolos bootstrap`, replay with `dolos bootstrap immutabledb`, or re-sync from genesis with `dolos daemon`. No configuration edit gets a refused store past the check.
+`dolos init` writes a new configuration and refuses to overwrite a file that does not load, so move the old file aside first. A refused store stays refused until it is replaced: `dolos data reset --yes` clears the storage root so you can restore with `dolos bootstrap`, replay with `dolos sync immutabledb`, or re-sync from genesis with `dolos daemon`. No configuration edit gets a refused store past the check.
 
 A restore stamps the restoring binary's identifier on the state and archive it writes, whatever release wrote the snapshot: `dolos bootstrap` writes through the binary's own stores, so a restored dataset is the restoring release's, not the snapshot publisher's.
 

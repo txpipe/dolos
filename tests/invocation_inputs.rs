@@ -71,7 +71,7 @@ fn init_reports_a_moved_section_rather_than_an_unreadable_setup() {
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
 }
 
-/// `bootstrap mithril` on a network with no catalog entry and no
+/// `sync mithril` on a network with no catalog entry and no
 /// `--aggregator` is refused before any store directory is created.
 #[test]
 fn mithril_refuses_missing_inputs_before_creating_storage() {
@@ -81,7 +81,7 @@ fn mithril_refuses_missing_inputs_before_creating_storage() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dolos"))
         .arg("--config")
         .arg(node.config_path())
-        .args(["bootstrap", "mithril"])
+        .args(["sync", "mithril"])
         .env_remove("DOLOS_MITHRIL_AGGREGATOR")
         .env_remove("DOLOS_MITHRIL_GENESIS_VKEY")
         .stdin(std::process::Stdio::null())
@@ -481,6 +481,9 @@ fn removed_commands_are_unknown_subcommands() {
 
     for args in [
         &["bootstrap", "stelae"][..],
+        &["bootstrap", "mithril"][..],
+        &["bootstrap", "immutabledb"][..],
+        &["sync", "catchup"][..],
         &["snapshot", "digest"][..],
         &["snapshot", "verify"][..],
         &["snapshot", "inspect"][..],
@@ -503,8 +506,13 @@ fn removed_commands_are_unknown_subcommands() {
             "{args:?}\n{}",
             stderr(&output)
         );
+        let expected = if args.first() == Some(&"bootstrap") && args.len() > 1 {
+            "unexpected argument"
+        } else {
+            "unrecognized subcommand"
+        };
         assert!(
-            stderr(&output).contains("unrecognized subcommand"),
+            stderr(&output).contains(expected),
             "{args:?}\n{}",
             stderr(&output)
         );

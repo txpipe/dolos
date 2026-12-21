@@ -1,8 +1,8 @@
-//! `dolos bootstrap mithril` — the interactive fetch-and-import.
+//! `dolos sync mithril` — the interactive fetch-and-import.
 //!
 //! Parse and render: the download, its plan and its verification are
 //! [`dolos_mithril`]'s, and the import is the ImmutableDB replay
-//! `bootstrap immutabledb` runs too. What is here is the operator's
+//! `sync immutabledb` runs too. What is here is the operator's
 //! arguments, the runtime the async fetch is driven on and the progress bars
 //! it reports through.
 
@@ -84,7 +84,7 @@ impl Default for Args {
 /// the bootstrap writes. The run deletes that directory at the end.
 ///
 /// Under `--skip-download` the database already there must be one the
-/// replay reads, as `bootstrap immutabledb` checks its source; a replay from
+/// replay reads, as `sync immutabledb` checks its source; a replay from
 /// the origin over a download that starts at a later immutable file must
 /// find the files before it there, whole.
 pub(crate) fn resolve(
@@ -328,7 +328,7 @@ pub fn run(
         delete_snapshot(config, download_dir)?;
     }
 
-    info!("bootstrap complete, run `dolos daemon` to start the node");
+    info!("sync complete, run `dolos daemon` to start the node");
 
     Ok(())
 }

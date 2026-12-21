@@ -154,22 +154,22 @@ pub const GOLDENS: &[Golden] = &[
         ),
     ),
     golden("dolos bootstrap", &["bootstrap"], 1, Output::Nothing),
-    golden(
-        "dolos bootstrap mithril",
-        &["bootstrap", "mithril", "--help"],
-        0,
-        Output::Nothing,
-    ),
-    golden(
-        "dolos bootstrap immutabledb",
-        &["bootstrap", "immutabledb", "--help"],
-        0,
-        Output::Nothing,
-    ),
     golden("dolos sync", &["sync"], 2, Output::Nothing),
     golden(
-        "dolos sync catchup",
-        &["sync", "catchup", "--help"],
+        "dolos sync upstream",
+        &["sync", "upstream", "--help"],
+        0,
+        Output::Nothing,
+    ),
+    golden(
+        "dolos sync mithril",
+        &["sync", "mithril", "--help"],
+        0,
+        Output::Nothing,
+    ),
+    golden(
+        "dolos sync immutabledb",
+        &["sync", "immutabledb", "--help"],
         0,
         Output::Nothing,
     ),
@@ -535,7 +535,7 @@ fn write_fixture(binary: &Path, out: &Path, commit: &str) -> Result<(), String> 
     std::fs::write(source.path().join("protocolMagicId"), MAGIC.to_string())
         .map_err(|e| e.to_string())?;
 
-    let import = dolos(binary, out, &["bootstrap", "immutabledb", "--source"])
+    let import = dolos(binary, out, &["sync", "immutabledb"])
         .arg(source.path())
         .output()
         .map_err(|e| e.to_string())?;
