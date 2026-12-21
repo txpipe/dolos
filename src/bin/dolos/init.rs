@@ -284,9 +284,9 @@ impl ConfigEditor {
         KnownNetwork::by_name(&self.config.chain.network).map(|n| n.stelae.registry)
     }
 
-    /// Switching networks drops the peer and snapshot override chosen for the
-    /// previous one. Names resolve without regard to case, so `Preview` is not
-    /// a switch to `preview`.
+    /// Switching networks drops the peer and registry-specific snapshot
+    /// settings chosen for the previous one. Names resolve without regard to
+    /// case, so `Preview` is not a switch to `preview`.
     fn apply_known_network(mut self, network: Option<&'static KnownNetwork>) -> Self {
         if let Some(network) = network {
             let current = KnownNetwork::by_name(&self.config.chain.network);
@@ -301,6 +301,7 @@ impl ConfigEditor {
                 {
                     stelae.source = None;
                     stelae.point = StelaeBootstrapConfig::DEFAULT_POINT.to_string();
+                    stelae.insecure = false;
                 }
             }
 
@@ -1207,51 +1208,65 @@ mod tests {
 
     /// A re-run on the same network keeps a custom peer and snapshot override,
     /// whatever the case of the network's name; a switch, from a known or a
-    /// custom network, drops them.
+    /// custom network, drops them and resets registry-specific transport policy
+    /// while preserving local staging, space-check, and cache policy.
     #[test]
     fn only_a_network_switch_drops_the_peer() {
         let peer = Some(UpstreamConfig::peer("my-relay:3001"));
+        let cache = Some(BootstrapCacheConfig {
+            once: vec!["totals".into()],
+            every_start: vec!["pool-offchain".into()],
+        });
+        let staging = Some(PathBuf::from("staging"));
+        let snapshot_bootstrap = |source: &str, point: &str| {
+            Some(BootstrapConfig {
+                stelae: Some(StelaeBootstrapConfig {
+                    source: Some(source.into()),
+                    point: point.into(),
+                    insecure: true,
+                    scratch_dir: staging.clone(),
+                    skip_space_check: true,
+                }),
+                cache: cache.clone(),
+            })
+        };
 
         for network in ["preview", "Preview"] {
             let mut base = RootConfig::new(ChainConfig::known(network));
             base.upstream = peer.clone();
-            base.bootstrap = Some(BootstrapConfig {
-                stelae: Some(StelaeBootstrapConfig {
-                    source: Some("oci://mirror.example/preview".into()),
-                    point: "epoch-500".into(),
-                    ..StelaeBootstrapConfig::default()
-                }),
-                cache: None,
-            });
+            base.bootstrap = snapshot_bootstrap("oci://mirror.example/preview", "epoch-500");
             let editor =
                 ConfigEditor::from_existing(base).apply_known_network(Some(&networks::PREVIEW));
             assert_eq!(editor.config.upstream, peer, "{network}");
             assert_eq!(editor.config.chain, ChainConfig::known("preview"));
-            let stelae = editor.config.bootstrap.unwrap().stelae.unwrap();
+            let bootstrap = editor.config.bootstrap.unwrap();
+            let stelae = bootstrap.stelae.unwrap();
             assert_eq!(
                 stelae.source.as_deref(),
                 Some("oci://mirror.example/preview")
             );
             assert_eq!(stelae.point, "epoch-500");
+            assert!(stelae.insecure, "{network}");
+            assert_eq!(stelae.scratch_dir, staging, "{network}");
+            assert!(stelae.skip_space_check, "{network}");
+            assert_eq!(bootstrap.cache, cache, "{network}");
         }
 
         let mut switched = RootConfig::new(ChainConfig::known("preview"));
         switched.upstream = peer.clone();
-        switched.bootstrap = Some(BootstrapConfig {
-            stelae: Some(StelaeBootstrapConfig {
-                source: Some("oci://mirror.example/preview".into()),
-                point: "epoch-500".into(),
-                ..StelaeBootstrapConfig::default()
-            }),
-            cache: None,
-        });
+        switched.bootstrap = snapshot_bootstrap("oci://mirror.example/preview", "epoch-500");
         let editor =
             ConfigEditor::from_existing(switched).apply_known_network(Some(&networks::PREPROD));
         assert_eq!(editor.config.upstream, None);
         assert_eq!(editor.config.chain, ChainConfig::known("preprod"));
-        let stelae = editor.config.bootstrap.unwrap().stelae.unwrap();
+        let bootstrap = editor.config.bootstrap.unwrap();
+        let stelae = bootstrap.stelae.unwrap();
         assert_eq!(stelae.source, None);
         assert_eq!(stelae.point, StelaeBootstrapConfig::DEFAULT_POINT);
+        assert!(!stelae.insecure);
+        assert_eq!(stelae.scratch_dir, staging);
+        assert!(stelae.skip_space_check);
+        assert_eq!(bootstrap.cache, cache);
 
         let custom = ChainConfig::custom(dolos_core::config::CardanoConfig {
             magic: 42,
@@ -1259,12 +1274,27 @@ mod tests {
             genesis: dolos_core::config::GenesisConfig::in_dir(Path::new("genesis")),
             custom_utxos: vec![],
         });
-        let editor = with_peer(custom).apply_known_network(Some(&networks::PREVIEW));
+        let mut custom_editor = with_peer(custom);
+        custom_editor.config.bootstrap =
+            snapshot_bootstrap("oci://127.0.0.1:5000/custom", "epoch-12");
+        let editor = custom_editor.apply_known_network(Some(&networks::PREVIEW));
         assert_eq!(editor.config.upstream, None);
         assert_eq!(editor.config.chain, ChainConfig::known("preview"));
+        let bootstrap = editor.config.bootstrap.unwrap();
+        let stelae = bootstrap.stelae.unwrap();
+        assert_eq!(stelae.source, None);
+        assert_eq!(stelae.point, StelaeBootstrapConfig::DEFAULT_POINT);
+        assert!(!stelae.insecure);
+        assert_eq!(stelae.scratch_dir, staging);
+        assert!(stelae.skip_space_check);
+        assert_eq!(bootstrap.cache, cache);
 
-        let editor = with_peer(ChainConfig::known("preview")).apply_known_network(None);
+        let mut unchanged = with_peer(ChainConfig::known("preview"));
+        unchanged.config.bootstrap =
+            snapshot_bootstrap("oci://mirror.example/preview", "epoch-500");
+        let editor = unchanged.apply_known_network(None);
         assert_eq!(editor.config.upstream, peer);
+        assert!(editor.config.bootstrap.unwrap().stelae.unwrap().insecure);
     }
 
     /// A known network carries its genesis, peer, rollback window, store

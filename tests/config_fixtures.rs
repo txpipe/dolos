@@ -2816,3 +2816,112 @@ fn init_refuses_contradictory_and_invalid_bootstrap_flags() {
     assert!(!output.status.success());
     assert_eq!(entries(dir.path()), Vec::<String>::new());
 }
+
+#[test]
+#[serial]
+fn init_network_switch_resets_insecure_transport_and_keeps_local_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dolos.toml");
+
+    let output = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--known-network",
+            "preview",
+            "--snapshot-source",
+            "oci://127.0.0.1:5000/preview",
+            "--snapshot-point",
+            "epoch-500",
+            "--warm-once",
+            "pool-offchain",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let initial = std::fs::read_to_string(&path).unwrap();
+    let marker = "[bootstrap.stelae]\n";
+    assert!(initial.contains(marker), "{initial}");
+    let updated = initial.replacen(
+        marker,
+        "[bootstrap.stelae]\ninsecure = true\nscratch_dir = \"staging\"\nskip_space_check = true\n",
+        1,
+    );
+    std::fs::write(&path, updated).unwrap();
+
+    // Same-network init keeps source, point, insecure transport, and local policy.
+    let same = run_dolos(dir.path(), &["init", "--known-network", "preview"]);
+    assert!(
+        same.status.success(),
+        "{}",
+        String::from_utf8_lossy(&same.stderr)
+    );
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://127.0.0.1:5000/preview"
+    );
+    assert_eq!(checked["bootstrap"]["stelae"]["point"], "epoch-500");
+    assert_eq!(checked["bootstrap"]["stelae"]["insecure"], true);
+    assert_eq!(checked["bootstrap"]["stelae"]["scratch_dir"], "staging");
+    assert_eq!(checked["bootstrap"]["stelae"]["skip_space_check"], true);
+    assert_eq!(checked["bootstrap"]["anchors"]["insecure"], true);
+    assert_eq!(
+        checked["bootstrap"]["cache"]["once"],
+        serde_json::json!(["pool-offchain"])
+    );
+
+    // Switching networks resets source, point, and insecure transport while
+    // preserving local staging, space-check, and cache policy.
+    let switched = run_dolos(dir.path(), &["init", "--known-network", "mainnet"]);
+    assert!(
+        switched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("[bootstrap.stelae]"), "{written}");
+    assert!(written.contains("scratch_dir = \"staging\""), "{written}");
+    assert!(written.contains("skip_space_check = true"), "{written}");
+    assert!(written.contains("[bootstrap.cache]"), "{written}");
+    for absent in ["insecure =", "source =", "point ="] {
+        assert!(!written.contains(absent), "{absent} in {written}");
+    }
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://oci.stelae.store/cardano/mainnet"
+    );
+    assert_eq!(checked["bootstrap"]["stelae"]["point"], "latest");
+    assert_eq!(checked["bootstrap"]["stelae"]["insecure"], false);
+    assert_eq!(checked["bootstrap"]["stelae"]["scratch_dir"], "staging");
+    assert_eq!(checked["bootstrap"]["stelae"]["skip_space_check"], true);
+    assert_eq!(
+        checked["bootstrap"]["anchors"]["source"],
+        "oci://oci.stelae.store/cardano/mainnet/anchors"
+    );
+    assert_eq!(checked["bootstrap"]["anchors"]["insecure"], false);
+    assert_eq!(
+        checked["bootstrap"]["cache"]["once"],
+        serde_json::json!(["pool-offchain"])
+    );
+}
