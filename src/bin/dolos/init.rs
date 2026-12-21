@@ -623,7 +623,8 @@ mod tests {
             toml::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
         assert_eq!(config.storage.path, data);
 
-        let stores = crate::common::open_data_stores(&config).unwrap();
+        let stores =
+            dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap();
 
         let body: RawBlock = std::sync::Arc::new("a block body ".repeat(64).into_bytes());
         let point = ChainPoint::Specific(7, pallas::crypto::hash::Hash::new([7u8; 32]));
@@ -849,7 +850,10 @@ mod tests {
 
             let written = std::fs::read_to_string(&path).unwrap();
             assert!(
-                written.starts_with("compatibility = \"v2-beta.1\""),
+                written.starts_with(&format!(
+                    "compatibility = \"{}\"",
+                    dolos_core::config::Compatibility::current()
+                )),
                 "{written}"
             );
 

@@ -546,8 +546,8 @@ pub enum WalError {
 /// What to do about a [`WalError::Kept`] WAL.
 const KEPT_WAL_REMEDY: &str = "If another release wrote it, start that release once, so it brings \
      the stores together and shuts down cleanly, then start this one again; otherwise rebuild the \
-     state from the archive with `dolos data rebuild`, or replace the dataset with \
-     `dolos bootstrap --force`";
+     state from the archive with `dolos data rebuild`, or clear the stores with `dolos data reset \
+     --yes` and re-bootstrap with `dolos bootstrap`";
 
 impl WalError {
     pub fn internal<T>(value: T) -> Self

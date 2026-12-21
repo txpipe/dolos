@@ -28,7 +28,7 @@ Breaking any of these needs a new major and a new identifier. A configuration or
 
 ## Prerelease identifiers
 
-Prereleases carry their own identifiers, `v2-alpha.N` and then `v2-beta.N`. A prerelease identifier advances on any breaking change, and nothing converts data or configuration from one to the next: a binary refuses every identifier it does not implement. Neither the lexical order nor the version order of two identifiers implies that one reads the other.
+Prereleases carry their own identifiers, `v2-alpha.N` and then `v2-beta.N`. A prerelease identifier advances on any breaking change, and nothing converts data or configuration from one to the next: a binary reads the configurations and stores of the identifiers it lists, lists only those whose formats it implements, and refuses every other identifier. Neither the lexical order nor the version order of two identifiers implies that one reads the other.
 
 The identifier becomes `"v2"` at the 2.0.0 cut. The binary tagged 2.0.0 is the last release candidate plus that change, so a configuration or store written by any prerelease is refused by 2.0.0 too.
 
@@ -52,7 +52,7 @@ The write-ahead log (WAL), the mempool and the cache's disk tier are outside the
 
 When one of them records a version other than the binary's, older or newer, holds data with no version marker, or fails to decode, a writable open resets it, logs one warning and goes on. A command that [observes the stores](cli#how-a-command-opens-the-stores) reads it as empty and leaves it as it is, for the next writable open to reset or, in the case below, keep. A lock, permission or I/O error still fails the open. The reset runs only after the state and archive stores are admitted, so a binary that refuses those stores never wipes the WAL first.
 
-One case is kept, not reset: a WAL that still holds blocks the state or archive needs, as a crash before both stores caught up can leave it. Resetting it would lose those blocks for good, so a writable open leaves the WAL as it is and the start fails with a message that names the store waiting on it. If another release wrote the WAL, start that release once, so it brings the stores together and shuts down cleanly, then start the new one; otherwise rebuild the state from the archive with `dolos data rebuild`, or replace the dataset with `dolos bootstrap --force`.
+One case is kept, not reset: a WAL that still holds blocks the state or archive needs, as a crash before both stores caught up can leave it. Resetting it would lose those blocks for good, so a writable open leaves the WAL as it is and the start fails with a message that names the store waiting on it. If another release wrote the WAL, start that release once, so it brings the stores together and shuts down cleanly, then start the new one; otherwise rebuild the state from the archive with `dolos data rebuild`, or clear storage with `dolos data reset --yes` and re-bootstrap with `dolos bootstrap`.
 
 ## Supported-surface inventory
 
@@ -72,7 +72,6 @@ Exit codes mean the same for every command (see [exit codes](cli#exit-codes)): `
 | `dolos health` | `--format json`, a report, except the `status` it embeds | `0`, `1`, `2`, `3` |
 | `dolos bootstrap` | none | `0`, `1`, `2` |
 | `dolos bootstrap mithril` | none | `0`, `1`, `2` |
-| `dolos bootstrap stelae` | none | `0`, `1`, `2` |
 | `dolos bootstrap immutabledb` | none | `0`, `1`, `2` |
 | `dolos sync` | none | `0`, `2` |
 | `dolos sync catchup` | none | `0`, `1`, `2` |
@@ -100,7 +99,7 @@ Exit codes mean the same for every command (see [exit codes](cli#exit-codes)): `
 | `dolos service install` | `--format json`, a report | `0`, `1`, `2` |
 | `dolos service uninstall` | `--format json`, a report | `0`, `1`, `2` |
 
-The groups `dolos`, `config`, `sync`, `data`, `data dump`, `cache` and `service` run nothing themselves: with `--help` they print their help and exit `0`, and named without a subcommand they exit `2`. `bootstrap` named alone asks for a source on a terminal, and without one exits `1`.
+The groups `dolos`, `config`, `sync`, `data`, `data dump`, `cache` and `service` run nothing themselves: with `--help` they print their help and exit `0`, and named without a subcommand they exit `2`. `bootstrap` named alone reads `[bootstrap]` from `dolos.toml` and converges storage from the stores' own state, exiting `1` when `[bootstrap]` is absent.
 
 Outside the contract:
 
@@ -117,15 +116,15 @@ What the current binary does with a configuration or a dataset written by anothe
 
 | written by | refused by | remediation |
 | ---------- | ---------- | ----------- |
-| Dolos v1.6.x | the configuration gate: the file has the v1 shape and no `compatibility`; then the store identity: its stores record none | write a v2 configuration (`dolos init`, or by hand from the [migration guide](../migration/dolos-v2)), then fill empty stores with `dolos bootstrap stelae`, `dolos bootstrap mithril` or `dolos bootstrap immutabledb`, or re-sync with `dolos daemon` |
+| Dolos v1.6.x | the configuration gate: the file has the v1 shape and no `compatibility`; then the store identity: its stores record none | write a v2 configuration (`dolos init`, or by hand from the [migration guide](../migration/dolos-v2)), then fill empty stores with `dolos bootstrap` (with `[bootstrap.stelae]`), `dolos bootstrap mithril` or `dolos bootstrap immutabledb`, or re-sync with `dolos daemon` |
 | Dolos v1.7.0-alpha.* | the configuration gate, as for v1.6.x; then the store identity: its stores record none | as for v1.6.x |
 | Dolos v2.0.0-alpha.0 | the configuration gate: the file has the v2.0.0-alpha.0 shape and no `compatibility`; then the store identity: its stores record none | as for v1.6.x |
 | a prerelease identifier the binary does not implement, `v2-alpha.2` and every other `v2-alpha.N` or `v2-beta.N` included | the configuration gate (`unsupported compatibility`), then the store identity, which names the identifier the store records | declare the binary's identifier in the configuration, then refill the stores as for v1.6.x |
 | a store holding data but recording no identity | the store identity | refill the store as for v1.6.x |
 
-`dolos init` writes a new configuration and refuses to overwrite a file that does not load, so move the old file aside first. A refused store stays refused until it is replaced: `bootstrap` with `--force` clears the storage root before it fills it, and `dolos data reset --yes` clears it for a re-sync from genesis. No configuration edit gets a refused store past the check.
+`dolos init` writes a new configuration and refuses to overwrite a file that does not load, so move the old file aside first. A refused store stays refused until it is replaced: `dolos data reset --yes` clears the storage root so you can restore with `dolos bootstrap`, replay with `dolos bootstrap immutabledb`, or re-sync from genesis with `dolos daemon`. No configuration edit gets a refused store past the check.
 
-A restore stamps the restoring binary's identifier on the state and archive it writes, whatever release wrote the snapshot: `dolos bootstrap stelae` writes through the binary's own stores, so a restored dataset is the restoring release's, not the snapshot publisher's.
+A restore stamps the restoring binary's identifier on the state and archive it writes, whatever release wrote the snapshot: `dolos bootstrap` writes through the binary's own stores, so a restored dataset is the restoring release's, not the snapshot publisher's.
 
 ### Supported
 

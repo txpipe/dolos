@@ -363,56 +363,40 @@ pub fn normalize(path: &Path) -> std::io::Result<PathBuf> {
     Ok(normalized)
 }
 
-/// What to do about data already in storage.
-///
-/// Deciding is separated from doing because only one of the outcomes is
-/// destructive, and it must not happen until the run is fully known. An
-/// interactive bootstrap asks which method to use — and, for a snapshot, where
-/// the snapshot is — *after* the flags are parsed, so a `--force` that cleared
-/// first would take a working node away on a typo, a cancel, or a machine with
-/// no terminal, and hand back nothing in its place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Existing {
-    /// Data is there and `--skip-if-data` says to leave it alone.
-    Skip,
-    /// Go ahead, but clear storage first.
-    Clear,
-    /// Go ahead as things are.
-    Proceed,
+/// What the on-disk WAL holds when storage is inspected.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum WalState {
+    #[default]
+    Ephemeral,
+    Empty,
+    Populated,
+    Unclean,
+    Unreadable(String),
 }
 
-/// The three flags that say what to do about data already in storage.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ExistingDataPolicy {
-    /// `--force`: clear storage and re-bootstrap.
-    pub force: bool,
-    /// `--skip-if-data`: leave a node alone and exit zero. Data without a
-    /// node, and a store this release refuses, are not skipped.
-    pub skip_if_data: bool,
-    /// `--continue`: go ahead and resume, a replay from its committed
-    /// position and a snapshot restore from its records. The source decides
-    /// whether there is anything to resume.
-    pub r#continue: bool,
+/// What storage holds when `dolos bootstrap` decides how to converge it.
+#[derive(Debug, Default)]
+pub struct StorageState {
+    pub cursor: Option<ChainPoint>,
+    pub held: Vec<PathBuf>,
+    pub index: ArchiveIndex,
+    pub wal: WalState,
 }
 
 /// What storage holds, as a bootstrap decides about it.
 #[derive(Default)]
 struct Found {
-    /// The state holds a cursor.
-    node: bool,
+    state: StorageState,
     /// The state failed to open for a reason other than its identity, or its
     /// cursor failed to read.
     unreadable: Option<Error>,
     /// The WAL, when another process holds it open.
     wal_in_use: Option<PathBuf>,
+    wal_origin_only: bool,
+    state_held: bool,
+    archive_held: bool,
     /// The first identity refusal.
     refused: Option<Error>,
-    /// The WAL, state, archive and segment directories holding data: a store
-    /// with data or one this release refuses, a WAL or an archive that fails
-    /// to open, or block segments.
-    held: Vec<PathBuf>,
-    /// What the archive's index holds, for a resume's recorded layers.
-    index: ArchiveIndex,
 }
 
 /// What the archive's index holds, as a resume checks its recorded layers
@@ -457,12 +441,13 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
         match opened {
             Ok(state) => match state.read_cursor() {
                 Ok(cursor) => {
-                    found.node = cursor.is_some();
+                    found.state.cursor = cursor;
 
                     // Rows that fail to read count as data, as the archive's
                     // do, and are left to the command that uses the state.
                     if state.holds_data().unwrap_or(true) {
-                        found.held.push(path);
+                        found.state_held = true;
+                        found.state.held.push(path);
                     }
                 }
                 // A cursor that fails to read can't tell a node from none.
@@ -470,20 +455,36 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
             },
             Err(error @ Error::StateError(StateError::IncompatibleStore(_))) => {
                 found.refused = Some(error);
-                found.held.push(path);
+                found.state.held.push(path);
             }
             Err(error) => found.unreadable = Some(error),
         }
     }
 
+    if config.wal_path().is_some() {
+        found.state.wal = WalState::Empty;
+    }
     if let Some(path) = config.wal_path().filter(|path| path.exists()) {
+        use dolos_redb3::handle::{is_uninitialised, needs_repair};
         use dolos_redb3::wal::WalProbe;
 
         match dolos_redb3::wal::probe(&path) {
             Ok(WalProbe::Empty) => {}
             Ok(WalProbe::InUse) => found.wal_in_use = Some(path),
-            // A WAL that fails to read counts as data, as the archive does.
-            Ok(WalProbe::Entries) | Err(_) => found.held.push(path),
+            Ok(p @ (WalProbe::OriginOnly | WalProbe::Entries)) => {
+                found.state.wal = WalState::Populated;
+                found.wal_origin_only = p == WalProbe::OriginOnly;
+                found.state.held.push(path);
+            }
+            Err(e) if is_uninitialised(&e) && is_empty(&path) => {}
+            Err(e) => {
+                found.state.wal = if needs_repair(&e) {
+                    WalState::Unclean
+                } else {
+                    WalState::Unreadable(e.to_string())
+                };
+                found.state.held.push(path);
+            }
         }
     }
 
@@ -508,13 +509,14 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
 
         let segments = config.storage.blocks_path().unwrap_or_else(|| path.clone());
 
-        found.index = ArchiveIndex {
+        found.state.index = ArchiveIndex {
             holds_data,
             missing_segment: newest.and_then(|location| missing_segment(&segments, location)),
         };
 
         if holds_data || holds_segments(&path) {
-            found.held.push(path);
+            found.archive_held = true;
+            found.state.held.push(path);
         }
     }
 
@@ -523,7 +525,8 @@ fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
         .blocks_path()
         .filter(|path| holds_segments(path))
     {
-        found.held.push(path);
+        found.archive_held = true;
+        found.state.held.push(path);
     }
 
     Ok(found)
@@ -595,106 +598,54 @@ pub fn has_existing_data(config: &RootConfig) -> Result<bool, Error> {
         return Err(error);
     }
 
-    Ok(found.node)
+    Ok(found.state.cursor.is_some())
 }
 
-/// Read what is in storage and decide, without touching any of it.
-///
-/// The refusals happen here — a skip, and the refusal for existing data with no
-/// flag saying what to do about it — so neither is a question asked of an
-/// operator whose answer is then thrown away. Any managed store holding data
-/// is existing data, a state without a cursor included: a bootstrap
-/// interrupted before it commits a cursor leaves one, a Stelae restore,
-/// which commits it last, or a replay stopped before its first commit.
-/// `--skip-if-data` skips only a node, that of a replay interrupted after it
-/// committed included, and refuses data without one, which a daemon would
-/// sync from the origin on top of; the refusal with no flag offers it only
-/// over a node.
-///
-/// A store this release refuses to open is data in the way that only `--force`
-/// on its own clears; every other flag, `--continue` included, gets its
-/// refusal. A state that fails to open for another reason, or whose cursor
-/// fails to read, and a WAL another process holds, are left to `--continue`,
-/// and stop every other flag, `--force` included: whether they hold a node
-/// can't be told, and a running node holds its stores that way.
-pub fn inspect_existing_data(
-    config: &RootConfig,
-    policy: ExistingDataPolicy,
-) -> Result<Existing, Error> {
-    let mut found = found_in_storage(config)?;
+/// Inspect storage for `dolos bootstrap` without mutating a refused store.
+pub fn inspect_storage(config: &RootConfig) -> Result<StorageState, Error> {
+    Ok(found_or_refused(config)?.state)
+}
 
-    if let Some(refusal) = found.refused.take() {
-        return clear_refused(config, policy, refusal, found);
+/// Inspect storage before an imperative replay (`mithril` or `immutabledb`).
+pub fn inspect_for_replay(config: &RootConfig, resume: bool) -> Result<(), Error> {
+    use dolos_redb3::wal::{probe_repaired, WalProbe};
+    let found = found_or_refused(config)?;
+    if found.state.held.is_empty() {
+        return Ok(());
     }
-
-    if policy.r#continue {
-        return Ok(Existing::Proceed);
+    let mut resumable =
+        found.state.cursor.is_some() || (found.wal_origin_only && !found.archive_held);
+    if !resumable && !found.archive_held && found.state.wal == WalState::Unclean {
+        if let Some(wal) = config.wal_path() {
+            match probe_repaired(&wal) {
+                Ok(WalProbe::InUse) => return Err(wal_in_use(&wal)),
+                Ok(WalProbe::OriginOnly) => resumable = true,
+                Ok(WalProbe::Empty) => resumable = !found.state_held,
+                _ => {}
+            }
+        }
     }
-
-    if let Some(error) = found.unreadable {
-        return Err(error);
+    if resume && resumable {
+        return Ok(());
     }
-
-    if let Some(wal) = found.wal_in_use {
-        return Err(wal_in_use(&wal));
-    }
-
-    if found.held.is_empty() {
-        return Ok(Existing::Proceed);
-    }
-
-    if policy.skip_if_data && found.node {
-        return Ok(Existing::Skip);
-    }
-
     let held: Vec<_> = found
+        .state
         .held
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-
-    let detected = format!("existing data detected in storage ({})", held.join(", "));
-
-    if policy.skip_if_data {
-        return Err(Error::message(format!(
-            "{detected}, but no node: there is no state cursor, as a bootstrap interrupted \
-             before it commits one leaves none, and `--skip-if-data` leaves only a node. Use \
-             --force to replace it"
-        )));
-    }
-
-    if policy.force {
-        return clear(config, &detected, found);
-    }
-
-    if !found.node {
-        return Err(Error::message(format!(
-            "{detected}. Use --force to replace it"
-        )));
-    }
-
+    let suffix = match (resume, resumable) {
+        (true, _) => ", but no node: no committed state cursor to resume from. Run `dolos data reset --yes` to clear it",
+        (false, true) => ". Pass `--continue` to resume, or run `dolos data reset --yes` to clear it",
+        (false, false) => ". Run `dolos data reset --yes` to clear it",
+    };
     Err(Error::message(format!(
-        "{detected}. Use --force to replace it, or --skip-if-data to leave it and exit 0"
+        "existing data detected in storage ({}){suffix}",
+        held.join(", ")
     )))
 }
 
-/// The managed stores holding data, as [`inspect_existing_data`] finds them
-/// with no flag given: empty when it would go ahead. A store this release
-/// refuses, a state that fails to open or to read its cursor, and a WAL
-/// another process holds are errors, as they are there.
-pub fn held_data(config: &RootConfig) -> Result<Vec<PathBuf>, Error> {
-    Ok(found_or_refused(config)?.held)
-}
-
-/// What the archive's index holds, with [`held_data`]'s errors: whether it
-/// holds data, and whether the segment file its newest block location names
-/// still holds that block. Holding no data, and no segment to check, for a
-/// node that keeps no archive on disk.
-pub fn archive_index(config: &RootConfig) -> Result<ArchiveIndex, Error> {
-    Ok(found_or_refused(config)?.index)
-}
-
-/// What storage holds, or the error [`held_data`] raises for it.
+/// What storage holds, or the refusal/open error that stops inspection.
 fn found_or_refused(config: &RootConfig) -> Result<Found, Error> {
     let mut found = found_in_storage(config)?;
 
@@ -713,89 +664,11 @@ fn found_or_refused(config: &RootConfig) -> Result<Found, Error> {
     Ok(found)
 }
 
-/// Whether the WAL reads as holding an entry. One that can't be read without
-/// repair, as a process killed while holding it open leaves, can't be told
-/// and reads as `false`.
-pub fn wal_holds_entries(config: &RootConfig) -> bool {
-    use dolos_redb3::wal::WalProbe;
-
-    config
-        .wal_path()
-        .filter(|path| path.exists())
-        .is_some_and(|path| matches!(dolos_redb3::wal::probe(&path), Ok(WalProbe::Entries)))
-}
-
 fn wal_in_use(wal: &Path) -> Error {
     Error::message(format!(
         "the WAL at {} is in use by another process. Stop it, then run the bootstrap again",
         wal.display()
     ))
-}
-
-/// The decision on storage holding a store this release refuses: `--force`
-/// on its own clears it, as it clears any other data.
-fn clear_refused(
-    config: &RootConfig,
-    policy: ExistingDataPolicy,
-    refusal: Error,
-    found: Found,
-) -> Result<Existing, Error> {
-    if !policy.force {
-        return Err(refusal);
-    }
-
-    if policy.skip_if_data || policy.r#continue {
-        return Err(Error::message(format!(
-            "{refusal}\n`--force` clears a refused store only on its own: `--skip-if-data` \
-             and `--continue` leave storage as it is"
-        )));
-    }
-
-    clear(config, &refusal.to_string(), found)
-}
-
-/// `--force`'s decision: clear the storage root, unless storage also holds
-/// what clearing the root doesn't reach — a state that fails to open for
-/// another reason or whose cursor fails to read, which `--force` never
-/// clears, a WAL another process holds, or a directory outside the root that
-/// holds data. Those are named for removal by hand, after `detected`, each
-/// with the reason `--force` leaves it.
-fn clear(config: &RootConfig, detected: &str, found: Found) -> Result<Existing, Error> {
-    let mut left = Vec::new();
-
-    if let Some(error) = found.unreadable {
-        let state = config.storage.state_path().unwrap_or_default();
-        left.push(format!(
-            "  {}: a state store that fails to open or to read its cursor, which `--force` \
-             never clears: {error}",
-            state.display()
-        ));
-    }
-
-    if let Some(wal) = found.wal_in_use {
-        left.push(format!(
-            "  {}: a WAL another process holds open, which `--force` never clears",
-            wal.display()
-        ));
-    }
-
-    for path in outside_storage_root(config, found.held.into_iter().map(Some))? {
-        left.push(format!(
-            "  {}: data outside {}, the storage root `--force` clears",
-            path.display(),
-            config.storage.path.display(),
-        ));
-    }
-
-    if left.is_empty() {
-        return Ok(Existing::Clear);
-    }
-
-    Err(Error::message(format!(
-        "{detected}\n`--force` would leave:\n{}\nStop anything using them, remove them by \
-         hand, then run the bootstrap again",
-        left.join("\n"),
-    )))
 }
 
 /// Ensure directory exists for a store path.
@@ -1412,7 +1285,7 @@ where
 /// Whether the file at `path` is empty, as a crash during its creation
 /// leaves it: a writable open initialises it, a read-only one cannot.
 fn is_empty(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == 0)
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
 }
 
 /// [`existing`] for a fjall database, which a directory without its marker
@@ -3374,43 +3247,6 @@ mod tests {
         corrupt_tables(&keyspace, &[]);
     }
 
-    /// An archive this release wrote, holding a tag, whose rows fail to read.
-    fn written_unreadable_archive(config: &RootConfig) {
-        let store = opened_archive(config, current().as_deref());
-        let tags = store
-            .database()
-            .keyspace("archive-tags", Default::default)
-            .unwrap();
-        tags.rotate_memtable_and_wait().unwrap();
-        let keyspace = tags.path().to_path_buf();
-        store.shutdown().unwrap();
-        drop((tags, store));
-
-        corrupt_tables(&keyspace, &[]);
-    }
-
-    /// What `--force` on its own is told beside a refused store: the refusal
-    /// a run without flags gets, then each of `left` on a line of its own.
-    fn would_leave(config: &RootConfig, left: &[String]) -> String {
-        let refusal = inspect_existing_data(config, ExistingDataPolicy::default()).unwrap_err();
-
-        format!(
-            "{refusal}\n`--force` would leave:\n{}\nStop anything using them, remove them by \
-             hand, then run the bootstrap again",
-            left.join("\n")
-        )
-    }
-
-    /// The line naming a state that fails to open or to read its cursor, with
-    /// the `error` it failed with.
-    fn unreadable_state_line(config: &RootConfig, error: Error) -> String {
-        format!(
-            "  {}: a state store that fails to open or to read its cursor, which `--force` \
-             never clears: {error}",
-            config.storage.state_path().unwrap().display()
-        )
-    }
-
     /// The refusal an open came to, or `None` when the store opened.
     fn refusal<T>(opened: Result<T, Error>) -> Option<IncompatibleStore> {
         match opened {
@@ -3522,9 +3358,10 @@ mod tests {
             .expect("the stores opened")
             .to_string();
         for remedy in [
-            "dolos bootstrap stelae --force",
-            "dolos bootstrap immutabledb --source <db> --force",
             "dolos data reset --yes",
+            "dolos bootstrap",
+            "[bootstrap.stelae]",
+            "dolos bootstrap immutabledb --source <db>",
         ] {
             assert!(message.contains(remedy), "{message}");
         }
@@ -3646,7 +3483,7 @@ mod tests {
     /// release reads.
     #[test]
     fn an_unsupported_identity_is_refused() {
-        for identity in ["v1", "v2-alpha.1", "v2-alpha.2"] {
+        for identity in ["v1", "v2-alpha.1", "v2-alpha.2", "v2-beta.2"] {
             let temp = tempfile::tempdir().unwrap();
             let config = config_over(&temp.path().join("data"));
             written_state(&config, Some(identity));
@@ -3661,6 +3498,48 @@ mod tests {
             ] {
                 assert_eq!(refused.unwrap().found.as_deref(), Some(identity));
             }
+        }
+    }
+
+    /// A `v2-beta.1` store keeps opening under `v2-beta.6` and keeps its
+    /// recorded identity intact.
+    #[test]
+    fn a_v2_beta_1_store_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config_over(&temp.path().join("data"));
+        written_state(&config, Some("v2-beta.1"));
+        written_archive(&config, Some("v2-beta.1"));
+
+        let stores = open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap();
+        assert_eq!(
+            stores.state.identity().unwrap().as_deref(),
+            Some("v2-beta.1")
+        );
+        assert_eq!(
+            stores.archive.identity().unwrap().as_deref(),
+            Some("v2-beta.1")
+        );
+        assert_eq!(
+            stores.state.read_cursor().unwrap(),
+            Some(ChainPoint::Origin)
+        );
+        stores.state.shutdown().unwrap();
+        stores.archive.shutdown().unwrap();
+        drop(stores);
+
+        for access in [Access::Observe, Access::Mutate] {
+            let stores =
+                open_existing_stores::<dolos_cardano::CardanoDelta>(&config, access).unwrap();
+            assert_eq!(
+                stores.state.identity().unwrap().as_deref(),
+                Some("v2-beta.1"),
+                "{access:?}"
+            );
+            assert_eq!(
+                stores.archive.identity().unwrap().as_deref(),
+                Some("v2-beta.1"),
+                "{access:?}"
+            );
         }
     }
 
@@ -3721,10 +3600,8 @@ mod tests {
 
         let message = open_state_store(&config).err().unwrap().to_string();
         assert!(message.contains("records no internal format"), "{message}");
-        assert!(
-            message.contains("dolos bootstrap stelae --force"),
-            "{message}"
-        );
+        assert!(message.contains("dolos data reset --yes"), "{message}");
+        assert!(message.contains("dolos bootstrap"), "{message}");
     }
 
     #[test]
@@ -3787,6 +3664,7 @@ mod tests {
             Some("v1"),
             Some("v2-alpha.1"),
             Some("v2-alpha.2"),
+            Some("v2-beta.1"),
             current().as_deref(),
         ] {
             let expected = match recorded {
@@ -3813,15 +3691,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Every combination of `--force`, `--skip-if-data` and `--continue`.
-    fn every_policy() -> impl Iterator<Item = ExistingDataPolicy> {
-        (0..8u8).map(|bits| ExistingDataPolicy {
-            force: bits & 1 != 0,
-            skip_if_data: bits & 2 != 0,
-            r#continue: bits & 4 != 0,
-        })
     }
 
     /// A state this release opens holding a UTxO but no cursor, as a restore
@@ -4613,21 +4482,32 @@ mod tests {
         }
     }
 
-    /// Over stores this release opens, `--continue` proceeds whatever storage
-    /// holds, and the other flags decide about any store holding data: only
-    /// empty storage, or an empty WAL file, proceeds under every one. A node
-    /// is a state with a cursor, and only a node is skipped: data without
-    /// one is refused under `--skip-if-data`, naming `--force`, and the
-    /// refusal with no flag offers `--skip-if-data` only over a node.
+    /// Storage inspection distinguishes empty stores, zero-byte WAL files,
+    /// interrupted genesis, partial data without a cursor, and a finished
+    /// node; replay inspection admits interrupted genesis on `--continue` and
+    /// refuses other cursorless data.
     #[test]
-    fn inspecting_storage_follows_the_flags_over_stores_this_release_opens() {
-        /// What a case writes, whether storage then holds data, and whether
-        /// it holds a node.
-        type Case = (fn(&RootConfig), bool, bool);
+    fn inspecting_storage_and_replay_over_stores_this_release_opens() {
+        /// What a case writes, whether storage then holds data, whether it
+        /// holds a node, and whether `--continue` can resume a replay over it.
+        type Case = (&'static str, fn(&RootConfig), bool, bool, bool);
 
-        let writes: [Case; 6] = [
-            (|_| {}, false, false),
+        fn written_zero_byte_wal(config: &RootConfig) {
+            let wal = config.wal_path().unwrap();
+            std::fs::create_dir_all(wal.parent().unwrap()).unwrap();
+            std::fs::write(&wal, b"").unwrap();
+        }
+
+        fn written_wal_specific(config: &RootConfig) {
+            let wal = open_wal_store::<dolos_cardano::CardanoDelta>(config).unwrap();
+            wal.reset_to(&point_at(10)).unwrap();
+            wal.shutdown().unwrap();
+        }
+
+        let writes: [Case; 10] = [
+            ("empty", |_| {}, false, false, true),
             (
+                "empty wal",
                 |config| {
                     open_wal_store::<dolos_cardano::CardanoDelta>(config)
                         .unwrap()
@@ -4636,299 +4516,147 @@ mod tests {
                 },
                 false,
                 false,
+                true,
             ),
-            (written_wal, true, false),
+            ("zero-byte wal", written_zero_byte_wal, false, false, true),
+            ("origin-only wal", written_wal, true, false, true),
             (
+                "origin-only wal with partial genesis state",
+                |config| {
+                    written_wal(config);
+                    written_state_without_cursor(config);
+                },
+                true,
+                false,
+                true,
+            ),
+            (
+                "origin-only wal with archive",
+                |config| {
+                    written_wal(config);
+                    written_archive(config, current().as_deref());
+                },
+                true,
+                false,
+                false,
+            ),
+            (
+                "specific wal without cursor",
+                written_wal_specific,
+                true,
+                false,
+                false,
+            ),
+            (
+                "archive without cursor",
                 |config| written_archive(config, current().as_deref()),
                 true,
                 false,
+                false,
             ),
-            (written_state_without_cursor, true, false),
             (
+                "state without cursor",
+                written_state_without_cursor,
+                true,
+                false,
+                false,
+            ),
+            (
+                "finished node",
                 |config| written_state(config, current().as_deref()),
+                true,
                 true,
                 true,
             ),
         ];
 
-        for (write, held, node) in writes {
+        for (label, write, held, node, resumable_replay) in writes {
             let temp = tempfile::tempdir().unwrap();
             let config = config_over(&temp.path().join("data"));
             write(&config);
 
-            for policy in every_policy() {
-                let inspected = inspect_existing_data(&config, policy);
+            let state = inspect_storage(&config).unwrap();
+            assert_eq!(!state.held.is_empty(), held, "{label}");
+            assert_eq!(state.cursor.is_some(), node, "{label}");
+            assert_eq!(has_existing_data(&config).unwrap(), node, "{label}");
 
-                if policy.r#continue || !held {
-                    assert_eq!(inspected.unwrap(), Existing::Proceed, "{policy:?}");
-                } else if policy.skip_if_data && node {
-                    assert_eq!(inspected.unwrap(), Existing::Skip, "{policy:?}");
-                } else if policy.skip_if_data {
-                    let message = inspected.unwrap_err().to_string();
-                    assert!(message.contains("existing data detected"), "{message}");
-                    assert!(message.contains("no node"), "{message}");
-                    assert!(message.contains("--force"), "{message}");
-                } else if policy.force {
-                    assert_eq!(inspected.unwrap(), Existing::Clear, "{policy:?}");
-                } else {
-                    let message = inspected.unwrap_err().to_string();
-                    assert!(message.contains("existing data detected"), "{message}");
-                    assert!(message.contains("--force"), "{message}");
-                    assert_eq!(message.contains("--skip-if-data"), node, "{message}");
-                }
+            let fresh = inspect_for_replay(&config, false);
+            if !held {
+                fresh.unwrap();
+            } else {
+                let message = fresh.unwrap_err().to_string();
+                assert!(
+                    message.contains("existing data detected"),
+                    "{label}: {message}"
+                );
+                assert!(
+                    message.contains("dolos data reset --yes"),
+                    "{label}: {message}"
+                );
+                assert_eq!(
+                    message.contains("--continue"),
+                    resumable_replay,
+                    "{label}: {message}"
+                );
             }
 
-            assert_eq!(has_existing_data(&config).unwrap(), node);
+            let resumed = inspect_for_replay(&config, true);
+            if resumable_replay {
+                resumed.unwrap();
+            } else {
+                let message = resumed.unwrap_err().to_string();
+                assert!(
+                    message.contains("existing data detected"),
+                    "{label}: {message}"
+                );
+                assert!(message.contains("no node"), "{label}: {message}");
+                assert!(
+                    message.contains("dolos data reset --yes"),
+                    "{label}: {message}"
+                );
+            }
         }
     }
 
     /// The WAL is read without being opened as a store, which would stamp
-    /// its version: inspecting leaves its file as it was.
+    /// its version: inspecting leaves its file as it was, and reports whether
+    /// it is empty, populated, unclean or unreadable.
     #[test]
     fn inspecting_storage_reads_the_wal_without_writing_it() {
         let temp = tempfile::tempdir().unwrap();
         let config = config_over(&temp.path().join("data"));
-        written_wal(&config);
+        assert_eq!(inspect_storage(&config).unwrap().wal, WalState::Empty);
 
+        written_wal(&config);
         let path = config.wal_path().unwrap();
         let before = std::fs::read(&path).unwrap();
 
-        assert!(inspect_existing_data(&config, ExistingDataPolicy::default()).is_err());
+        let state = inspect_storage(&config).unwrap();
+        assert_eq!(state.wal, WalState::Populated);
+        assert!(inspect_for_replay(&config, false).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
-    /// Bootstrap's look at storage opens nothing absent, lets `--force` on
-    /// its own clear a refused store, and refuses it under every other
-    /// policy, resuming and skipping included. `--force` given with one of
-    /// those is told it clears only on its own.
+    /// Bootstrap's look at storage opens nothing absent and always refuses a
+    /// store this release does not admit.
     #[test]
-    fn inspecting_storage_reports_a_refused_store_as_data_in_the_way() {
+    fn inspecting_storage_refuses_an_incompatible_store() {
         let temp = tempfile::tempdir().unwrap();
         let config = config_over(&temp.path().join("data"));
 
-        let none = ExistingDataPolicy::default();
-        assert_eq!(
-            inspect_existing_data(&config, none).unwrap(),
-            Existing::Proceed
-        );
+        assert!(inspect_storage(&config).unwrap().held.is_empty());
         assert!(!config.storage.path.exists());
 
         written_archive(&config, None);
 
-        for policy in every_policy() {
-            let inspected = inspect_existing_data(&config, policy);
-
-            if !policy.force {
-                assert!(refusal(inspected).is_some(), "{policy:?}");
-            } else if policy.skip_if_data || policy.r#continue {
-                let message = match inspected {
-                    Err(Error::Message(message)) => message,
-                    other => panic!("not refused as a conflict: {other:?}"),
-                };
-
-                assert!(message.contains("no compatibility identity"), "{message}");
-                assert!(message.contains("only on its own"), "{message}");
-            } else {
-                assert_eq!(inspected.unwrap(), Existing::Clear);
-            }
+        assert!(refusal(inspect_storage(&config)).is_some());
+        for resume in [false, true] {
+            assert!(refusal(inspect_for_replay(&config, resume)).is_some());
         }
-
         assert!(refusal(has_existing_data(&config)).is_some());
     }
 
-    /// What a test leaves where a store belongs.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Kept {
-        /// A store with data and no identity.
-        Refused,
-        /// A store this release wrote.
-        Current,
-        /// Something no fjall store opens, as v1's redb archive.
-        Foreign,
-    }
-
-    fn keep_state(config: &RootConfig, kept: Kept) {
-        match kept {
-            Kept::Refused => written_state(config, None),
-            Kept::Current => written_state(config, current().as_deref()),
-            Kept::Foreign => unreachable!("a state that fails to open stops `--force`"),
-        }
-    }
-
-    fn keep_archive(config: &RootConfig, kept: Kept) {
-        match kept {
-            Kept::Refused => written_archive(config, None),
-            Kept::Current => written_archive(config, current().as_deref()),
-            Kept::Foreign => {
-                std::fs::write(config.storage.archive_path().unwrap(), b"not a store").unwrap()
-            }
-        }
-    }
-
-    /// A block segment file in `dir`, as an archive of any release leaves one.
-    fn written_segment(dir: &Path) {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("000000.segment"), b"frames").unwrap();
-    }
-
-    type Edit = fn(&mut RootConfig, &Path);
-    type Outside = fn(&RootConfig) -> Option<PathBuf>;
-
-    /// Each way the configuration puts a store directory outside the root,
-    /// and the directory it puts there.
-    fn outside_layouts() -> [(Edit, Outside); 4] {
-        [
-            (
-                |config, elsewhere| config.storage.state.path = Some(elsewhere.join("state")),
-                |config| config.storage.state_path(),
-            ),
-            (
-                |config, elsewhere| config.storage.archive.path = Some(elsewhere.join("archive")),
-                |config| config.storage.archive_path(),
-            ),
-            (
-                |config, _| config.storage.archive.path = Some("../archive".into()),
-                |config| config.storage.archive_path(),
-            ),
-            (
-                |config, elsewhere| {
-                    config.storage.archive.blocks_path = Some(elsewhere.join("segments"))
-                },
-                |config| config.storage.blocks_path(),
-            ),
-        ]
-    }
-
-    fn force() -> ExistingDataPolicy {
-        ExistingDataPolicy {
-            force: true,
-            ..Default::default()
-        }
-    }
-
-    /// `--force` clears the storage root alone, so beside a refused store it
-    /// refuses while a directory outside the root holds data, naming it: a
-    /// state or archive with data, refused or current, an archive it can't
-    /// open, or block segments. Looking doesn't recreate a directory the
-    /// operator removed. Once it is gone, `--force` clears what the root
-    /// still holds, refused or not.
-    #[test]
-    fn force_names_data_outside_the_root() {
-        let stores = [
-            (Kept::Refused, Kept::Refused),
-            (Kept::Refused, Kept::Current),
-            (Kept::Refused, Kept::Foreign),
-            (Kept::Current, Kept::Refused),
-        ];
-
-        for (edit, outside) in outside_layouts() {
-            for (state, archive) in stores {
-                let temp = tempfile::tempdir().unwrap();
-                let mut config = config_over(&temp.path().join("data"));
-                edit(&mut config, &temp.path().join("elsewhere"));
-                std::fs::create_dir_all(&config.storage.path).unwrap();
-                std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
-
-                keep_state(&config, state);
-                keep_archive(&config, archive);
-
-                if let Some(blocks) = config.storage.blocks_path() {
-                    written_segment(&blocks);
-                }
-
-                let outside = outside(&config).unwrap();
-
-                let message = match inspect_existing_data(&config, force()) {
-                    Err(Error::Message(message)) => message,
-                    other => panic!("{state:?} {archive:?} not refused: {other:?}"),
-                };
-
-                assert!(
-                    message.contains(&format!(
-                        "{}: data outside {}, the storage root `--force` clears",
-                        outside.display(),
-                        config.storage.path.display()
-                    )),
-                    "{message}"
-                );
-                assert!(message.contains("by hand"), "{message}");
-                assert!(message.contains("no compatibility identity"), "{message}");
-                assert!(!message.contains("fails to open"), "{message}");
-
-                if outside.is_dir() {
-                    std::fs::remove_dir_all(&outside).unwrap();
-                } else {
-                    std::fs::remove_file(&outside).unwrap();
-                }
-
-                let inspected = inspect_existing_data(&config, force()).unwrap();
-                assert!(!outside.exists(), "{}", outside.display());
-
-                assert_eq!(inspected, Existing::Clear, "{state:?} {archive:?}");
-            }
-        }
-    }
-
-    /// Over stores this release opens, `--force` refuses the same way while
-    /// data outside the root, a WAL included, would outlive the clear: the
-    /// node it leaves wouldn't start. Once that data is gone, it clears.
-    #[test]
-    fn force_names_current_data_outside_the_root() {
-        let wal: (Edit, Outside) = (
-            |config, elsewhere| config.sync.wal_path = Some(elsewhere.join("wal")),
-            |config| config.wal_path(),
-        );
-
-        for (edit, outside) in outside_layouts().into_iter().chain([wal]) {
-            let temp = tempfile::tempdir().unwrap();
-            let mut config = config_over(&temp.path().join("data"));
-            edit(&mut config, &temp.path().join("elsewhere"));
-            std::fs::create_dir_all(&config.storage.path).unwrap();
-            std::fs::create_dir_all(temp.path().join("elsewhere")).unwrap();
-
-            keep_state(&config, Kept::Current);
-            keep_archive(&config, Kept::Current);
-            written_wal(&config);
-
-            if let Some(blocks) = config.storage.blocks_path() {
-                written_segment(&blocks);
-            }
-
-            let outside = outside(&config).unwrap();
-
-            let message = match inspect_existing_data(&config, force()) {
-                Err(Error::Message(message)) => message,
-                other => panic!("{} not refused: {other:?}", outside.display()),
-            };
-
-            assert!(message.contains("existing data detected"), "{message}");
-            assert!(
-                message.contains(&format!(
-                    "{}: data outside {}, the storage root `--force` clears",
-                    outside.display(),
-                    config.storage.path.display()
-                )),
-                "{message}"
-            );
-
-            if outside.is_dir() {
-                std::fs::remove_dir_all(&outside).unwrap();
-            } else {
-                std::fs::remove_file(&outside).unwrap();
-            }
-
-            assert_eq!(
-                inspect_existing_data(&config, force()).unwrap(),
-                Existing::Clear,
-                "{}",
-                outside.display()
-            );
-        }
-    }
-
-    /// A WAL another process holds can't be read, so it is in use rather
-    /// than data: every flag but `--continue` refuses it, `--force` included,
-    /// beside a refused store too. Once it is closed, it is data again.
+    /// A WAL another process holds is refused as in use.
     #[test]
     fn a_wal_another_process_holds_is_in_use() {
         let temp = tempfile::tempdir().unwrap();
@@ -4937,41 +4665,22 @@ mod tests {
 
         let held = open_wal_store::<dolos_cardano::CardanoDelta>(&config).unwrap();
 
-        for policy in every_policy() {
-            let inspected = inspect_existing_data(&config, policy);
+        let message = inspect_storage(&config).unwrap_err().to_string();
+        assert!(message.contains("in use by another process"), "{message}");
 
-            if policy.r#continue {
-                assert_eq!(inspected.unwrap(), Existing::Proceed, "{policy:?}");
-            } else {
-                let message = inspected.unwrap_err().to_string();
-                assert!(message.contains("in use by another process"), "{message}");
-            }
+        for resume in [false, true] {
+            let message = inspect_for_replay(&config, resume).unwrap_err().to_string();
+            assert!(message.contains("in use by another process"), "{message}");
         }
 
-        written_archive(&config, None);
-
-        let message = inspect_existing_data(&config, force())
-            .unwrap_err()
-            .to_string();
-        assert!(message.contains("no compatibility identity"), "{message}");
-        assert!(
-            message.contains("a WAL another process holds open"),
-            "{message}"
-        );
-
         drop(held);
-
-        assert_eq!(
-            inspect_existing_data(&config, force()).unwrap(),
-            Existing::Clear
-        );
+        assert_eq!(inspect_storage(&config).unwrap().wal, WalState::Populated);
     }
 
-    /// A WAL that fails to read, one left unclean by a process killed while
-    /// it held it or one that is no store at all, counts as data: outside
-    /// the root, `--force` names it rather than leave it behind.
+    /// A WAL left unclean by a killed writer reports `WalState::Unclean`, while
+    /// a non-redb file reports `WalState::Unreadable`.
     #[test]
-    fn force_names_an_unreadable_wal_outside_the_root() {
+    fn inspecting_storage_distinguishes_unclean_and_unreadable_wals() {
         let temp = tempfile::tempdir().unwrap();
         let elsewhere = temp.path().join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -4982,39 +4691,103 @@ mod tests {
             config
         };
 
-        std::fs::write(elsewhere.join("garbage"), b"not a store").unwrap();
+        let garbage = elsewhere.join("garbage");
+        std::fs::write(&garbage, b"not a store").unwrap();
+        let state = inspect_storage(&with_wal(garbage.clone())).unwrap();
+        assert!(matches!(state.wal, WalState::Unreadable(_)), "{state:?}");
+        assert!(state.held.contains(&garbage));
 
-        #[allow(unused_mut)]
-        let mut names = vec!["garbage"];
+        let zero = elsewhere.join("zero");
+        std::fs::write(&zero, b"").unwrap();
+        let state = inspect_storage(&with_wal(zero.clone())).unwrap();
+        assert_eq!(state.wal, WalState::Empty);
+        assert!(state.held.is_empty(), "{state:?}");
 
-        // Windows locks a WAL redb holds against the copy that leaves it
-        // unclean.
+        let dir_wal = elsewhere.join("dir-wal");
+        std::fs::create_dir_all(&dir_wal).unwrap();
+        let state = inspect_storage(&with_wal(dir_wal.clone())).unwrap();
+        assert!(matches!(state.wal, WalState::Unreadable(_)), "{state:?}");
+        assert!(state.held.contains(&dir_wal));
+
         #[cfg(unix)]
         {
             let held = with_wal(elsewhere.join("held"));
             let wal = open_wal_store::<dolos_cardano::CardanoDelta>(&held).unwrap();
             wal.reset_to(&ChainPoint::Origin).unwrap();
-            std::fs::copy(elsewhere.join("held"), elsewhere.join("unclean")).unwrap();
+            let unclean = elsewhere.join("unclean");
+            std::fs::copy(elsewhere.join("held"), &unclean).unwrap();
             wal.shutdown().unwrap();
 
-            names.push("unclean");
-        }
+            let state = inspect_storage(&with_wal(unclean.clone())).unwrap();
+            assert_eq!(state.wal, WalState::Unclean);
+            assert!(state.held.contains(&unclean));
 
-        for name in names {
-            let path = elsewhere.join(name);
-            assert!(dolos_redb3::wal::probe(&path).is_err(), "{name}");
+            // Unclean Origin-only WAL without cursor is resumable for replay
+            // (and leaves the file untouched when refusing without --continue).
+            let before = std::fs::read(&unclean).unwrap();
+            let cfg = with_wal(unclean.clone());
+            let err = inspect_for_replay(&cfg, false).unwrap_err().to_string();
+            assert!(err.contains("--continue"), "{err}");
+            assert_eq!(std::fs::read(&unclean).unwrap(), before);
+            inspect_for_replay(&cfg, true).unwrap();
+            assert_eq!(std::fs::read(&unclean).unwrap(), before);
 
-            let config = with_wal(path.clone());
+            // Unclean non-origin WAL without cursor is refused under --continue.
+            let held_specific = with_wal(elsewhere.join("held-specific"));
+            let wal = open_wal_store::<dolos_cardano::CardanoDelta>(&held_specific).unwrap();
+            wal.reset_to(&ChainPoint::Specific(10, [1u8; 32].into()))
+                .unwrap();
+            let unclean_specific = elsewhere.join("unclean-specific");
+            std::fs::copy(elsewhere.join("held-specific"), &unclean_specific).unwrap();
+            wal.shutdown().unwrap();
 
-            let message = inspect_existing_data(&config, force())
+            let before = std::fs::read(&unclean_specific).unwrap();
+            let err = inspect_for_replay(&with_wal(unclean_specific.clone()), true)
                 .unwrap_err()
                 .to_string();
-            assert!(
-                message.contains(&format!("{}: data outside", path.display())),
-                "{message}"
-            );
+            assert!(err.contains("dolos data reset --yes"), "{err}");
+            assert_eq!(std::fs::read(&unclean_specific).unwrap(), before);
 
-            assert!(inspect_existing_data(&config, ExistingDataPolicy::default()).is_err());
+            // Unclean initialized empty WAL resumes only when state holds no
+            // cursorless rows, and always leaves the WAL file untouched.
+            let held_empty = with_wal(elsewhere.join("held-empty"));
+            let wal = open_wal_store::<dolos_cardano::CardanoDelta>(&held_empty).unwrap();
+            let unclean_empty = elsewhere.join("unclean-empty");
+            std::fs::copy(elsewhere.join("held-empty"), &unclean_empty).unwrap();
+            wal.shutdown().unwrap();
+
+            let before = std::fs::read(&unclean_empty).unwrap();
+            let mut empty_state = config_over(&temp.path().join("unclean-empty-state"));
+            empty_state.sync.wal_path = Some(unclean_empty.clone());
+            open_state_store(&empty_state).unwrap().shutdown().unwrap();
+            for cfg in [with_wal(unclean_empty.clone()), empty_state] {
+                assert_eq!(inspect_storage(&cfg).unwrap().wal, WalState::Unclean);
+                let err = inspect_for_replay(&cfg, false).unwrap_err().to_string();
+                assert!(err.contains("--continue"), "{err}");
+                assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+                inspect_for_replay(&cfg, true).unwrap();
+                assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+            }
+
+            let mut foreign_state = config_over(&temp.path().join("unclean-empty-foreign"));
+            foreign_state.sync.wal_path = Some(unclean_empty.clone());
+            written_state_without_cursor(&foreign_state);
+            assert_eq!(
+                inspect_storage(&foreign_state).unwrap().wal,
+                WalState::Unclean
+            );
+            let err = inspect_for_replay(&foreign_state, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("dolos data reset --yes"), "{err}");
+            assert!(!err.contains("--continue"), "{err}");
+            assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
+            let err = inspect_for_replay(&foreign_state, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no committed state cursor"), "{err}");
+            assert!(err.contains("dolos data reset --yes"), "{err}");
+            assert_eq!(std::fs::read(&unclean_empty).unwrap(), before);
         }
     }
 
@@ -5152,274 +4925,40 @@ mod tests {
         assert!(readable.unwrap());
     }
 
-    /// Beside a refused store, a directory outside the root that holds no
-    /// data doesn't stop `--force`: an empty one, a mount point's, or one
-    /// holding an empty store this release opens.
+    /// A state that opens but whose rows fail to read counts as data without a
+    /// node.
     #[test]
-    fn force_passes_over_outside_directories_without_data() {
-        for (edit, outside) in outside_layouts() {
-            for fill in ["empty", "mount point", "empty store"] {
-                let temp = tempfile::tempdir().unwrap();
-                let mut config = config_over(&temp.path().join("data"));
-                edit(&mut config, &temp.path().join("elsewhere"));
-
-                let outside = outside(&config).unwrap();
-                let state_outside = config.storage.state_path() == Some(outside.clone());
-                std::fs::create_dir_all(&outside).unwrap();
-
-                match fill {
-                    "mount point" => std::fs::create_dir(outside.join("lost+found")).unwrap(),
-                    "empty store" if state_outside => {
-                        open_state_store(&config).unwrap().shutdown().unwrap()
-                    }
-                    "empty store" => open_archive_store(&config).unwrap().shutdown().unwrap(),
-                    _ => {}
-                }
-
-                if state_outside {
-                    written_archive(&config, None);
-                } else {
-                    written_state(&config, None);
-                }
-
-                assert_eq!(
-                    inspect_existing_data(&config, force()).unwrap(),
-                    Existing::Clear,
-                    "{fill} {}",
-                    outside.display()
-                );
-            }
-        }
-    }
-
-    /// Block segments outside the root are named on their own, without the
-    /// index that located them: at a `blocks_path` whose archive directory is
-    /// gone, or in an archive directory holding no index. So a new archive
-    /// isn't appended to an old one's segments.
-    #[test]
-    fn force_names_segments_outside_the_root_without_their_index() {
-        let layouts: [Edit; 2] = [
-            |config, segments| config.storage.archive.blocks_path = Some(segments.into()),
-            |config, segments| config.storage.archive.path = Some(segments.into()),
-        ];
-
-        for edit in layouts {
-            let temp = tempfile::tempdir().unwrap();
-            let mut config = config_over(&temp.path().join("data"));
-            let segments = temp.path().join("segments");
-            edit(&mut config, &segments);
-
-            written_state(&config, None);
-            written_segment(&segments);
-            assert!(!config.storage.path.join("archive").exists());
-            assert!(!segments.join("index").exists());
-
-            let message = match inspect_existing_data(&config, force()) {
-                Err(Error::Message(message)) => message,
-                other => panic!("not refused naming the segments: {other:?}"),
-            };
-
-            assert!(
-                message.contains(&format!("{}: data outside", segments.display())),
-                "{message}"
-            );
-
-            std::fs::remove_file(segments.join("000000.segment")).unwrap();
-
-            assert_eq!(
-                inspect_existing_data(&config, force()).unwrap(),
-                Existing::Clear
-            );
-        }
-    }
-
-    /// Every directory outside the root holding data is named in the one
-    /// message, so removing the first named doesn't let `--force` clear over
-    /// the rest.
-    #[test]
-    fn force_names_every_outside_directory_holding_data_at_once() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut config = config_over(&temp.path().join("data"));
-        let archive = temp.path().join("archive");
-        let segments = temp.path().join("segments");
-        config.storage.archive.path = Some(archive.clone());
-        config.storage.archive.blocks_path = Some(segments.clone());
-
-        written_state(&config, current().as_deref());
-        written_archive(&config, None);
-        written_segment(&segments);
-
-        let message = match inspect_existing_data(&config, force()) {
-            Err(Error::Message(message)) => message,
-            other => panic!("not refused naming the outside directories: {other:?}"),
-        };
-
-        for outside in [&archive, &segments] {
-            assert!(
-                message.contains(&format!("{}: data outside", outside.display())),
-                "{message}"
-            );
-        }
-    }
-
-    /// What can't be read counts as data, so beside a refused store `--force`
-    /// names a directory outside the root it can't look into: an archive that
-    /// fails to open, as one in use does, a store whose rows fail to read, or
-    /// a `blocks_path` it can't list.
-    #[test]
-    fn force_names_outside_data_it_cannot_read() {
-        let temp = tempfile::tempdir().unwrap();
-        let elsewhere = temp.path();
-
-        // An archive held open, as a running node holds it, beside a refused
-        // state.
-        let mut held = config_over(&elsewhere.join("held/data"));
-        held.storage.archive.path = Some(elsewhere.join("held/archive"));
-        written_state(&held, None);
-        let _running = open_archive_store(&held).unwrap();
-
-        let mut unreadable_archive = config_over(&elsewhere.join("archive/data"));
-        unreadable_archive.storage.archive.path = Some(elsewhere.join("archive/archive"));
-        written_state(&unreadable_archive, None);
-        written_unreadable_archive(&unreadable_archive);
-        assert!(open_archive_index(&unreadable_archive, Access::Mutate)
-            .unwrap()
-            .holds_data()
-            .is_err());
-
-        let mut unreadable_state = config_over(&elsewhere.join("state/data"));
-        unreadable_state.storage.state.path = Some(elsewhere.join("state/state"));
-        written_unreadable_state(&unreadable_state);
-        written_archive(&unreadable_state, None);
-
-        for (config, outside) in [
-            (&held, held.storage.archive_path()),
-            (
-                &unreadable_archive,
-                unreadable_archive.storage.archive_path(),
-            ),
-            (&unreadable_state, unreadable_state.storage.state_path()),
-        ] {
-            let outside = outside.unwrap();
-            assert!(!holds_segments(&outside), "{}", outside.display());
-
-            let message = match inspect_existing_data(config, force()) {
-                Err(Error::Message(message)) => message,
-                other => panic!("{} not named: {other:?}", outside.display()),
-            };
-
-            assert!(
-                message.contains(&format!("{}: data outside", outside.display())),
-                "{message}"
-            );
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut config = config_over(&elsewhere.join("unlisted/data"));
-            let segments = elsewhere.join("unlisted/segments");
-            config.storage.archive.blocks_path = Some(segments.clone());
-            written_state(&config, None);
-            written_segment(&segments);
-
-            let mode =
-                |mode| std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(mode));
-            mode(0o000).unwrap();
-
-            // Permissions don't bind a superuser, who lists it anyway.
-            if std::fs::read_dir(&segments).is_err() {
-                let inspected = inspect_existing_data(&config, force());
-                mode(0o755).unwrap();
-
-                let message = match inspected {
-                    Err(Error::Message(message)) => message,
-                    other => panic!("{} not named: {other:?}", segments.display()),
-                };
-
-                assert!(
-                    message.contains(&format!("{}: data outside", segments.display())),
-                    "{message}"
-                );
-            } else {
-                mode(0o755).unwrap();
-            }
-        }
-    }
-
-    /// A state that opens but whose rows fail to read counts as data, so the
-    /// flags decide about it as about any data without a node, and the
-    /// failure is left to the command that uses the state.
-    #[test]
-    fn a_state_whose_rows_fail_to_read_is_left_to_the_command() {
+    fn a_state_whose_rows_fail_to_read_counts_as_data_without_a_node() {
         let temp = tempfile::tempdir().unwrap();
         let config = config_over(&temp.path().join("data"));
         written_unreadable_state(&config);
         assert!(open_state_store(&config).unwrap().holds_data().is_err());
 
-        for policy in every_policy() {
-            let inspected = inspect_existing_data(&config, policy);
-
-            if policy.r#continue {
-                assert_eq!(inspected.unwrap(), Existing::Proceed, "{policy:?}");
-            } else if policy.skip_if_data {
-                let message = inspected.unwrap_err().to_string();
-                assert!(message.contains("no node"), "{message}");
-            } else if policy.force {
-                assert_eq!(inspected.unwrap(), Existing::Clear, "{policy:?}");
-            } else {
-                assert!(inspected.is_err(), "{policy:?}");
-            }
-        }
-
+        let state = inspect_storage(&config).unwrap();
+        assert!(state.cursor.is_none());
+        assert!(!state.held.is_empty());
         assert!(!has_existing_data(&config).unwrap());
+
+        assert!(inspect_for_replay(&config, false).is_err());
+        let message = inspect_for_replay(&config, true).unwrap_err().to_string();
+        assert!(message.contains("no node"), "{message}");
     }
 
-    /// A state whose cursor fails to read can't be told from a node, so it is
-    /// taken as one that fails to open: left to `--continue`, it stops every
-    /// other flag, and beside a refused archive `--force` names it for removal
-    /// by hand.
+    /// A state whose cursor fails to read stops inspection.
     #[test]
-    fn a_state_whose_cursor_fails_to_read_is_left_to_a_resumed_run() {
+    fn a_state_whose_cursor_fails_to_read_stops_inspection() {
         let temp = tempfile::tempdir().unwrap();
         let config = config_over(&temp.path().join("data"));
         written_state_with_unreadable_cursor(&config);
-        let error: Error = open_state_store(&config)
-            .unwrap()
-            .read_cursor()
-            .unwrap_err()
-            .into();
 
-        for policy in every_policy() {
-            let inspected = inspect_existing_data(&config, policy);
-
-            if policy.r#continue {
-                assert_eq!(inspected.unwrap(), Existing::Proceed, "{policy:?}");
-            } else {
-                assert!(inspected.is_err(), "{policy:?}");
-            }
-        }
-
+        assert!(inspect_storage(&config).is_err());
+        assert!(inspect_for_replay(&config, false).is_err());
+        assert!(inspect_for_replay(&config, true).is_err());
         assert!(has_existing_data(&config).is_err());
-
-        written_archive(&config, None);
-
-        let message = match inspect_existing_data(&config, force()) {
-            Err(Error::Message(message)) => message,
-            other => panic!("the state not named: {other:?}"),
-        };
-
-        assert!(message.contains("the archive store"), "{message}");
-        assert_eq!(
-            message,
-            would_leave(&config, &[unreadable_state_line(&config, error)])
-        );
     }
 
-    /// With history off the archive plays no part: a leftover one, refused
-    /// or outside the root, or segments at a `blocks_path` outside it, change
-    /// no decision about a node or a refused state.
+    /// With history off the archive plays no part: a leftover refused archive
+    /// changes no decision about a node.
     #[test]
     fn inspecting_storage_without_history_passes_over_the_archive() {
         let temp = tempfile::tempdir().unwrap();
@@ -5428,46 +4967,17 @@ mod tests {
         written_state(&config, current().as_deref());
         written_archive(&config, None);
 
-        for policy in every_policy() {
-            let inspected = inspect_existing_data(&config, policy);
-
-            if policy.r#continue {
-                assert_eq!(inspected.unwrap(), Existing::Proceed, "{policy:?}");
-            } else if policy.skip_if_data {
-                assert_eq!(inspected.unwrap(), Existing::Skip, "{policy:?}");
-            } else if policy.force {
-                assert_eq!(inspected.unwrap(), Existing::Clear, "{policy:?}");
-            } else {
-                assert!(matches!(inspected, Err(Error::Message(_))), "{policy:?}");
-            }
-        }
-
+        let state = inspect_storage(&config).unwrap();
+        assert!(state.cursor.is_some());
         assert!(has_existing_data(&config).unwrap());
-
-        let temp = tempfile::tempdir().unwrap();
-        let mut config = config_over(&temp.path().join("data"));
-        config.history = HistoryConfig::none();
-        config.storage.archive.path = Some(temp.path().join("archive"));
-        config.storage.archive.blocks_path = Some(temp.path().join("segments"));
-        written_state(&config, None);
-        written_archive(&config, None);
-        written_segment(&temp.path().join("segments"));
-
-        assert_eq!(
-            inspect_existing_data(&config, force()).unwrap(),
-            Existing::Clear
-        );
+        assert!(inspect_for_replay(&config, true).is_ok());
+        assert!(inspect_for_replay(&config, false).is_err());
     }
 
-    /// A state that fails to open for a reason other than its identity — an
-    /// interrupted unpack, or a store a running node holds — is left to a
-    /// resumed run, as before bootstrap read identities, and stops every
-    /// other flag, `--force` included. Beside a refused archive, `--force`
-    /// with another flag is told it clears only on its own, and `--force` on
-    /// its own names the state for removal by hand, with any data outside the
-    /// root, then clears once they are gone.
+    /// A state that fails to open for a reason other than its identity stops
+    /// inspection.
     #[test]
-    fn a_state_that_fails_to_open_is_left_to_a_resumed_run() {
+    fn a_state_that_fails_to_open_stops_inspection() {
         let temp = tempfile::tempdir().unwrap();
         let config = config_over(&temp.path().join("data"));
         std::fs::create_dir_all(&config.storage.path).unwrap();
@@ -5480,68 +4990,15 @@ mod tests {
 
         for config in [&config, &held] {
             assert!(open_state_store(config).is_err());
-
-            for policy in every_policy() {
-                let inspected = inspect_existing_data(config, policy);
-
-                if policy.r#continue {
-                    assert_eq!(inspected.unwrap(), Existing::Proceed, "{policy:?}");
-                } else {
-                    assert!(inspected.is_err(), "{policy:?}");
-                }
-            }
+            assert!(inspect_storage(config).is_err());
+            assert!(inspect_for_replay(config, false).is_err());
+            assert!(inspect_for_replay(config, true).is_err());
         }
-
-        let mut config = config;
-        let segments = elsewhere.path().join("segments");
-        config.storage.archive.blocks_path = Some(segments.clone());
-        written_archive(&config, None);
-        written_segment(&segments);
-
-        let state = config.storage.state_path().unwrap();
-        let expected = would_leave(
-            &config,
-            &[
-                unreadable_state_line(&config, open_state_store(&config).err().unwrap()),
-                format!(
-                    "  {}: data outside {}, the storage root `--force` clears",
-                    segments.display(),
-                    config.storage.path.display()
-                ),
-            ],
-        );
-
-        for policy in every_policy() {
-            let message = match inspect_existing_data(&config, policy) {
-                Err(Error::Message(message)) => message,
-                inspected => {
-                    assert!(!policy.force, "{policy:?}");
-                    assert!(refusal(inspected).is_some(), "{policy:?}");
-                    continue;
-                }
-            };
-
-            if policy.skip_if_data || policy.r#continue {
-                assert!(message.contains("only on its own"), "{message}");
-                assert!(!message.contains("fails to open"), "{message}");
-            } else {
-                assert!(message.contains("the archive store"), "{message}");
-                assert_eq!(message, expected);
-            }
-        }
-
-        std::fs::remove_file(&state).unwrap();
-        std::fs::remove_dir_all(&segments).unwrap();
-
-        assert_eq!(
-            inspect_existing_data(&config, force()).unwrap(),
-            Existing::Clear
-        );
     }
 
     /// The archive is opened for its identity alone: one that fails to open
-    /// for any other reason is the command's to report, as before bootstrap
-    /// looked at it, and doesn't stand in the way of `--force` or a skip.
+    /// for any other reason is left to the command that uses it and does not
+    /// prevent recognising a finished node.
     #[test]
     fn an_archive_that_fails_to_open_is_left_to_the_command() {
         let temp = tempfile::tempdir().unwrap();
@@ -5550,22 +5007,9 @@ mod tests {
         std::fs::write(config.storage.archive_path().unwrap(), b"not a store").unwrap();
         assert!(open_archive_store(&config).is_err());
 
-        let force = ExistingDataPolicy {
-            force: true,
-            ..Default::default()
-        };
-        let skip = ExistingDataPolicy {
-            skip_if_data: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            inspect_existing_data(&config, force).unwrap(),
-            Existing::Clear
-        );
-        assert_eq!(
-            inspect_existing_data(&config, skip).unwrap(),
-            Existing::Skip
-        );
+        let state = inspect_storage(&config).unwrap();
+        assert!(state.cursor.is_some());
+        assert!(inspect_for_replay(&config, true).is_ok());
     }
 
     /// Telling whether a path lies outside the storage root reads the working

@@ -24,9 +24,9 @@ const COMMANDS: [&[&str]; 3] = [
 
 /// The next steps a store refusal names.
 const REMEDIES: [&str; 3] = [
-    "dolos bootstrap stelae --force",
-    "dolos bootstrap immutabledb --source <db> --force",
     "dolos data reset --yes",
+    "dolos bootstrap",
+    "dolos bootstrap immutabledb --source <db>",
 ];
 
 /// How long a command may run before it counts as admitted: a refusal comes
@@ -120,7 +120,7 @@ fn a_refused_archive_beside_a_current_state_is_left_untouched() {
         format!(
             "compatibility = \"{}\"\n\n[chain]\nprotocol = \"cardano\"\nnetwork = \
              \"preview\"\n\n[upstream]\npeer_address = \"unused.example:3001\"\n\n[storage]\npath \
-             = \"data\"\n",
+             = \"data\"\n\n[bootstrap.stelae]\n",
             SUPPORTED_CONTRACTS[0]
         ),
     )
@@ -128,7 +128,7 @@ fn a_refused_archive_beside_a_current_state_is_left_untouched() {
 
     let before = files(&archive);
 
-    for args in [&["daemon"][..], &["serve"], &["bootstrap", "stelae"]] {
+    for args in [&["daemon"][..], &["serve"], &["bootstrap"]] {
         let stderr = refused(&node, args);
         assert_contains(
             &stderr,
@@ -200,9 +200,14 @@ fn store_refused(
                 args,
             ),
         }
+        let supported = SUPPORTED_CONTRACTS
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         assert_contains(
             &stderr,
-            &format!("opens stores that record `{}`", SUPPORTED_CONTRACTS[0]),
+            &format!("opens stores that record {supported}"),
             args,
         );
         for remedy in REMEDIES {

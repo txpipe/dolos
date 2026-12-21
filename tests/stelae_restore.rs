@@ -1,14 +1,13 @@
-//! `dolos bootstrap stelae --source file://…`, end to end against real on-disk
-//! stores.
+//! `dolos bootstrap` convergence over `[bootstrap.stelae]`, end to end against
+//! real on-disk stores and both `file://` and in-process `oci://` sources.
 //!
 //! The restore driver itself is covered by `cargo test -p dolos-snapshot`,
-//! which runs it against both live backend bindings. What only this test
-//! reaches is the operator's path: a `dolos.toml`, `open_data_stores`' backend
-//! enums standing in for the store traits — so `append_prehashed` and
-//! `apply_utxoset` are reached through the adapter dispatch rather than through
-//! a concrete backend — the binary's own source-scheme parsing, `--force`
-//! clearing the storage directory, and a node that has to come back from
-//! nothing but a directory the retained profile encoder wrote.
+//! which runs it against both live backend bindings. What only this suite
+//! reaches is the operator's binary path: `dolos.toml`, `open_state_store` /
+//! `open_archive_store` backend enums standing in for the store traits,
+//! declarative convergence from the stores' own state (restore, resume, skip,
+//! WAL seed, and foreign-data / missing-config refusals), and `dolos data
+//! reset --yes` as the sole destructive wipe.
 
 #[path = "../crates/snapshot/tests/fault_registry/mod.rs"]
 mod fault_registry;
@@ -16,7 +15,10 @@ mod node;
 #[path = "../crates/snapshot/tests/paired/mod.rs"]
 mod paired;
 
-use dolos_core::{ArchiveStore as _, StateStore as _, WalStore as _};
+use dolos_core::{
+    config::{BootstrapCacheConfig, BootstrapConfig, StelaeBootstrapConfig},
+    ArchiveStore as _, StateStore as _, WalStore as _,
+};
 use node::{assert_ok, Node};
 
 /// What a node holds, in the four numbers a restore has to reproduce.
@@ -96,22 +98,24 @@ fn wal_tip(node: &Node) -> Option<dolos_core::ChainPoint> {
 /// Done criterion 1 and 3, at the CLI.
 #[test]
 fn a_directory_snapshot_restores_the_node_that_encoded_it() {
-    let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
 
-    let before = Contents::read(&node);
+    let before = Contents::read(&origin);
     before.assert_populated();
 
-    let snapshot = node.root.path().join("snapshot");
-    node.write_snapshot(&snapshot);
+    let snapshot = origin.root.path().join("snapshot");
+    origin.write_snapshot(&snapshot);
 
-    let output = node.bootstrap_stelae(&format!("file://{}", snapshot.display()));
+    let restored = Node::new();
+    let output = restored.bootstrap_from(&format!("file://{}", snapshot.display()));
     let stdout = assert_ok(&output);
 
     // The name comes from the magic, the same on both sides of the roundtrip.
     assert!(stdout.contains("preview (2)"), "{stdout}");
     assert!(stdout.contains("restored:"), "{stdout}");
+    assert!(stdout.contains("bootstrap: restored snapshot"), "{stdout}");
 
     // Stderr is a pipe here, not a terminal, so progress comes as plain lines,
     // one report to a line.
@@ -129,16 +133,20 @@ fn a_directory_snapshot_restores_the_node_that_encoded_it() {
         "{stderr}"
     );
 
-    assert_eq!(Contents::read(&node), before);
+    assert_eq!(Contents::read(&restored), before);
 
     // The stores are the restoring binary's, whatever wrote the snapshot.
-    assert_eq!(identities(&node), [current_identity(), current_identity()]);
+    assert_eq!(
+        identities(&restored),
+        [current_identity(), current_identity()]
+    );
 }
 
-/// The remedy a refused store names: commands that open it refuse it, and a
-/// forced restore replaces it with stores recording this release's identity.
+/// The remedy a refused store names: commands that open it refuse it, and
+/// `dolos data reset --yes` followed by `dolos bootstrap` replaces it with
+/// stores recording this release's identity.
 #[test]
-fn a_forced_restore_replaces_a_store_this_release_refuses() {
+fn a_refused_store_is_replaced_after_data_reset() {
     use dolos_core::StateWriter as _;
 
     let node = Node::new();
@@ -149,6 +157,10 @@ fn a_forced_restore_replaces_a_store_this_release_refuses() {
 
     let snapshot = node.root.path().join("snapshot");
     node.write_snapshot(&snapshot);
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some(format!("file://{}", snapshot.display())),
+        ..Default::default()
+    });
 
     // A state store as a release that predates store identities left it.
     let state = node.config.storage.state_path().unwrap();
@@ -163,8 +175,7 @@ fn a_forced_restore_replaces_a_store_this_release_refuses() {
 
     for refused in [
         node.run(&["sync", "status"]),
-        node.bootstrap_headless(&["--skip-if-data"]),
-        node.bootstrap_headless(&[]),
+        node.bootstrap(),
         node.run(&["bootstrap", "immutabledb", "--source", "db", "--continue"]),
     ] {
         assert!(!refused.status.success());
@@ -175,155 +186,202 @@ fn a_forced_restore_replaces_a_store_this_release_refuses() {
             "{stderr}"
         );
         assert!(
-            reports(&refused.stderr, "dolos bootstrap stelae --force"),
+            reports(&refused.stderr, "dolos data reset --yes"),
             "{stderr}"
         );
+        assert!(reports(&refused.stderr, "dolos bootstrap"), "{stderr}");
     }
 
-    assert_ok(&node.bootstrap_stelae(&format!("file://{}", snapshot.display())));
+    assert_ok(&node.run(&["data", "reset", "--yes"]));
+    assert_ok(&node.bootstrap());
 
     assert_eq!(Contents::read(&node), before);
     assert_eq!(identities(&node), [current_identity(), current_identity()]);
 }
 
-/// The restore is a wipe followed by a rebuild, so a node whose storage
-/// directory is gone entirely comes back the same way.
+/// A node whose storage directory does not exist yet restores into it cleanly.
 #[test]
 fn a_snapshot_restores_into_a_directory_that_does_not_exist() {
-    let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
+    let before = Contents::read(&origin);
 
-    let before = Contents::read(&node);
+    let snapshot = origin.root.path().join("snapshot");
+    origin.write_snapshot(&snapshot);
 
-    let snapshot = node.root.path().join("snapshot");
-    node.write_snapshot(&snapshot);
+    let restored = Node::new();
+    assert!(!restored.config.storage.path.exists());
+    assert_ok(&restored.bootstrap_from(&format!("file://{}", snapshot.display())));
 
-    std::fs::remove_dir_all(&node.config.storage.path).unwrap();
-
-    assert_ok(&node.bootstrap_stelae(&format!("file://{}", snapshot.display())));
-
-    assert_eq!(Contents::read(&node), before);
+    assert_eq!(Contents::read(&restored), before);
 }
 
-/// A source the binary cannot use is refused at argument parsing, which is the
-/// only place it can be refused without consequences: `--force` clears the
-/// storage directory before a subcommand ever runs, so a source rejected any
-/// later would have cost the operator the node they still have.
-///
-/// Two schemes are usable now — `file://DIR` and `oci://HOST/PATH` — so the
-/// cases here are the ones neither reading admits: an unknown scheme, a bare
-/// path, and an `oci://` URL that is not a repository. The last group is the
-/// one worth having: a repository name is held to the distribution grammar
-/// *here*, so a typo costs a sentence from this command rather than an opaque
-/// error from someone else's server at the end of a restore.
+/// An unusable `bootstrap.stelae.source` or `bootstrap.stelae.point` in
+/// `dolos.toml` is refused at configuration load before any store is opened.
 #[test]
-fn an_unusable_source_is_refused_before_force_clears_anything() {
+fn an_unusable_source_or_point_in_config_is_refused_untouched() {
     let node = Node::new();
     node.sync();
+    let before = Contents::read(&node);
 
-    let cases = [
-        // Not a scheme this understands: the message names both that are.
-        ("https://example.invalid/snapshot", "file://DIR"),
-        ("/var/lib/dolos/snapshot", "file://DIR"),
-        // Well-formed scheme, unusable repository.
-        ("oci://ghcr.io", "no repository path"),
-        ("oci:///txpipe/dolos", "no registry host"),
-        // A tag is `--point`'s to name, not the URL's.
-        ("oci://ghcr.io/txpipe/dolos:v1", "names a tag or a digest"),
-        // Held to the distribution grammar, which is the check that saves an
-        // operator from an opaque error out of someone else's server hours
-        // later.
-        ("oci://ghcr.io/TxPipe/dolos", "not a valid OCI name"),
-        // And the one a hand-written splitter cannot make: `dolos` is not a
-        // host the grammar recognises, so this would silently address Docker
-        // Hub.
-        ("oci://dolos/mainnet", "docker.io"),
-    ];
+    for source in [
+        "https://example.invalid/snapshot",
+        "/var/lib/dolos/snapshot",
+        "oci://ghcr.io",
+        "oci:///txpipe/dolos",
+        "oci://ghcr.io/txpipe/dolos:v1",
+        "oci://ghcr.io/TxPipe/dolos",
+        "oci://dolos/mainnet",
+    ] {
+        node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+            source: Some(source.to_owned()),
+            ..Default::default()
+        });
 
-    for (source, expected) in cases {
-        let output = node.bootstrap_stelae(source);
+        let output = node.bootstrap();
         assert!(!output.status.success(), "{source}");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(expected), "{source}: {stderr}");
-
-        // The node it refused to overwrite is still the node it was.
-        Contents::read(&node).assert_populated();
+        assert!(
+            stderr.contains("bootstrap.stelae.source"),
+            "{source}: {stderr}"
+        );
+        assert_eq!(Contents::read(&node), before);
     }
-}
 
-/// A `--point` that names no tag is refused the same way, and for the same
-/// reason.
-///
-/// `latest` and `epoch-N` are what the profile renders; anything else would
-/// reach a registry as a tag nobody published, after `--force` had already
-/// taken the node away.
-#[test]
-fn an_unusable_point_is_refused_before_force_clears_anything() {
-    let node = Node::new();
-    node.sync();
+    for point in ["tip", "500", "epoch", "epoch-abc", "epoch--1"] {
+        node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+            source: Some("oci://ghcr.io/txpipe/dolos-snapshots/preview".to_owned()),
+            point: point.to_owned(),
+            ..Default::default()
+        });
 
-    for (point, expected) in [
-        // Nothing like either spelling: the message names both.
-        ("tip", "`latest` or `epoch-N`"),
-        ("500", "`latest` or `epoch-N`"),
-        // The right shape with the wrong number, which earns the sharper
-        // message: the operator meant an epoch and mistyped it.
-        ("epoch", "`latest` or `epoch-N`"),
-        ("epoch-abc", "does not name an epoch"),
-        ("epoch--1", "does not name an epoch"),
-    ] {
-        let output =
-            node.bootstrap_stelae_at("oci://ghcr.io/txpipe/dolos-snapshots/preview", point);
-
+        let output = node.bootstrap();
         assert!(!output.status.success(), "{point}");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(expected), "{point}: {stderr}");
-
-        Contents::read(&node).assert_populated();
+        assert!(
+            stderr.contains("bootstrap.stelae.point"),
+            "{point}: {stderr}"
+        );
+        assert_eq!(Contents::read(&node), before);
     }
 }
 
-/// A well-formed `oci://` source gets past the parse.
-///
-/// The other half of the two tests above, and the half that would catch a
-/// grammar so strict it refused everything: this URL is accepted, the command
-/// tries the registry, and what stops it is the registry not being there. That
-/// is refused before `--force` clears anything, as a `file://` directory that
-/// holds no snapshot is, so the node is left as it was.
+/// A well-formed `oci://` source gets past config validation and reaches the
+/// registry, failing there when nothing is listening.
 #[test]
 fn a_well_formed_repository_reaches_the_registry() {
     let node = Node::new();
-    node.sync();
-    let before = Contents::read(&node);
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some("oci://127.0.0.1:1/txpipe/dolos-snapshots/preview".to_owned()),
+        ..Default::default()
+    });
 
-    // A port nothing is listening on, on the loopback address, so the failure
-    // is a connection refused rather than a name lookup that could hang.
-    let output = node.bootstrap_stelae("oci://127.0.0.1:1/txpipe/dolos-snapshots/preview");
-
+    let output = node.bootstrap();
     assert_eq!(output.status.code(), Some(1));
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Not a parse error: the source was accepted and the check before the
-    // clear got as far as trying to use it.
     assert!(
-        reports(&output.stderr, "checking the snapshot at latest in"),
-        "the repository was refused before it was tried: {stderr}"
+        !stderr.contains("is not an OCI repository") && !stderr.contains("bootstrap.stelae.source"),
+        "a well-formed repository was refused before reaching the registry: {stderr}"
     );
+}
 
+/// A missing credentials file is refused before the registry is opened.
+#[test]
+fn a_missing_credentials_file_is_refused() {
+    let node = Node::new();
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some("oci://127.0.0.1:1/txpipe/dolos-snapshots/preview".to_owned()),
+        ..Default::default()
+    });
+
+    let missing = node.root.path().join("no-such-credentials.toml");
+    let output = node.run(&[
+        "bootstrap",
+        "--registry-credentials-file",
+        missing.to_str().unwrap(),
+    ]);
+
+    assert!(!output.status.success());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.contains("is not an OCI repository"),
-        "a well-formed repository was refused by the grammar: {stderr}"
+        stderr.contains("registry credentials"),
+        "expected the credentials to be refused, got: {stderr}"
     );
-
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
 // ---------------------------------------------------------------------------
-// A registry source, checked before `--force` clears the node
+// Missing `[bootstrap]` and no-`[bootstrap.stelae]` configurations
+// ---------------------------------------------------------------------------
+
+/// With no `[bootstrap]` section in `dolos.toml`, bare `dolos bootstrap`
+/// refuses (exit 1), names `dolos init`, and touches no stores.
+#[test]
+fn bootstrap_without_config_section_refuses_naming_init() {
+    let empty = Node::new();
+    let output = empty.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos init"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!empty.config.storage.path.exists());
+
+    let populated = Node::new();
+    populated.sync();
+    let before = Contents::read(&populated);
+    let output = populated.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos init"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(Contents::read(&populated), before);
+}
+
+/// With `[bootstrap]` present and no `[bootstrap.stelae]` (empty `[bootstrap]`
+/// or cache-only), bare `dolos bootstrap` touches no stores and exits 0 with a
+/// one-line summary.
+#[test]
+fn bootstrap_without_stelae_section_does_nothing_and_exits_zero() {
+    for bootstrap in [
+        BootstrapConfig::default(),
+        BootstrapConfig {
+            stelae: None,
+            cache: Some(BootstrapCacheConfig {
+                once: vec!["totals".to_owned()],
+                every_start: vec![],
+            }),
+        },
+    ] {
+        let empty = Node::new();
+        empty.set_bootstrap(Some(&bootstrap));
+
+        let stdout = assert_ok(&empty.bootstrap());
+        assert!(stdout.contains("bootstrap: nothing to do"), "{stdout}");
+        assert!(!empty.config.storage.path.exists());
+
+        let populated = Node::new();
+        populated.sync();
+        let before = Contents::read(&populated);
+        populated.set_bootstrap(Some(&bootstrap));
+
+        let stdout = assert_ok(&populated.bootstrap());
+        assert!(stdout.contains("bootstrap: nothing to do"), "{stdout}");
+        assert_eq!(Contents::read(&populated), before);
+        assert_eq!(wal_tip(&populated), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry source & declarative convergence
 // ---------------------------------------------------------------------------
 
 /// The network root the registry tests publish, `oci://HOST/net`.
@@ -385,9 +443,20 @@ impl Published {
         }
     }
 
-    /// `dolos bootstrap --force stelae` from this root at `point`, into `node`.
+    fn configure(&self, node: &Node, point: &str) {
+        node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+            source: Some(self.url.clone()),
+            point: point.to_owned(),
+            insecure: true,
+            ..Default::default()
+        });
+    }
+
+    /// Configure `node` for this root at `point` and run bare `dolos
+    /// bootstrap`.
     fn restore_into(&self, node: &Node, point: &str) -> std::process::Output {
-        forced_from(node, &self.url, point)
+        self.configure(node, point);
+        node.bootstrap()
     }
 }
 
@@ -402,86 +471,304 @@ fn url_of(registry: &fault_registry::FaultRegistry, name: &str) -> String {
     )
 }
 
-/// `dolos bootstrap --force stelae --insecure` from `url` at `point`.
-fn forced_from(node: &Node, url: &str, point: &str) -> std::process::Output {
-    node.run(&[
-        "bootstrap",
-        "--force",
-        "stelae",
-        "--source",
-        url,
-        "--insecure",
-        "--point",
-        point,
-    ])
+/// Configure `node` for `url` at `point` (plaintext HTTP) and run bare
+/// `dolos bootstrap`.
+fn restore_from(node: &Node, url: &str, point: &str) -> std::process::Output {
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some(url.to_owned()),
+        point: point.to_owned(),
+        insecure: true,
+        ..Default::default()
+    });
+    node.bootstrap()
 }
 
-/// A synced node to restore into, and what it holds.
-fn synced() -> (Node, Contents) {
-    let node = Node::new();
-    node.sync();
-
-    let before = Contents::read(&node);
-    before.assert_populated();
-
-    (node, before)
-}
-
-/// Assert that `output` failed reporting `text` from the check before the
-/// clear, and that `node` still holds `before`.
-fn refused_intact(output: &std::process::Output, text: &str, node: &Node, before: &Contents) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        reports(&output.stderr, text),
-        "expected {text:?} in: {stderr}"
-    );
-    assert!(reports(&output.stderr, "nothing was cleared"), "{stderr}");
-    assert_eq!(&Contents::read(node), before, "--force cleared the node");
-}
-
-/// The check passes a snapshot the registry holds whole, at `latest` and at
-/// its epoch tag, and the restore reproduces the node it came from.
+/// A registry restore of a whole snapshot reproduces the node at `latest` and
+/// at its epoch tag.
 #[test]
-fn a_forced_registry_restore_of_a_whole_snapshot_replaces_the_node() {
+fn a_registry_restore_of_a_whole_snapshot_reproduces_the_node() {
     let published = Published::new(1, "net/blocks");
 
     for point in ["latest".to_owned(), format!("epoch-{}", published.head)] {
-        let (node, _) = synced();
+        let node = Node::new();
 
-        assert_ok(&published.restore_into(&node, &point));
+        let stdout = assert_ok(&published.restore_into(&node, &point));
+        assert!(
+            stdout.contains(&format!(
+                "bootstrap: restored snapshot (epoch-{},",
+                published.head
+            )),
+            "{point}: {stdout}"
+        );
         assert_eq!(Contents::read(&node), published.contents, "{point}");
+        assert_eq!(wal_tip(&node), published.contents.cursor, "{point}");
     }
 }
 
-/// A forced restore reads the snapshot the check before the clear resolved, so
-/// it reads as many manifests as a restore into an empty node, which checks
-/// nothing and resolves its point once: the chain is walked once.
+/// Running bare `dolos bootstrap` again on a finished node skips the restore
+/// with zero registry requests and exits 0 with a summary.
 #[test]
-fn a_forced_registry_restore_walks_the_chain_once() {
-    let published = Published::new(2, "net/blocks");
-    let point = format!("epoch-{}", published.head);
-    let manifests_read = |node: &Node| {
-        let before = published.registry.manifest_gets();
-        assert_ok(&published.restore_into(node, &point));
-        published.registry.manifest_gets() - before
-    };
+fn a_finished_node_is_skipped_without_contacting_the_registry() {
+    let published = Published::new(1, "net/blocks");
+    let node = Node::new();
 
-    let once = manifests_read(&Node::new());
-
-    let (node, _) = synced();
-    assert_eq!(manifests_read(&node), once, "the chain was walked again");
+    let first = assert_ok(&published.restore_into(&node, "latest"));
+    assert!(first.contains("bootstrap: restored snapshot"), "{first}");
     assert_eq!(Contents::read(&node), published.contents);
+
+    let manifests_before = published.registry.manifest_gets();
+    let second = assert_ok(&node.bootstrap());
+    assert_eq!(
+        published.registry.manifest_gets(),
+        manifests_before,
+        "a finished node contacted the registry"
+    );
+    assert!(
+        second.contains("bootstrap: skipped restore (node at "),
+        "{second}"
+    );
+    assert_eq!(Contents::read(&node), published.contents);
+    assert_eq!(wal_tip(&node), published.contents.cursor);
 }
 
-/// A manifest read the check before the clear retries is announced to the
-/// operator once, as the restore's own retries are, and the forced restore
-/// still replaces the node.
+/// A finished node with an empty or absent WAL (as a kill after the restore
+/// completed and before WAL seeding leaves) skips the restore and seeds its
+/// WAL from the state cursor.
 #[test]
-fn a_retried_manifest_read_during_the_forced_check_is_announced() {
+fn a_finished_node_with_no_wal_skips_restore_and_seeds_wal() {
+    let published = Published::new(1, "net/blocks");
+    let node = Node::new();
+
+    assert_ok(&published.restore_into(&node, "latest"));
+
+    // Simulate a kill after restore finished and before WAL seeding.
+    let wal = node.config.wal_path().unwrap();
+    std::fs::remove_file(&wal).unwrap();
+    assert!(!wal.exists());
+
+    let manifests_before = published.registry.manifest_gets();
+    let stdout = assert_ok(&node.bootstrap());
+    assert_eq!(
+        published.registry.manifest_gets(),
+        manifests_before,
+        "seeding the WAL re-read the registry"
+    );
+    assert!(
+        stdout.contains("bootstrap: skipped restore, seeded WAL (node at "),
+        "{stdout}"
+    );
+    assert_eq!(wal_tip(&node), published.contents.cursor);
+    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+}
+
+/// A WAL-seeding failure is fatal both after a fresh restore and on a
+/// finished-node skip. Once the WAL path is fixed, the next `dolos bootstrap`
+/// skips the restore, seeds the WAL, and leaves a healthy node.
+#[test]
+fn wal_seed_failure_is_fatal_after_restore_and_on_skip_and_recovers_once_fixed() {
+    let published = Published::new(1, "net/blocks");
+    let node = Node::with_tables("[sync]\nwal_path = \"blocker/wal\"\n");
+    published.configure(&node, "latest");
+
+    // Put a regular file where the WAL's parent directory would be created so
+    // opening the WAL fails even when running as root.
+    std::fs::create_dir_all(&node.config.storage.path).unwrap();
+    let blocker = node.config.storage.path.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+
+    // 1. Fresh restore finishes state & archive, then WAL seed fails fatally.
+    let first = node.bootstrap();
+    assert_eq!(
+        first.status.code(),
+        Some(1),
+        "WAL seed failure after restore was not fatal\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr),
+    );
+    assert!(
+        reports(&first.stderr, "WAL"),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        recorded_layers(&node),
+        None,
+        "restore records were left behind"
+    );
+    assert!(!storage_file(&node, dolos_snapshot::restore::SOURCE_FILE).exists());
+
+    // 2. Re-running on the finished node skips the restore and fails fatally when
+    //    attempting to seed the WAL.
+    let manifests_before = published.registry.manifest_gets();
+    let second = node.bootstrap();
+    assert_eq!(
+        second.status.code(),
+        Some(1),
+        "WAL seed failure on finished-node skip was not fatal\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr),
+    );
+    assert_eq!(
+        published.registry.manifest_gets(),
+        manifests_before,
+        "finished-node skip contacted the registry"
+    );
+    assert!(
+        reports(&second.stderr, "WAL"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // 3. Removing the blocker lets the next `dolos bootstrap` skip the restore and
+    //    seed the WAL cleanly.
+    std::fs::remove_file(&blocker).unwrap();
+    let manifests_before = published.registry.manifest_gets();
+    let third = assert_ok(&node.bootstrap());
+    assert_eq!(published.registry.manifest_gets(), manifests_before);
+    assert!(
+        third.contains("bootstrap: skipped restore, seeded WAL (node at "),
+        "{third}"
+    );
+    assert_eq!(wal_tip(&node), published.contents.cursor);
+    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+}
+
+/// Foreign data — storage holding data that is neither a finished node (no
+/// state cursor) nor a resumable restore (no restore records) — is refused,
+/// naming `dolos data reset --yes`.
+#[test]
+fn bootstrap_refuses_foreign_data_naming_data_reset() {
+    use dolos_core::{EraCbor, StateWriter as _, TxHash, TxoRef, UtxoSetDelta, UtxoValue};
+
+    // 1. State holding UTxOs without a cursor.
+    let utxo_only = Node::new();
+    utxo_only.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some("file:///unused".to_owned()),
+        ..Default::default()
+    });
+    let state = dolos::storage::open_state_store(&utxo_only.config).unwrap();
+    let writer = state.start_writer().unwrap();
+    writer
+        .apply_utxoset(&UtxoSetDelta {
+            produced_utxo: [(
+                TxoRef(TxHash::from([1u8; 32]), 0),
+                std::sync::Arc::new(UtxoValue::new(EraCbor(0, vec![0x80]), None)),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    writer.commit().unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+
+    let output = utxo_only.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 2. Archive holding blocks with no state cursor.
+    let archive_only = Node::new();
+    archive_only.sync();
+    archive_only.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some("file:///unused".to_owned()),
+        ..Default::default()
+    });
+    std::fs::remove_dir_all(archive_only.config.storage.state_path().unwrap()).unwrap();
+    let wal_path = archive_only.config.wal_path().unwrap();
+    if wal_path.exists() {
+        std::fs::remove_file(&wal_path).unwrap();
+    }
+
+    let output = archive_only.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // 3. WAL holding entries with no state cursor.
+    let wal_only = Node::new();
+    wal_only.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some("file:///unused".to_owned()),
+        ..Default::default()
+    });
+    let wal =
+        dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&wal_only.config).unwrap();
+    wal.reset_to(&dolos_core::ChainPoint::Specific(1, [7; 32].into()))
+        .unwrap();
+    drop(wal);
+
+    let output = wal_only.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// An empty zero-byte WAL file (left by a crash while creating the WAL) counts
+/// as empty storage rather than foreign data: bare `dolos bootstrap` restores
+/// over it on an empty node and seeds it on a finished node, while a non-empty
+/// unreadable file at the WAL path is still refused.
+#[test]
+fn bootstrap_restores_over_an_empty_zero_byte_wal() {
+    let published = Published::new(1, "net/blocks");
+
+    // 1. Empty node with only a zero-byte WAL restores cleanly.
+    let node = Node::new();
+    let wal = node.config.wal_path().unwrap();
+    std::fs::create_dir_all(wal.parent().unwrap()).unwrap();
+    std::fs::write(&wal, b"").unwrap();
+
+    let inspected = dolos::storage::inspect_storage(&node.config).unwrap();
+    assert_eq!(inspected.wal, dolos::storage::WalState::Empty);
+    assert!(inspected.held.is_empty(), "{inspected:?}");
+
+    let stdout = assert_ok(&published.restore_into(&node, "latest"));
+    assert!(stdout.contains("bootstrap: restored snapshot"), "{stdout}");
+    assert_eq!(Contents::read(&node), published.contents);
+    assert_eq!(wal_tip(&node), published.contents.cursor);
+    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+
+    // 2. Finished node whose WAL is a zero-byte file skips restore and seeds it.
+    std::fs::write(&wal, b"").unwrap();
+    let manifests_before = published.registry.manifest_gets();
+    let stdout = assert_ok(&node.bootstrap());
+    assert_eq!(published.registry.manifest_gets(), manifests_before);
+    assert!(
+        stdout.contains("bootstrap: skipped restore, seeded WAL (node at "),
+        "{stdout}"
+    );
+    assert_eq!(wal_tip(&node), published.contents.cursor);
+
+    // 3. Non-empty garbage at the WAL path on an empty node is still refused.
+    let garbage = Node::new();
+    let garbage_wal = garbage.config.wal_path().unwrap();
+    std::fs::create_dir_all(garbage_wal.parent().unwrap()).unwrap();
+    std::fs::write(&garbage_wal, b"not a wal").unwrap();
+
+    let output = published.restore_into(&garbage, "latest");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A manifest read retried during a registry restore is announced to the
+/// operator, and the restore completes whole.
+#[test]
+fn a_retried_manifest_read_is_announced() {
     let published = Published::new(2, "net/blocks");
-    let (node, _) = synced();
+    let node = Node::new();
 
     published.registry.fail_next_manifest(1);
 
@@ -493,77 +780,82 @@ fn a_retried_manifest_read_during_the_forced_check_is_announced() {
     let retry = "progress: retry 1 (";
 
     assert_eq!(stderr.matches(retry).count(), 1, "{stderr}");
-    assert!(
-        stderr.find(retry) < stderr.find("progress: restoring "),
-        "the retry was not the check's: {stderr}"
-    );
     assert_eq!(Contents::read(&node), published.contents);
 }
 
-/// A repository the registry does not hold is refused with the node intact.
+/// A repository the registry does not hold is refused.
 #[test]
-fn a_forced_restore_from_an_absent_repository_is_refused_intact() {
+fn a_restore_from_an_absent_repository_is_refused() {
     let published = Published::new(1, "net/blocks");
-    let (node, before) = synced();
-
     let url = url_of(&published.registry, "nonexistent");
 
     for point in ["latest", "epoch-1"] {
-        refused_intact(
-            &forced_from(&node, &url, point),
-            "nonexistent/dolos holds no snapshot: it does not exist, or nothing has been \
-             published to it",
-            &node,
-            &before,
+        let node = Node::new();
+        let output = restore_from(&node, &url, point);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            reports(
+                &output.stderr,
+                "nonexistent/dolos holds no snapshot: it does not exist, or nothing has been \
+                 published to it",
+            ),
+            "{point}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
 
-/// An epoch the repository holds no snapshot at is refused with the node
-/// intact, naming the latest it holds.
+/// An epoch the repository holds no snapshot at is refused, naming the latest
+/// it holds.
 #[test]
-fn a_forced_restore_at_an_absent_epoch_is_refused_intact() {
+fn a_restore_at_an_absent_epoch_is_refused() {
     let published = Published::new(1, "net/blocks");
-    let (node, before) = synced();
+    let node = Node::new();
 
-    refused_intact(
-        &published.restore_into(&node, "epoch-99999"),
-        &format!(
-            "holds no snapshot at epoch-99999; the latest it holds is epoch-{}",
-            published.head
+    let output = published.restore_into(&node, "epoch-99999");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(
+            &output.stderr,
+            &format!(
+                "holds no snapshot at epoch-99999; the latest it holds is epoch-{}",
+                published.head
+            )
         ),
-        &node,
-        &before,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
-/// A head whose tip the registry no longer holds is refused with the node
-/// intact, at its epoch tag and at `latest`, which names the same sequence.
+/// A head whose tip the registry no longer holds is refused, at its epoch tag
+/// and at `latest`.
 #[test]
-fn a_forced_restore_whose_tip_is_gone_is_refused_intact() {
+fn a_restore_whose_tip_is_gone_is_refused() {
     let published = Published::new(1, "net/blocks");
     let tip = format!("epoch-{}.tip", published.head);
     published.registry.untag("net/dolos", &tip);
 
-    let (node, before) = synced();
-
     for point in ["latest".to_owned(), format!("epoch-{}", published.head)] {
-        refused_intact(
-            &published.restore_into(&node, &point),
-            &format!(
-                "the tip of the snapshot at epoch-{} is gone",
-                published.head
+        let node = Node::new();
+        let output = published.restore_into(&node, &point);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            reports(
+                &output.stderr,
+                &format!(
+                    "the tip of the snapshot at epoch-{} is gone",
+                    published.head
+                )
             ),
-            &node,
-            &before,
+            "{point}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
 
-/// A head whose predecessor the registry no longer holds is refused with the
-/// node intact: the head and its tip are whole, so only its chain refuses it.
+/// A head whose predecessor the registry no longer holds is refused.
 #[test]
-fn a_forced_restore_whose_chain_is_broken_is_refused_intact() {
+fn a_restore_whose_chain_is_broken_is_refused() {
     let published = Published::new(2, "net/blocks");
     assert_eq!(published.head, 2);
 
@@ -571,71 +863,69 @@ fn a_forced_restore_whose_chain_is_broken_is_refused_intact() {
         published.registry.untag("net/dolos", tag);
     }
 
-    let (node, before) = synced();
-
-    refused_intact(
-        &published.restore_into(&node, "latest"),
-        "its chain is broken",
-        &node,
-        &before,
+    let node = Node::new();
+    let output = published.restore_into(&node, "latest");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(&output.stderr, "its chain is broken"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
-/// A root whose blocks repository lacks the blocks snapshot the Dolos
-/// snapshot reads is refused with the node intact.
+/// A root whose blocks repository lacks the blocks snapshot the Dolos snapshot
+/// reads is refused.
 #[test]
-fn a_forced_restore_whose_blocks_are_elsewhere_is_refused_intact() {
+fn a_restore_whose_blocks_are_elsewhere_is_refused() {
     let published = Published::new(1, "elsewhere/blocks");
-    let (node, before) = synced();
+    let node = Node::new();
 
-    refused_intact(
-        &published.restore_into(&node, "latest"),
-        &format!(
-            "the blocks repository {}/blocks holds no snapshot at epoch-{}",
-            published.url, published.head
+    let output = published.restore_into(&node, "latest");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        reports(
+            &output.stderr,
+            &format!(
+                "the blocks repository {}/blocks holds no snapshot at epoch-{}",
+                published.url, published.head
+            )
         ),
-        &node,
-        &before,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
-/// A directory that is not a network root is a clean refusal, not a
-/// half-restore: it is refused before `--force` clears anything, so the node
-/// it was to replace is left as it was.
+/// A directory that is not a network root is a clean refusal before any store
+/// directory is created.
 #[test]
 fn a_source_that_is_not_a_network_root_is_refused() {
     let node = Node::new();
-    node.sync();
-    let before = Contents::read(&node);
-    assert!(before.cursor.is_some());
-
     let empty = node.root.path().join("not-a-root");
     std::fs::create_dir_all(&empty).unwrap();
 
-    let output = node.bootstrap_stelae(&format!("file://{}", empty.display()));
+    let output = node.bootstrap_from(&format!("file://{}", empty.display()));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         reports(&output.stderr, "holds no `dolos` directory"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
-/// A root whose `blocks` directory is missing is refused,
-/// naming it, before `--force` clears anything.
+/// A root whose `blocks` directory is missing is refused, naming it.
 #[test]
 fn a_root_without_its_blocks_directory_is_refused_naming_it() {
-    let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
-    let before = Contents::read(&node);
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
 
-    let root = node.root.path().join("root");
-    node.write_snapshot(&root);
+    let root = origin.root.path().join("root");
+    origin.write_snapshot(&root);
     std::fs::remove_dir_all(root.join("blocks")).unwrap();
 
-    let output = node.bootstrap_stelae(&format!("file://{}", root.display()));
+    let node = Node::new();
+    let output = node.bootstrap_from(&format!("file://{}", root.display()));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         reports(
@@ -645,7 +935,7 @@ fn a_root_without_its_blocks_directory_is_refused_naming_it() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
 /// Write `root` as a network root whose snapshot reads its closed epochs'
@@ -671,34 +961,34 @@ fn write_paired_root(node: &Node, root: &std::path::Path, with_blocks: bool) {
 /// repository restores them from there, at the CLI.
 #[test]
 fn a_paired_root_restores_its_blocks_from_its_blocks_repository() {
-    let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
-    let before = Contents::read(&node);
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
+    let before = Contents::read(&origin);
     before.assert_populated();
 
-    let root = node.root.path().join("root");
-    write_paired_root(&node, &root, true);
+    let root = origin.root.path().join("root");
+    write_paired_root(&origin, &root, true);
 
-    let output = node.bootstrap_stelae(&format!("file://{}", root.display()));
-    assert_ok(&output);
+    let restored = Node::new();
+    assert_ok(&restored.bootstrap_from(&format!("file://{}", root.display())));
 
-    assert_eq!(Contents::read(&node), before);
+    assert_eq!(Contents::read(&restored), before);
 }
 
 /// A root whose `blocks` layout lacks the blocks snapshot the Dolos snapshot
-/// reads is refused before `--force` clears anything.
+/// reads is refused.
 #[test]
-fn a_root_whose_blocks_lack_the_dolos_snapshots_blocks_is_refused_before_force_clears() {
+fn a_root_whose_blocks_lack_the_dolos_snapshots_blocks_is_refused() {
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
+
+    let root = origin.root.path().join("root");
+    write_paired_root(&origin, &root, false);
+
     let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
-    let before = Contents::read(&node);
-
-    let root = node.root.path().join("root");
-    write_paired_root(&node, &root, false);
-
-    let output = node.bootstrap_stelae(&format!("file://{}", root.display()));
+    let output = node.bootstrap_from(&format!("file://{}", root.display()));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         reports(
@@ -711,47 +1001,44 @@ fn a_root_whose_blocks_lack_the_dolos_snapshots_blocks_is_refused_before_force_c
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
 /// A `blocks` directory that is not an image layout is refused too.
 #[test]
 fn a_root_whose_blocks_directory_is_no_layout_is_refused() {
-    let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
-    let before = Contents::read(&node);
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
 
-    let root = node.root.path().join("root");
-    node.write_snapshot(&root);
+    let root = origin.root.path().join("root");
+    origin.write_snapshot(&root);
     std::fs::remove_dir_all(root.join("blocks")).unwrap();
     std::fs::create_dir_all(root.join("blocks")).unwrap();
 
-    let output = node.bootstrap_stelae(&format!("file://{}", root.display()));
+    let node = Node::new();
+    let output = node.bootstrap_from(&format!("file://{}", root.display()));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         reports(&output.stderr, "is not a blocks repository"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
 /// An image layout that holds no snapshot, as a refused publish leaves one, is
-/// refused the same way: before `--force` clears anything.
+/// refused.
 #[test]
 fn a_layout_with_no_snapshot_is_refused() {
     let node = Node::new();
-    node.sync();
-    let before = Contents::read(&node);
-    assert!(before.cursor.is_some());
 
     let layout = node.root.path().join("no-snapshot");
     for name in ["dolos", "blocks"] {
         dolos_snapshot::dir::SnapshotDir::create(layout.join(name)).unwrap();
     }
 
-    let output = node.bootstrap_stelae(&format!("file://{}", layout.display()));
+    let output = node.bootstrap_from(&format!("file://{}", layout.display()));
     assert_eq!(output.status.code(), Some(1));
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -760,13 +1047,11 @@ fn a_layout_with_no_snapshot_is_refused() {
         .filter(|word| *word != "│")
         .collect();
     assert!(said.join(" ").contains("holds no snapshot"), "{stderr}");
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
 /// A layout whose latest snapshot links to one it no longer holds, as a copy of
-/// a lineage cut short leaves one, is refused the same way. The head and its
-/// tip are whole, so only resolving the chain behind them refuses it before
-/// `--force` clears anything.
+/// a lineage cut short leaves one, is refused.
 #[test]
 fn a_layout_whose_chain_is_broken_is_refused() {
     use dolos_snapshot::{
@@ -774,15 +1059,15 @@ fn a_layout_whose_chain_is_broken_is_refused() {
         DolosProfile, SnapshotReader as _,
     };
 
-    let node = Node::new();
-    node.sync();
+    let origin = Node::new();
+    origin.sync();
 
     // Boundaries 1 and 2 into one layout, the second linked to the first.
-    let snapshot = node.root.path().join("snapshot");
-    node.stand_at_boundary();
-    node.write_snapshot(&snapshot);
-    node.stand_at_boundary_of(2);
-    node.write_snapshot(&snapshot);
+    let snapshot = origin.root.path().join("snapshot");
+    origin.stand_at_boundary();
+    origin.write_snapshot(&snapshot);
+    origin.stand_at_boundary_of(2);
+    origin.write_snapshot(&snapshot);
 
     let head = SnapshotDir::open(snapshot.join("dolos"))
         .unwrap()
@@ -819,173 +1104,49 @@ fn a_layout_whose_chain_is_broken_is_refused() {
         .to_string();
     assert!(broken.contains("chain is broken"), "{broken}");
 
-    let before = Contents::read(&node);
-    assert!(before.cursor.is_some());
-
-    let output = node.bootstrap_stelae(&format!("file://{}", snapshot.display()));
+    let node = Node::new();
+    let output = node.bootstrap_from(&format!("file://{}", snapshot.display()));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         reports(&output.stderr, "its chain is broken"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(Contents::read(&node), before);
+    assert!(!node.config.storage.path.exists());
 }
 
-/// `--force` must not clear the node before the command it is going to run is
-/// fully resolved.
-///
-/// With no subcommand, bootstrap prompts for the method and — for `stelae` —
-/// for the snapshot's location. Those prompts come after the flags are parsed,
-/// so a `--force` that clears first would destroy a working node on a typo, a
-/// cancel, or a machine with no terminal, and hand back nothing. The
-/// non-interactive half of this is covered above, where clap refuses a bad
-/// `--source`; this is the half clap cannot reach.
-///
-/// The refusal is asserted by its reason, not only by its exit code. `inquire`
-/// reads the console rather than stdin on Windows, so a run that got as far as
-/// the prompt would block there forever instead of failing — which it did, for
-/// six hours a job, until `Command::inquire` started checking for a terminal
-/// first. An exit code alone would not have told those two apart.
-#[test]
-fn force_does_not_clear_before_the_command_is_resolved() {
-    let node = Node::new();
-    node.sync();
-
-    let before = Contents::read(&node);
-    before.assert_populated();
-
-    let output = node.bootstrap_headless(&["--force"]);
-
-    assert!(
-        !output.status.success(),
-        "an unanswerable prompt should have failed the run"
-    );
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("no terminal to ask on"),
-        "expected a refusal to prompt, got: {stderr}"
-    );
-
-    assert_eq!(
-        Contents::read(&node),
-        before,
-        "--force cleared the node before it knew what it was going to run"
-    );
-}
-
-/// The credentials a repository restore reads with are resolved before
-/// `--force` clears anything.
-///
-/// The credentials file is read after the source is known, so a missing or
-/// malformed one could otherwise cost the node and then fail the run.
-#[test]
-fn force_does_not_clear_before_the_credentials_resolve() {
-    let node = Node::new();
-    node.sync();
-
-    let before = Contents::read(&node);
-    before.assert_populated();
-
-    let missing = node.root.path().join("no-such-credentials.toml");
-
-    let output = node.bootstrap_headless(&[
-        "--force",
-        "stelae",
-        "--source",
-        "oci://127.0.0.1:1/txpipe/dolos-snapshots/preview",
-        "--registry-credentials-file",
-        missing.to_str().unwrap(),
-    ]);
-
-    assert!(!output.status.success());
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("registry credentials"),
-        "expected the credentials to be refused, got: {stderr}"
-    );
-
-    assert_eq!(
-        Contents::read(&node),
-        before,
-        "--force cleared the node before its credentials resolved"
-    );
-}
-
-/// The verdicts that are not destructive still come before the prompt.
-///
-/// `--skip-if-data` on a populated node is a no-op, and existing data with no
-/// flag saying what to do about it is a refusal. Neither needs to know which
-/// bootstrap method the operator had in mind, so neither may ask — a script
-/// running `dolos bootstrap --skip-if-data` has no terminal to answer with.
-#[test]
-fn a_decision_that_needs_no_command_does_not_ask_for_one() {
-    let node = Node::new();
-    node.sync();
-
-    let before = Contents::read(&node);
-
-    let skipped = node.bootstrap_headless(&["--skip-if-data"]);
-    assert!(
-        skipped.status.success(),
-        "--skip-if-data should exit clean: {}",
-        String::from_utf8_lossy(&skipped.stderr)
-    );
-
-    let refused = node.bootstrap_headless(&[]);
-    assert!(!refused.status.success());
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("existing data detected"),
-        "{}",
-        String::from_utf8_lossy(&refused.stderr)
-    );
-
-    assert_eq!(Contents::read(&node), before);
-}
-
-/// The WAL is not in a snapshot, and does not need to be.
-///
-/// `dolos_snapshot::restore` carries no `WalStore` at all — deliberately,
-/// because `bootstrap::run` reseeds the WAL from the state cursor after a
-/// Stelae restore. So a restored node's WAL tip *is* its state cursor, which
-/// is what `find_intersect` needs in order to resume chain-sync from a relay.
-///
-/// Asserted as a property of the restored node rather than as a comparison
-/// against the node it came from, because the two are not the same claim here:
-/// this fixture is built by `ImportExt::import_blocks`, which skips WAL commits
-/// by design, so the original has no WAL tip at all and the restored one has a
-/// correct one. (The end-to-end test, whose original is a real synced daemon,
-/// does compare the two — and they match.)
+/// The WAL is not in a snapshot, and does not need to be: `dolos bootstrap`
+/// seeds the WAL from the state cursor after a restore.
 #[test]
 fn a_restored_node_has_a_wal_seeded_from_its_own_cursor() {
-    let node = Node::new();
-    node.sync();
-    node.stand_at_boundary();
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
 
     assert_eq!(
-        wal_tip(&node),
+        wal_tip(&origin),
         None,
         "the fixture gained a WAL; this test no longer shows what it claims to"
     );
 
-    let snapshot = node.root.path().join("snapshot");
-    node.write_snapshot(&snapshot);
-    assert_ok(&node.bootstrap_stelae(&format!("file://{}", snapshot.display())));
+    let snapshot = origin.root.path().join("snapshot");
+    origin.write_snapshot(&snapshot);
 
-    let restored = Contents::read(&node);
-    restored.assert_populated();
+    let restored = Node::new();
+    assert_ok(&restored.bootstrap_from(&format!("file://{}", snapshot.display())));
+
+    let contents = Contents::read(&restored);
+    contents.assert_populated();
 
     assert_eq!(
-        wal_tip(&node),
-        restored.cursor,
+        wal_tip(&restored),
+        contents.cursor,
         "the restored WAL does not stand where the restored cursor does"
     );
 }
 
 // ---------------------------------------------------------------------------
-// `--continue`
+// Convergent resume of interrupted restores
 // ---------------------------------------------------------------------------
 
 /// One digest over what a restore writes into a node: the cursor, every
@@ -1077,7 +1238,7 @@ impl Fixture {
         let url = format!("file://{}", snapshot.display());
 
         let control = Node::new();
-        assert_ok(&control.run(&["bootstrap", "stelae", "--source", &url]));
+        assert_ok(&control.bootstrap_from(&url));
 
         Self {
             control: digest(&control),
@@ -1085,6 +1246,13 @@ impl Fixture {
             snapshot,
             url,
         }
+    }
+
+    fn configure(&self, node: &Node) {
+        node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+            source: Some(self.url.clone()),
+            ..Default::default()
+        });
     }
 
     /// The snapshot's digest and sequence, and the epoch layers in the order
@@ -1147,8 +1315,7 @@ fn recorded_layers(node: &Node) -> Option<usize> {
 }
 
 /// The commands that would run on a node's stores: the node, a sync, a
-/// rollback, store housekeeping, a state rebuild, the cache, and a replay
-/// that is not `--force`d over them.
+/// rollback, store housekeeping, a state rebuild, the cache, and a replay.
 const RUNS_ON_STORES: &[&[&str]] = &[
     &["daemon"],
     &["serve"],
@@ -1179,13 +1346,6 @@ const RUNS_ON_STORES: &[&[&str]] = &[
         "immutable",
         "--continue",
     ],
-    &[
-        "bootstrap",
-        "--skip-if-data",
-        "immutabledb",
-        "--source",
-        "immutable",
-    ],
     #[cfg(feature = "mithril")]
     &["bootstrap", "mithril"],
     #[cfg(feature = "mithril")]
@@ -1205,7 +1365,7 @@ fn refuses_to_run_on_an_interrupted_restore(node: &Node) {
             reports(&output.stderr, "was interrupted"),
             "{args:?}: {stderr}"
         );
-        for named in ["dolos bootstrap stelae --continue", "--force"] {
+        for named in ["dolos bootstrap", "dolos data reset --yes"] {
             assert!(reports(&output.stderr, named), "{args:?}: {stderr}");
         }
     }
@@ -1241,6 +1401,8 @@ fn a_command_that_runs_on_the_stores_refuses_an_interrupted_restores_records() {
 /// layer the test chose, and the kill lands on a process that is mid-run.
 #[cfg(unix)]
 fn kill_at_layer(fixture: &Fixture, node: &Node, k: usize) {
+    fixture.configure(node);
+
     let (_, _, blobs) = fixture.layers();
     let blob = &blobs[k];
     let aside = blob.with_extension("aside");
@@ -1254,7 +1416,7 @@ fn kill_at_layer(fixture: &Fixture, node: &Node, k: usize) {
 
     let mut child = node
         .command()
-        .args(["bootstrap", "stelae", "--source", &fixture.url])
+        .arg("bootstrap")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -1289,13 +1451,15 @@ fn kill_at_layer(fixture: &Fixture, node: &Node, k: usize) {
     std::fs::rename(&aside, blob).unwrap();
 }
 
-/// Killed mid-run with a layer recorded, and `--continue` resumes it: the
-/// recorded snapshot read again, its recorded layers skipped, and the node an
-/// uninterrupted restore builds. Commands that would run on the partial
-/// stores refuse them first, without changing what the resume reads.
+/// Killed mid-run with a layer recorded, and bare `dolos bootstrap` resumes
+/// it: the recorded snapshot read again, its recorded layers skipped, WAL
+/// seeded, and the node an uninterrupted restore builds. Commands that would
+/// run on the partial stores refuse them first, without changing what the
+/// resume reads. Running `dolos bootstrap` a third time skips the finished
+/// node.
 #[cfg(unix)]
 #[test]
-fn a_killed_restore_resumes_with_continue() {
+fn a_killed_restore_resumes_through_bootstrap() {
     let fixture = Fixture::new();
     let (digest_of_snapshot, sequence, blobs) = fixture.layers();
     let k = blobs.len() / 2;
@@ -1307,16 +1471,10 @@ fn a_killed_restore_resumes_with_continue() {
     assert_eq!(recorded_layers(&node), Some(k));
     assert!(storage_file(&node, ".snapshot-restore-source.json").exists());
 
-    // Partial data is refused without the flag.
-    let refused = node.run(&["bootstrap", "stelae", "--source", &fixture.url]);
-    assert!(!refused.status.success());
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("--force"), "{stderr}");
-
     // Every command that would run on it refuses, and leaves it resumable.
     refuses_to_run_on_an_interrupted_restore(&node);
 
-    let output = node.run(&["bootstrap", "stelae", "--continue"]);
+    let output = node.bootstrap();
     let stdout = assert_ok(&output);
 
     assert!(
@@ -1327,81 +1485,95 @@ fn a_killed_restore_resumes_with_continue() {
         "{stdout}"
     );
     assert!(stdout.contains(&format!("({k} skipped)")), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "bootstrap: resumed snapshot restore (epoch-{sequence},"
+        )),
+        "{stdout}"
+    );
 
     assert_eq!(digest(&node), fixture.control);
     assert!(!storage_file(&node, ".snapshot-restore-source.json").exists());
     assert_eq!(recorded_layers(&node), None);
+    assert_eq!(wal_tip(&node), Contents::read(&node).cursor);
+
+    // Running `dolos bootstrap` again on the finished node skips cleanly.
+    let again = assert_ok(&node.bootstrap());
+    assert!(again.contains("bootstrap: skipped restore"), "{again}");
 }
 
-/// With nothing to resume, `--continue` on empty storage restores as a run
-/// without it does, and on populated storage refuses, naming `--force`.
+/// A restore killed after committing the state cursor and before deleting its
+/// restore records (so both the cursor and restore records are present, with no
+/// WAL) is resumed rather than misclassified as a finished skip: the records
+/// are cleaned up and the WAL is seeded.
 #[test]
-fn continue_with_nothing_to_resume_restores_into_empty_storage_only() {
+fn a_restore_killed_after_cursor_commit_resumes_and_cleans_up_records() {
     let fixture = Fixture::new();
+    let (digest_of_snapshot, sequence, _) = fixture.layers();
 
-    let empty = Node::new();
-    let stdout = assert_ok(&empty.run(&[
-        "bootstrap",
-        "stelae",
-        "--continue",
-        "--source",
-        &fixture.url,
-    ]));
+    let node = Node::new();
+    assert_ok(&node.bootstrap_from(&fixture.url));
 
-    assert!(!stdout.contains("resuming:"), "{stdout}");
-    assert!(stdout.contains("(0 skipped)"), "{stdout}");
-    assert_eq!(digest(&empty), fixture.control);
+    // Remove the WAL and plant the source record as a kill right after
+    // `set_cursor` leaves the directory.
+    let wal = node.config.wal_path().unwrap();
+    if wal.exists() {
+        std::fs::remove_file(&wal).unwrap();
+    }
+    let record = dolos_snapshot::restore::SourceRecord::new(
+        &fixture.url.parse().unwrap(),
+        sequence,
+        digest_of_snapshot.parse().unwrap(),
+    )
+    .unwrap();
+    record
+        .save(&dolos_snapshot::restore::source_path_in(
+            &node.config.storage.path,
+        ))
+        .unwrap();
 
-    // The restored node is data, and nothing is left to resume.
-    let output = empty.run(&[
-        "bootstrap",
-        "stelae",
-        "--continue",
-        "--source",
-        &fixture.url,
-    ]);
-    assert!(!output.status.success());
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(reports(&output.stderr, "nothing to resume"), "{stderr}");
-    assert!(stderr.contains("--force"), "{stderr}");
-
-    assert_eq!(digest(&empty), fixture.control);
+    let stdout = assert_ok(&node.bootstrap());
+    assert!(
+        stdout.contains("bootstrap: resumed snapshot restore"),
+        "{stdout}"
+    );
+    assert!(!storage_file(&node, dolos_snapshot::restore::SOURCE_FILE).exists());
+    assert_eq!(digest(&node), fixture.control);
+    assert_eq!(wal_tip(&node), Contents::read(&node).cursor);
 }
 
 /// A progress file with no source record, as an earlier release leaves, is
-/// refused, naming `--force`.
+/// refused, naming `dolos data reset --yes`.
 #[test]
-fn continue_refuses_progress_without_a_source_record() {
+fn bootstrap_refuses_progress_without_a_source_record() {
     let fixture = Fixture::new();
     let (digest_of_snapshot, _, _) = fixture.layers();
 
     let node = Node::new();
+    fixture.configure(&node);
     std::fs::create_dir_all(&node.config.storage.path).unwrap();
 
     dolos_snapshot::restore::RestoreProgress::new(digest_of_snapshot.parse().unwrap())
         .save(&storage_file(&node, dolos_snapshot::restore::PROGRESS_FILE))
         .unwrap();
 
-    let output = node.run(&[
-        "bootstrap",
-        "stelae",
-        "--continue",
-        "--source",
-        &fixture.url,
-    ]);
+    let output = node.bootstrap();
     assert!(!output.status.success());
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(reports(&output.stderr, "no source record"), "{stderr}");
-    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{stderr}"
+    );
 }
 
 /// The recorded snapshot gone from its directory, or another one under it, is
-/// refused, naming the recorded snapshot and `--force`.
+/// refused, naming the recorded snapshot and `dolos data reset --yes`. After
+/// `dolos data reset --yes`, `dolos bootstrap` starts over cleanly.
 #[cfg(unix)]
 #[test]
-fn continue_refuses_a_snapshot_no_longer_in_its_source() {
+fn bootstrap_refuses_a_snapshot_no_longer_in_its_source() {
     let fixture = Fixture::new();
     let (digest_of_snapshot, sequence, _) = fixture.layers();
 
@@ -1433,12 +1605,15 @@ fn continue_refuses_a_snapshot_no_longer_in_its_source() {
     other.write_snapshot(&fixture.snapshot);
 
     let refused = || {
-        let output = node.run(&["bootstrap", "stelae", "--continue"]);
+        let output = node.bootstrap();
         assert!(!output.status.success());
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(reports(&output.stderr, &expected), "{stderr}");
-        assert!(stderr.contains("--force"), "{stderr}");
+        assert!(
+            reports(&output.stderr, "dolos data reset --yes"),
+            "{stderr}"
+        );
 
         assert_eq!(recorded_layers(&node), Some(1));
     };
@@ -1449,18 +1624,19 @@ fn continue_refuses_a_snapshot_no_longer_in_its_source() {
     std::fs::remove_dir_all(&fixture.snapshot).unwrap();
     refused();
 
-    // `--force` starts over from what `--source` names.
+    // `dolos data reset --yes` starts over from what `[bootstrap.stelae]` names.
     std::fs::rename(&original, &fixture.snapshot).unwrap();
-    assert_ok(&node.run(&["bootstrap", "stelae", "--force", "--source", &fixture.url]));
+    assert_ok(&node.run(&["data", "reset", "--yes"]));
+    assert_ok(&node.bootstrap());
     assert_eq!(digest(&node), fixture.control);
 }
 
-/// With records, a `--source` or an `--point epoch-N` other than the
-/// recorded one is a usage error naming it; `--point latest` and the
-/// recorded epoch agree.
+/// With records, a `[bootstrap.stelae].source` or `point = "epoch-N"` other
+/// than the recorded one is refused, naming the recorded value and `dolos data
+/// reset --yes`; `point = "latest"` and the recorded epoch agree and resume.
 #[cfg(unix)]
 #[test]
-fn continue_refuses_another_source_or_point_than_the_record() {
+fn bootstrap_refuses_another_source_or_point_than_the_record() {
     let fixture = Fixture::new();
     let (_, sequence, _) = fixture.layers();
 
@@ -1468,46 +1644,44 @@ fn continue_refuses_another_source_or_point_than_the_record() {
     kill_at_layer(&fixture, &node, 1);
 
     let elsewhere = node.root.path().join("elsewhere");
-    let output = node.run(&[
-        "bootstrap",
-        "stelae",
-        "--continue",
-        "--source",
-        &format!("file://{}", elsewhere.display()),
-    ]);
-
-    assert_eq!(output.status.code(), Some(2));
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some(format!("file://{}", elsewhere.display())),
+        ..Default::default()
+    });
+    let output = node.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(reports(&output.stderr, &fixture.url), "{stderr}");
-    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{stderr}"
+    );
 
-    let output = node.run(&[
-        "bootstrap",
-        "stelae",
-        "--continue",
-        "--point",
-        &format!("epoch-{}", sequence + 7),
-    ]);
-
-    assert_eq!(output.status.code(), Some(2));
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some(fixture.url.clone()),
+        point: format!("epoch-{}", sequence + 7),
+        ..Default::default()
+    });
+    let output = node.bootstrap();
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         reports(&output.stderr, &format!("epoch-{sequence}")),
         "{stderr}"
     );
-    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{stderr}"
+    );
 
     assert_eq!(recorded_layers(&node), Some(1));
 
-    let stdout = assert_ok(&node.run(&[
-        "bootstrap",
-        "stelae",
-        "--continue",
-        "--source",
-        &fixture.url,
-        "--point",
-        &format!("epoch-{sequence}"),
-    ]));
+    node.set_bootstrap_stelae(&StelaeBootstrapConfig {
+        source: Some(fixture.url.clone()),
+        point: format!("epoch-{sequence}"),
+        ..Default::default()
+    });
+    let stdout = assert_ok(&node.bootstrap());
 
     assert!(stdout.contains("(1 skipped)"), "{stdout}");
     assert_eq!(digest(&node), fixture.control);
@@ -1530,20 +1704,24 @@ fn remove_the_stores(node: &Node) {
     }
 }
 
-/// `--continue` over `node` refused, naming `--force`, with a report holding
-/// `why` and the `k` recorded layers kept.
+/// Bare `dolos bootstrap` over `node` refused, naming `dolos data reset --yes`,
+/// with a report holding `why` and the `k` recorded layers kept.
 fn refuses_resume(node: &Node, k: usize, why: &str) {
-    let output = node.run(&["bootstrap", "stelae", "--continue"]);
+    let output = node.bootstrap();
     assert!(!output.status.success());
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(reports(&output.stderr, why), "{stderr}");
-    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(
+        reports(&output.stderr, "dolos data reset --yes"),
+        "{stderr}"
+    );
     assert_eq!(recorded_layers(node), Some(k));
 }
 
-/// `--continue` over `node` refused, naming `--force`, for its `k` recorded
-/// layers over an archive index holding no data, with the records kept.
+/// Bare `dolos bootstrap` over `node` refused, naming `dolos data reset --yes`,
+/// for its `k` recorded layers over an archive index holding no data, with the
+/// records kept.
 fn refuses_recorded_layers(node: &Node, k: usize) {
     refuses_resume(
         node,
@@ -1565,14 +1743,15 @@ fn segments_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     segments
 }
 
-/// Recorded layers over an archive that is gone are refused, naming
-/// `--force`, rather than skipped onto empty stores: its index alone, with
-/// the segments kept beside it, an empty archive directory, as a lost
+/// Recorded layers over an archive that is gone are refused, naming `dolos
+/// data reset --yes`, rather than skipped onto empty stores: its index alone,
+/// with the segments kept beside it, an empty archive directory, as a lost
 /// volume's mount point leaves, the archive directory itself, and every
-/// store. `--force` then starts over.
+/// store. `dolos data reset --yes` followed by `dolos bootstrap` then starts
+/// over.
 #[cfg(unix)]
 #[test]
-fn continue_refuses_recorded_layers_over_stores_that_are_gone() {
+fn bootstrap_refuses_recorded_layers_over_stores_that_are_gone() {
     let fixture = Fixture::new();
     let (_, _, blobs) = fixture.layers();
     let k = blobs.len() / 2;
@@ -1597,7 +1776,8 @@ fn continue_refuses_recorded_layers_over_stores_that_are_gone() {
     remove_the_stores(&node);
     refuses_recorded_layers(&node, k);
 
-    assert_ok(&node.run(&["bootstrap", "stelae", "--force", "--source", &fixture.url]));
+    assert_ok(&node.run(&["data", "reset", "--yes"]));
+    assert_ok(&node.bootstrap());
     assert_eq!(digest(&node), fixture.control);
 }
 
@@ -1608,7 +1788,7 @@ fn continue_refuses_recorded_layers_over_stores_that_are_gone() {
 /// default layout.
 #[cfg(unix)]
 #[test]
-fn continue_refuses_recorded_layers_over_segments_without_their_index() {
+fn bootstrap_refuses_recorded_layers_over_segments_without_their_index() {
     let fixture = Fixture::new();
     let (_, _, blobs) = fixture.layers();
     let k = blobs.len() / 2;
@@ -1648,10 +1828,11 @@ fn continue_refuses_recorded_layers_over_segments_without_their_index() {
 /// the recorded layers either. With a `blocks_path` outside the root whose
 /// segments are moved away, and with the default layout's newest segment
 /// removed, then cut short by a byte, the resume is refused, naming that
-/// segment and `--force`. With the segments back whole, it resumes.
+/// segment and `dolos data reset --yes`. With the segments back whole, it
+/// resumes.
 #[cfg(unix)]
 #[test]
-fn continue_refuses_recorded_layers_over_an_index_whose_segments_are_gone() {
+fn bootstrap_refuses_recorded_layers_over_an_index_whose_segments_are_gone() {
     let fixture = Fixture::new();
     let (_, _, blobs) = fixture.layers();
     let k = blobs.len() / 2;
@@ -1670,7 +1851,7 @@ fn continue_refuses_recorded_layers_over_an_index_whose_segments_are_gone() {
     };
 
     let resumes = |node: &Node| {
-        let stdout = assert_ok(&node.run(&["bootstrap", "stelae", "--continue"]));
+        let stdout = assert_ok(&node.bootstrap());
         assert!(stdout.contains(&format!("({k} skipped)")), "{stdout}");
         assert_eq!(digest(node), fixture.control);
     };
@@ -1725,7 +1906,7 @@ fn continue_refuses_recorded_layers_over_an_index_whose_segments_are_gone() {
 /// node is the one an uninterrupted restore builds.
 #[cfg(unix)]
 #[test]
-fn continue_resumes_a_node_whose_archive_is_in_memory() {
+fn bootstrap_resumes_a_node_whose_archive_is_in_memory() {
     let fixture = Fixture::new();
     let (_, _, blobs) = fixture.layers();
     let k = blobs.len() / 2;
@@ -1734,25 +1915,25 @@ fn continue_resumes_a_node_whose_archive_is_in_memory() {
     let tables = "[storage.archive]\ntype = \"ephemeral\"\n";
 
     let control = Node::with_tables(tables);
-    assert_ok(&control.run(&["bootstrap", "stelae", "--source", &fixture.url]));
+    assert_ok(&control.bootstrap_from(&fixture.url));
 
     let node = Node::with_tables(tables);
     kill_at_layer(&fixture, &node, k);
     assert_eq!(recorded_layers(&node), Some(k));
 
-    let stdout = assert_ok(&node.run(&["bootstrap", "stelae", "--continue"]));
+    let stdout = assert_ok(&node.bootstrap());
     assert!(stdout.contains(&format!("({k} skipped)")), "{stdout}");
 
     assert_eq!(digest(&node), digest(&control));
 }
 
 /// Stores something else wrote after the restore was interrupted are refused,
-/// naming `--force`: a WAL with entries, which a restore never writes, and a
-/// state cursor other than the snapshot's, as a daemon syncing from genesis
-/// over them leaves.
+/// naming `dolos data reset --yes`: a WAL with entries, which a restore never
+/// writes, and a state cursor other than the snapshot's, as a daemon syncing
+/// from genesis over them leaves.
 #[cfg(unix)]
 #[test]
-fn continue_refuses_stores_another_writer_touched() {
+fn bootstrap_refuses_stores_another_writer_touched() {
     use dolos_core::StateWriter as _;
 
     let fixture = Fixture::new();
@@ -1762,12 +1943,15 @@ fn continue_refuses_stores_another_writer_touched() {
     let theirs = dolos_core::ChainPoint::Specific(1, [7; 32].into());
 
     let refused = |text: &str| {
-        let output = node.run(&["bootstrap", "stelae", "--continue"]);
+        let output = node.bootstrap();
         assert!(!output.status.success());
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(reports(&output.stderr, text), "{stderr}");
-        assert!(stderr.contains("--force"), "{stderr}");
+        assert!(
+            reports(&output.stderr, "dolos data reset --yes"),
+            "{stderr}"
+        );
 
         assert_eq!(recorded_layers(&node), Some(1));
     };

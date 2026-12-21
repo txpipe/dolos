@@ -39,10 +39,6 @@ pub fn open_state_store(config: &RootConfig) -> Result<storage::StateStoreBacken
     storage::open_state_store(config)
 }
 
-pub fn open_data_stores(config: &RootConfig) -> Result<Stores, Error> {
-    storage::open_data_stores(config)
-}
-
 /// The dataset's stores as they are on disk, creating, bootstrapping and
 /// catching up nothing; see [`storage::open_existing_stores`].
 pub fn open_existing_stores(
@@ -160,8 +156,8 @@ pub fn open_genesis(config: &RootConfig) -> miette::Result<Genesis> {
 }
 
 /// What finishes or replaces stores that a snapshot restore left incomplete.
-const RESTORE_HELP: &str = "finish the restore with `dolos bootstrap stelae --continue`, or start \
-                            over with `dolos bootstrap stelae --force`";
+const RESTORE_HELP: &str = "finish the restore with `dolos bootstrap`, or clear the stores with \
+                            `dolos data reset --yes` and start over";
 
 /// What recovers an archive whose state has no cursor when no snapshot restore
 /// left its records, as a `data rebuild` or `data reset` stopped before the
@@ -170,12 +166,13 @@ const RESTORE_HELP: &str = "finish the restore with `dolos bootstrap stelae --co
 /// rebuild over them would spend the resume.
 const ARCHIVE_WITHOUT_STATE_HELP: &str =
     "an interrupted `dolos data rebuild` or `dolos data reset` leaves the stores like this; \
-     rebuild the state from the archive with `dolos data rebuild`, or replace the dataset with \
-     `dolos bootstrap --force`";
+     rebuild the state from the archive with `dolos data rebuild`, or clear the stores with \
+     `dolos data reset --yes` and re-bootstrap with `dolos bootstrap`";
 
 /// Refuse storage that an interrupted snapshot restore left its records in:
-/// its stores are incomplete, and only `bootstrap stelae` finishes or replaces
-/// them. Checked before any store is opened, so nothing on disk changes.
+/// its stores are incomplete, and only `dolos bootstrap` finishes them (or
+/// `dolos data reset --yes` clears them). Checked before any store is opened,
+/// so nothing on disk changes.
 pub fn refuse_interrupted_restore(config: &RootConfig) -> miette::Result<()> {
     match interrupted_restore(&config.storage.path)? {
         Some(refusal) => Err(refusal),
@@ -685,8 +682,9 @@ pub fn sync_failure(
         ),
         Some(failure) if failure.stranded => miette::miette!(
             help = "a fork most likely dropped that block, and this store can't sync on \
-                    without it: replace its data with `dolos bootstrap --force`, after \
-                    checking that `upstream.peer_address` serves the configured chain",
+                    without it: clear its data with `dolos data reset --yes` and re-bootstrap \
+                    with `dolos bootstrap`, after checking that `upstream.peer_address` serves \
+                    the configured chain",
             "{what}: {failure}"
         ),
         Some(failure) => miette::miette!(
@@ -1045,7 +1043,8 @@ mod tests {
 
         let (message, help) = rendered(storage.path());
         assert!(message.contains("but the state has no cursor"), "{message}");
-        assert!(help.contains("dolos bootstrap stelae --continue"), "{help}");
+        assert!(help.contains("dolos bootstrap"), "{help}");
+        assert!(help.contains("dolos data reset --yes"), "{help}");
         assert!(!help.contains("dolos data rebuild"), "{help}");
     }
 
@@ -1081,7 +1080,8 @@ mod tests {
             message,
             "the sync stopped: the pull stage gave up on the upstream peer"
         );
-        assert!(stranded.contains("`dolos bootstrap --force`"), "{stranded}");
+        assert!(stranded.contains("`dolos data reset --yes`"), "{stranded}");
+        assert!(stranded.contains("`dolos bootstrap`"), "{stranded}");
         assert!(!stranded.contains("[sync.retry]"), "{stranded}");
 
         let (message, stopped) = help(None);

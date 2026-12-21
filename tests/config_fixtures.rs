@@ -82,7 +82,7 @@ fn the_ordinary_example_parses() {
     ));
 
     assert_eq!(config, expected);
-    assert_eq!(config.compatibility().as_str(), "v2-beta.1");
+    assert_eq!(config.compatibility().as_str(), "v2-beta.6");
 }
 
 #[test]
@@ -464,7 +464,7 @@ fn compatibility_is_checked_first() {
     assert!(matches!(missing, ConfigError::MissingCompatibility));
     let message = missing.to_string();
     assert!(message.contains("`compatibility`"), "{message}");
-    assert!(message.contains("\"v2-beta.1\""), "{message}");
+    assert!(message.contains("\"v2-beta.6\""), "{message}");
 
     let malformed = load(Some(&fixture("compatibility/malformed.toml"))).unwrap_err();
     assert!(matches!(malformed, ConfigError::MalformedCompatibility(_)));
@@ -482,11 +482,24 @@ fn compatibility_is_checked_first() {
         ));
         let message = unsupported.to_string();
         assert!(message.contains(&format!("\"{declared}\"")), "{message}");
-        assert!(message.contains("supports \"v2-beta.1\""), "{message}");
+        assert!(
+            message.contains("supports \"v2-beta.6\", \"v2-beta.1\""),
+            "{message}"
+        );
     }
 
     let supported = load(Some(&fixture("ordinary.toml"))).unwrap();
-    assert_eq!(supported.compatibility().as_str(), "v2-beta.1");
+    assert_eq!(supported.compatibility().as_str(), "v2-beta.6");
+
+    let dir = tempfile::tempdir().unwrap();
+    let beta1 = dir.path().join("beta1.toml");
+    std::fs::write(
+        &beta1,
+        "compatibility = \"v2-beta.1\"\n\n[chain]\nprotocol = \"cardano\"\nnetwork = \"preview\"\n",
+    )
+    .unwrap();
+    let older = load(Some(&beta1)).unwrap();
+    assert_eq!(older.compatibility().as_str(), "v2-beta.1");
 }
 
 #[test]
@@ -551,7 +564,7 @@ fn plant_store_markers(dir: &Path) -> Vec<PathBuf> {
 /// Commands that clear or rewrite storage before they need genesis, and one
 /// that only reads.
 const STORE_COMMANDS: [&[&str]; 4] = [
-    &["bootstrap", "immutabledb", "--force", "--source", "db"],
+    &["bootstrap", "immutabledb", "--source", "db"],
     &["data", "rebuild", "--yes"],
     &["sync", "recover", "--discard-wal"],
     &["sync", "status"],
@@ -1495,7 +1508,7 @@ fn nested_environment_variables_override_the_file() {
     assert_eq!(limiter.cap(), 8);
     assert_eq!(limiter.heavy_limit(), 2);
     assert_eq!(limiter.heavy_queue(), Duration::ZERO);
-    assert_eq!(config.compatibility().as_str(), "v2-beta.1");
+    assert_eq!(config.compatibility().as_str(), "v2-beta.6");
 }
 
 #[test]

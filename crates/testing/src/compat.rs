@@ -114,8 +114,8 @@ const WAL: &str = "their values describe the WAL, which is outside the contract"
 
 /// Every row of the supported-surface inventory, with its invocation.
 ///
-/// The groups exit `2`, and `bootstrap --force` exits `1` at the prompt it has
-/// no terminal for, before it clears anything. `data check` leaves out
+/// The groups exit `2`, and `bootstrap` exits `1` because the fixture has no
+/// `[bootstrap]` section. `data check` leaves out
 /// `totals`, which the synthetic chain fails: the pots leave out the UTxOs its
 /// custom genesis seeds. What a row leaves out of its golden, and why, is
 /// written into the fixture's `FIXTURE.md`.
@@ -153,21 +153,10 @@ pub const GOLDENS: &[Golden] = &[
             "no node runs over the fixture, so it fails on the lock, whose path is the copy's own",
         ),
     ),
-    golden(
-        "dolos bootstrap",
-        &["bootstrap", "--force"],
-        1,
-        Output::Nothing,
-    ),
+    golden("dolos bootstrap", &["bootstrap"], 1, Output::Nothing),
     golden(
         "dolos bootstrap mithril",
         &["bootstrap", "mithril", "--help"],
-        0,
-        Output::Nothing,
-    ),
-    golden(
-        "dolos bootstrap stelae",
-        &["bootstrap", "stelae", "--help"],
         0,
         Output::Nothing,
     ),

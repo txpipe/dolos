@@ -309,7 +309,7 @@ fn mithril_replays_through_the_immutabledb_path() {
 }
 
 #[test]
-fn a_snapshot_restores_through_bootstrap_stelae() {
+fn a_snapshot_restores_through_bootstrap() {
     let synced = Node::new();
     synced.sync();
     synced.stand_at_boundary();
@@ -318,13 +318,9 @@ fn a_snapshot_restores_through_bootstrap_stelae() {
     synced.write_snapshot(&snapshot);
 
     let restored = Node::new();
-    let stdout = assert_ok(&restored.run(&[
-        "bootstrap",
-        "stelae",
-        "--source",
-        &format!("file://{}", snapshot.display()),
-    ]));
+    let stdout = assert_ok(&restored.bootstrap_from(&format!("file://{}", snapshot.display())));
     assert!(stdout.contains("restored:"), "{stdout}");
+    assert!(stdout.contains("bootstrap: restored snapshot"), "{stdout}");
 
     let (synced, restored) = (contents(&synced), contents(&restored));
     assert_eq!(restored.cursor, synced.cursor);
@@ -333,128 +329,25 @@ fn a_snapshot_restores_through_bootstrap_stelae() {
     assert_eq!(restored.wal, restored.cursor);
 }
 
-/// Over a node holding data, every source refuses without a flag saying what
-/// to do about it, leaves the node alone under `--skip-if-data`, and replaces
-/// it under `--force`.
+/// Over a node holding data, replay sources refuse without `--continue`,
+/// naming `--continue` and `dolos data reset --yes`, and succeed after
+/// `dolos data reset --yes`.
 #[test]
-fn every_source_refuses_existing_data_unless_told() {
+fn replay_sources_refuse_existing_data_and_reset_clears_it() {
     let fixture = Fixture::new();
-
-    let synced = Node::new();
-    synced.sync();
-    synced.stand_at_boundary();
-    let snapshot = synced.root.path().join("snapshot");
-    synced.write_snapshot(&snapshot);
-    let snapshot = format!("file://{}", snapshot.display());
-    let synced = contents(&synced);
-
     let source = fixture.source();
+
     #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
-    let mut sources: Vec<(&str, Vec<&str>, Option<ChainPoint>)> = vec![
-        (
-            "stelae",
-            vec!["stelae", "--source", &snapshot],
-            synced.cursor.clone(),
-        ),
-        (
-            "immutabledb",
-            vec!["immutabledb", "--source", &source],
-            Some(fixture.tip()),
-        ),
-    ];
+    let mut sources: Vec<(&str, Vec<&str>)> = vec![(
+        "immutabledb",
+        vec!["bootstrap", "immutabledb", "--source", &source],
+    )];
 
     #[cfg(feature = "mithril")]
     sources.push((
         "mithril",
         vec![
-            "mithril",
-            "--skip-download",
-            "--skip-validation",
-            "--retain-snapshot",
-            "--download-dir",
-            &source,
-            "--aggregator",
-            "https://aggregator.invalid",
-            "--genesis-vkey",
-            "5b31",
-        ],
-        Some(fixture.tip()),
-    ));
-
-    for (name, command, replaced) in sources {
-        let node = fixture.node();
-        fixture.populate(&node, 3);
-        let before = contents(&node);
-
-        let run = |flags: &[&str]| {
-            let mut args = vec!["bootstrap"];
-            args.extend_from_slice(flags);
-            args.extend_from_slice(&command);
-            node.run(&args)
-        };
-
-        let refused = run(&[]);
-        assert_eq!(
-            refused.status.code(),
-            Some(1),
-            "{name}: {}",
-            stderr(&refused)
-        );
-        for named in ["existing data detected", "--force", "--skip-if-data"] {
-            assert!(
-                said(&refused).contains(named),
-                "{name}: {}",
-                stderr(&refused)
-            );
-        }
-        assert_eq!(
-            contents(&node),
-            before,
-            "{name}: the refusal changed the node"
-        );
-
-        assert_ok(&run(&["--skip-if-data"]));
-        assert_eq!(
-            contents(&node),
-            before,
-            "{name}: --skip-if-data changed the node"
-        );
-
-        assert_ok(&run(&["--force"]));
-        assert_eq!(
-            contents(&node).cursor,
-            replaced,
-            "{name}: --force replaced nothing"
-        );
-    }
-}
-
-/// Data without a node, a state holding rows but no cursor as a bootstrap
-/// interrupted before it commits one leaves it, is no node to skip: every
-/// source refuses it under `--skip-if-data`, naming `--force`, and replaces it
-/// under `--force`.
-#[test]
-fn skip_if_data_refuses_data_without_a_node() {
-    use dolos_core::{
-        EraCbor, StateStore as _, StateWriter as _, TxHash, TxoRef, UtxoSetDelta, UtxoValue,
-    };
-
-    let fixture = Fixture::new();
-    let source = fixture.source();
-
-    #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
-    let mut sources: Vec<(&str, Vec<&str>)> = vec![
-        ("immutabledb", vec!["immutabledb", "--source", &source]),
-        (
-            "stelae",
-            vec!["stelae", "--source", "file:///no/snapshot/is/read"],
-        ),
-    ];
-
-    #[cfg(feature = "mithril")]
-    sources.push((
-        "mithril",
-        vec![
+            "bootstrap",
             "mithril",
             "--skip-download",
             "--skip-validation",
@@ -470,6 +363,103 @@ fn skip_if_data_refuses_data_without_a_node() {
 
     for (name, command) in sources {
         let node = fixture.node();
+        fixture.populate(&node, 3);
+        let before = contents(&node);
+
+        let refused = node.run(&command);
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{name}: {}",
+            stderr(&refused)
+        );
+        for named in [
+            "existing data detected",
+            "--continue",
+            "dolos data reset --yes",
+        ] {
+            assert!(
+                said(&refused).contains(named),
+                "{name}: {}",
+                stderr(&refused)
+            );
+        }
+        assert_eq!(
+            contents(&node),
+            before,
+            "{name}: the refusal changed the node"
+        );
+
+        assert_ok(&node.run(&["data", "reset", "--yes"]));
+        assert_ok(&node.run(&command));
+        assert_eq!(
+            contents(&node).cursor,
+            Some(fixture.tip()),
+            "{name}: replay after reset failed"
+        );
+    }
+}
+
+/// Data without a node — a state holding rows but no cursor — is refused by
+/// replay sources (even with `--continue`) and by bare `dolos bootstrap`,
+/// naming `dolos data reset --yes`, and replaced once `dolos data reset --yes`
+/// clears it.
+#[test]
+fn data_without_a_node_is_refused_naming_data_reset() {
+    use dolos_core::{
+        EraCbor, StateStore as _, StateWriter as _, TxHash, TxoRef, UtxoSetDelta, UtxoValue,
+    };
+
+    let fixture = Fixture::new();
+    let source = fixture.source();
+
+    #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
+    let mut sources: Vec<(&str, Vec<&str>, bool)> = vec![
+        (
+            "immutabledb",
+            vec!["bootstrap", "immutabledb", "--source", &source],
+            true,
+        ),
+        (
+            "immutabledb --continue",
+            vec![
+                "bootstrap",
+                "immutabledb",
+                "--source",
+                &source,
+                "--continue",
+            ],
+            true,
+        ),
+        ("bootstrap", vec!["bootstrap"], false),
+    ];
+
+    #[cfg(feature = "mithril")]
+    sources.push((
+        "mithril --continue",
+        vec![
+            "bootstrap",
+            "mithril",
+            "--skip-download",
+            "--skip-validation",
+            "--retain-snapshot",
+            "--download-dir",
+            &source,
+            "--aggregator",
+            "https://aggregator.invalid",
+            "--genesis-vkey",
+            "5b31",
+            "--continue",
+        ],
+        true,
+    ));
+
+    for (name, command, is_replay) in sources {
+        let node = fixture.node();
+        node.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+            source: Some("file:///no/snapshot/is/read".to_owned()),
+            ..Default::default()
+        });
 
         let state = dolos::storage::open_state_store(&node.config).unwrap();
         let writer = state.start_writer().unwrap();
@@ -491,33 +481,27 @@ fn skip_if_data_refuses_data_without_a_node() {
         let before = contents(&node);
         assert_eq!(before.cursor, None);
 
-        let mut args = vec!["bootstrap", "--skip-if-data"];
-        args.extend_from_slice(&command);
-        let refused = node.run(&args);
-
+        let refused = node.run(&command);
         assert_eq!(
             refused.status.code(),
             Some(1),
             "{name}: {}",
             stderr(&refused)
         );
-        for named in ["existing data detected", "no node", "--force"] {
-            assert!(
-                said(&refused).contains(named),
-                "{name}: {}",
-                stderr(&refused)
-            );
-        }
+        assert!(
+            said(&refused).contains("dolos data reset --yes"),
+            "{name}: {}",
+            stderr(&refused)
+        );
         assert_eq!(
             contents(&node),
             before,
             "{name}: the refusal changed the node"
         );
 
-        if name != "stelae" {
-            let mut args = vec!["bootstrap", "--force"];
-            args.extend_from_slice(&command);
-            assert_ok(&node.run(&args));
+        if is_replay {
+            assert_ok(&node.run(&["data", "reset", "--yes"]));
+            assert_ok(&node.run(&command));
             assert_eq!(contents(&node).cursor, Some(fixture.tip()), "{name}");
         }
     }
@@ -538,6 +522,427 @@ fn continue_resumes_an_interrupted_immutabledb_replay() {
     assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
 
     assert_healthy_at(&node, &fixture.tip());
+}
+
+/// Copy an open redb WAL to `target` so the copy is left unclean on disk.
+#[cfg(unix)]
+fn copy_unclean_wal(target: &Node, point: Option<&ChainPoint>) {
+    let donor_dir = tempfile::tempdir().unwrap();
+    let mut donor_cfg = target.config.clone();
+    donor_cfg.storage.path = donor_dir.path().to_path_buf();
+    donor_cfg.sync.wal_path = None;
+    let donor_wal =
+        dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&donor_cfg).unwrap();
+    if let Some(point) = point {
+        donor_wal.reset_to(point).unwrap();
+    }
+    let dst = target.config.wal_path().unwrap();
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    std::fs::copy(donor_cfg.wal_path().unwrap(), &dst).unwrap();
+    drop(donor_wal);
+    assert_eq!(
+        dolos::storage::inspect_storage(&target.config).unwrap().wal,
+        dolos::storage::WalState::Unclean
+    );
+}
+
+/// A replay interrupted after genesis wrote WAL `Origin` and before it
+/// committed its state cursor (either with empty state or partial genesis
+/// rows) resumes under `--continue`, while non-origin WAL entries and
+/// cursorless archive data remain refused.
+#[test]
+fn continue_resumes_an_interrupted_genesis_replay() {
+    use dolos_core::StateWriter as _;
+
+    let fixture = Fixture::new();
+
+    // 1. Crash right after `GenesisWorkUnit::commit_wal` (empty admitted state, WAL
+    //    at Origin).
+    let after_wal = fixture.node();
+    after_wal.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+        source: Some("file:///unused".to_owned()),
+        ..Default::default()
+    });
+    let state = dolos::storage::open_state_store(&after_wal.config).unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+    let wal =
+        dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&after_wal.config).unwrap();
+    wal.reset_to(&ChainPoint::Origin).unwrap();
+    drop(wal);
+
+    // Declarative `dolos bootstrap` still refuses it as foreign data.
+    let bare = after_wal.bootstrap();
+    assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+    assert!(
+        said(&bare).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&bare)
+    );
+
+    // Without `--continue`, replay refuses and offers `--continue`.
+    let fresh = immutabledb(&after_wal, &fixture.source(), &[]);
+    assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+    assert!(said(&fresh).contains("--continue"), "{}", stderr(&fresh));
+    assert!(
+        said(&fresh).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&fresh)
+    );
+
+    assert_ok(&immutabledb(&after_wal, &fixture.source(), &["--continue"]));
+    let resumed = contents(&after_wal);
+    assert_eq!(resumed.cursor, Some(fixture.tip()));
+    assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+    assert_healthy_at(&after_wal, &fixture.tip());
+
+    // 2. Crash mid-`genesis::execute` (WAL at Origin, partial genesis state written
+    //    before `set_cursor(Origin)`).
+    let mid_genesis = fixture.node();
+    let wal =
+        dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&mid_genesis.config).unwrap();
+    wal.reset_to(&ChainPoint::Origin).unwrap();
+    drop(wal);
+    let state = dolos::storage::open_state_store(&mid_genesis.config).unwrap();
+    let writer = state.start_writer().unwrap();
+    writer
+        .write_entity_typed(&(), &dolos_cardano::GovState::default())
+        .unwrap();
+    writer.commit().unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+
+    assert_ok(&immutabledb(
+        &mid_genesis,
+        &fixture.source(),
+        &["--continue"],
+    ));
+    let resumed = contents(&mid_genesis);
+    assert_eq!(resumed.cursor, Some(fixture.tip()));
+    assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+    assert_healthy_at(&mid_genesis, &fixture.tip());
+
+    #[cfg(feature = "mithril")]
+    {
+        let mithril_node = fixture.node();
+        let wal =
+            dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&mithril_node.config)
+                .unwrap();
+        wal.reset_to(&ChainPoint::Origin).unwrap();
+        drop(wal);
+
+        assert_ok(&mithril(
+            &mithril_node,
+            &fixture.source(),
+            &["--retain-snapshot", "--continue"],
+        ));
+        assert_eq!(contents(&mithril_node).cursor, Some(fixture.tip()));
+        assert_healthy_at(&mithril_node, &fixture.tip());
+    }
+
+    // 3. Negative cases: non-origin WAL without cursor, or archive blocks with
+    //    Origin WAL and no cursor, remain refused under `--continue`.
+    let specific_wal = fixture.node();
+    let wal = dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(&specific_wal.config)
+        .unwrap();
+    wal.reset_to(&ChainPoint::Specific(1, [7u8; 32].into()))
+        .unwrap();
+    drop(wal);
+    let refused = immutabledb(&specific_wal, &fixture.source(), &["--continue"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        said(&refused).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let archive_with_origin_wal = fixture.node();
+    fixture.populate(&archive_with_origin_wal, 2);
+    std::fs::remove_dir_all(archive_with_origin_wal.config.storage.state_path().unwrap()).unwrap();
+    let wal = dolos::storage::open_wal_store::<dolos_cardano::CardanoDelta>(
+        &archive_with_origin_wal.config,
+    )
+    .unwrap();
+    wal.reset_to(&ChainPoint::Origin).unwrap();
+    drop(wal);
+    let refused = immutabledb(&archive_with_origin_wal, &fixture.source(), &["--continue"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        said(&refused).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // 4. Actual crash state (unclean redb WAL copied while its writer is open):
+    //    unclean Origin-only WAL (with empty or partial genesis state) resumes
+    //    under `--continue`, while unclean non-origin WAL and unclean Origin WAL
+    //    with archive data remain refused without modifying the WAL file.
+    #[cfg(unix)]
+    {
+        // 4a. Unclean Origin-only WAL with empty admitted state.
+        let crashed = fixture.node();
+        crashed.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+            source: Some("file:///unused".to_owned()),
+            ..Default::default()
+        });
+        let state = dolos::storage::open_state_store(&crashed.config).unwrap();
+        state.shutdown().unwrap();
+        drop(state);
+        copy_unclean_wal(&crashed, Some(&ChainPoint::Origin));
+        let wal_before = std::fs::read(crashed.config.wal_path().unwrap()).unwrap();
+
+        let bare = crashed.bootstrap();
+        assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+        assert!(
+            said(&bare).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&bare)
+        );
+        assert_eq!(
+            std::fs::read(crashed.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+
+        let fresh = immutabledb(&crashed, &fixture.source(), &[]);
+        assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+        assert!(said(&fresh).contains("--continue"), "{}", stderr(&fresh));
+        assert_eq!(
+            std::fs::read(crashed.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+
+        assert_ok(&immutabledb(&crashed, &fixture.source(), &["--continue"]));
+        let resumed = contents(&crashed);
+        assert_eq!(resumed.cursor, Some(fixture.tip()));
+        assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+        assert_healthy_at(&crashed, &fixture.tip());
+
+        // 4b. Unclean Origin-only WAL with partial genesis state rows.
+        let crashed_mid = fixture.node();
+        copy_unclean_wal(&crashed_mid, Some(&ChainPoint::Origin));
+        let state = dolos::storage::open_state_store(&crashed_mid.config).unwrap();
+        let writer = state.start_writer().unwrap();
+        writer
+            .write_entity_typed(&(), &dolos_cardano::GovState::default())
+            .unwrap();
+        writer.commit().unwrap();
+        state.shutdown().unwrap();
+        drop(state);
+
+        assert_ok(&immutabledb(
+            &crashed_mid,
+            &fixture.source(),
+            &["--continue"],
+        ));
+        assert_eq!(contents(&crashed_mid).cursor, Some(fixture.tip()));
+        assert_healthy_at(&crashed_mid, &fixture.tip());
+
+        // 4c. Unclean non-origin WAL remains refused without modifying disk.
+        let crashed_specific = fixture.node();
+        copy_unclean_wal(
+            &crashed_specific,
+            Some(&ChainPoint::Specific(1, [7u8; 32].into())),
+        );
+        let wal_before = std::fs::read(crashed_specific.config.wal_path().unwrap()).unwrap();
+        let refused = immutabledb(&crashed_specific, &fixture.source(), &["--continue"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+        assert!(
+            said(&refused).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&refused)
+        );
+        assert_eq!(
+            std::fs::read(crashed_specific.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+
+        // 4d. Unclean Origin-only WAL beside archive blocks remains refused
+        //     without modifying the WAL file.
+        let crashed_archive = fixture.node();
+        fixture.populate(&crashed_archive, 2);
+        std::fs::remove_dir_all(crashed_archive.config.storage.state_path().unwrap()).unwrap();
+        copy_unclean_wal(&crashed_archive, Some(&ChainPoint::Origin));
+        let wal_before = std::fs::read(crashed_archive.config.wal_path().unwrap()).unwrap();
+        let refused = immutabledb(&crashed_archive, &fixture.source(), &["--continue"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+        assert!(
+            said(&refused).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&refused)
+        );
+        assert_eq!(
+            std::fs::read(crashed_archive.config.wal_path().unwrap()).unwrap(),
+            wal_before
+        );
+    }
+}
+
+/// An unclean initialized empty WAL beside admitted cursorless state rows is
+/// refused under `--continue` (preserving both logical state and WAL bytes),
+/// while the same WAL beside an empty admitted state resumes under
+/// `--continue`.
+#[cfg(unix)]
+#[test]
+fn unclean_empty_wal_refuses_foreign_state_and_resumes_empty_state() {
+    use dolos_core::{EraCbor, StateWriter as _, TxHash, TxoRef, UtxoSetDelta, UtxoValue};
+    use dolos_redb3::wal::{probe_repaired, WalProbe};
+
+    let fixture = Fixture::new();
+
+    // 1. Admitted cursorless foreign state rows beside an unclean initialized empty
+    //    WAL and no archive: refused with reset advice, preserving both logical
+    //    state and exact WAL bytes.
+    let foreign = fixture.node();
+    foreign.set_bootstrap_stelae(&dolos_core::config::StelaeBootstrapConfig {
+        source: Some("file:///unused".to_owned()),
+        ..Default::default()
+    });
+    let foreign_txo = TxoRef(TxHash::from([0xABu8; 32]), 7);
+    let foreign_utxo = UtxoValue::new(EraCbor(6, vec![0xCA, 0xFE, 0xBA, 0xBE]), None);
+    let foreign_gov = dolos_cardano::GovState {
+        num_dormant_epochs: 42,
+        ..Default::default()
+    };
+    let state = dolos::storage::open_state_store(&foreign.config).unwrap();
+    let writer = state.start_writer().unwrap();
+    writer
+        .apply_utxoset(&UtxoSetDelta {
+            produced_utxo: [(
+                foreign_txo.clone(),
+                std::sync::Arc::new(foreign_utxo.clone()),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    writer.write_entity_typed(&(), &foreign_gov).unwrap();
+    writer.commit().unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+
+    copy_unclean_wal(&foreign, None);
+    let wal_path = foreign.config.wal_path().unwrap();
+    assert_eq!(probe_repaired(&wal_path).unwrap(), WalProbe::Empty);
+    let archive_path = foreign.config.storage.archive_path().unwrap();
+    assert!(!archive_path.exists());
+    let wal_before = std::fs::read(&wal_path).unwrap();
+
+    let bare = foreign.bootstrap();
+    assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+    assert!(
+        said(&bare).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&bare)
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+
+    let fresh = immutabledb(&foreign, &fixture.source(), &[]);
+    assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+    assert!(
+        said(&fresh).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&fresh)
+    );
+    assert!(!said(&fresh).contains("--continue"), "{}", stderr(&fresh));
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+
+    let refused = immutabledb(&foreign, &fixture.source(), &["--continue"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(
+        said(&refused).contains("no committed state cursor"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        said(&refused).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+
+    #[cfg(feature = "mithril")]
+    {
+        let refused_mithril = mithril(
+            &foreign,
+            &fixture.source(),
+            &["--retain-snapshot", "--continue"],
+        );
+        assert_eq!(
+            refused_mithril.status.code(),
+            Some(1),
+            "{}",
+            stderr(&refused_mithril)
+        );
+        assert!(
+            said(&refused_mithril).contains("no committed state cursor"),
+            "{}",
+            stderr(&refused_mithril)
+        );
+        assert!(
+            said(&refused_mithril).contains("dolos data reset --yes"),
+            "{}",
+            stderr(&refused_mithril)
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+    }
+
+    assert!(!archive_path.exists());
+    let state = dolos::storage::open_state_store(&foreign.config).unwrap();
+    assert_eq!(state.read_cursor().unwrap(), None);
+    let utxos: Vec<_> = state
+        .iter_utxos()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(utxos, vec![(foreign_txo, foreign_utxo)]);
+    assert_eq!(
+        state
+            .read_entity_typed::<dolos_cardano::GovState>(&())
+            .unwrap(),
+        Some(foreign_gov)
+    );
+    assert_eq!(
+        state
+            .read_entity_typed::<dolos_cardano::EpochState>(&())
+            .unwrap(),
+        None
+    );
+    state.shutdown().unwrap();
+    drop(state);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+
+    // 2. Positive counterpart: empty admitted state beside an unclean initialized
+    //    empty WAL offers and resumes under `--continue`.
+    let empty_state = fixture.node();
+    let state = dolos::storage::open_state_store(&empty_state.config).unwrap();
+    state.shutdown().unwrap();
+    drop(state);
+
+    copy_unclean_wal(&empty_state, None);
+    let wal_path = empty_state.config.wal_path().unwrap();
+    assert_eq!(probe_repaired(&wal_path).unwrap(), WalProbe::Empty);
+    let wal_before = std::fs::read(&wal_path).unwrap();
+
+    let fresh = immutabledb(&empty_state, &fixture.source(), &[]);
+    assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+    assert!(said(&fresh).contains("--continue"), "{}", stderr(&fresh));
+    assert!(
+        said(&fresh).contains("dolos data reset --yes"),
+        "{}",
+        stderr(&fresh)
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+
+    assert_ok(&immutabledb(
+        &empty_state,
+        &fixture.source(),
+        &["--continue"],
+    ));
+    let resumed = contents(&empty_state);
+    assert_eq!(resumed.cursor, Some(fixture.tip()));
+    assert_eq!(resumed.blocks, fixture.bodies(fixture.blocks.len()));
+    assert_healthy_at(&empty_state, &fixture.tip());
 }
 
 /// `--stop-epoch` stops the replay on the epoch's first block, and
@@ -679,20 +1084,13 @@ fn chunked_without(fixture: &Fixture, db: &Path, files: &[&str]) {
     }
 }
 
-/// A source `--force` would clear, however it is named, or one a replay
-/// can't read from the origin, is refused before the clear, so the node it
-/// was to replace is left as it was.
+/// An unusable ImmutableDB source is refused before anything is written to
+/// storage.
 #[test]
-fn force_refuses_a_source_it_would_lose_the_node_over() {
+fn replay_refuses_an_unusable_source_before_writing() {
     let fixture = Fixture::new();
     let node = fixture.node();
-    fixture.populate(&node, 3);
-    let before = contents(&node);
     let source_before = files(&fixture.db());
-
-    let root = node.config.storage.path.clone();
-    let inside = root.join("node-db");
-    fixture.write_at(&inside, &[&fixture.blocks], MAGIC.into());
 
     let missing = tempfile::tempdir().unwrap();
 
@@ -715,12 +1113,7 @@ fn force_refuses_a_source_it_would_lose_the_node_over() {
     let bytes = std::fs::read(&chunk).unwrap();
     std::fs::write(&chunk, &bytes[..10]).unwrap();
 
-    #[allow(unused_mut)]
-    let mut sources = vec![
-        (
-            inside.clone(),
-            "which `--force` clears before the replay: move the database out of the storage root",
-        ),
+    let sources = vec![
         (missing.path().to_path_buf(), "no `immutable` directory"),
         (empty.path().to_path_buf(), "holds no blocks"),
         (
@@ -734,39 +1127,9 @@ fn force_refuses_a_source_it_would_lose_the_node_over() {
         ),
     ];
 
-    // A link inside the root to a database elsewhere goes with the clear,
-    // and so does the database a link followed by `..` leads back into.
-    #[cfg(unix)]
-    {
-        let linked = root.join("linked-db");
-        std::os::unix::fs::symlink(fixture.db(), &linked).unwrap();
-
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        let to_sub = node.root.path().join("to-sub");
-        std::os::unix::fs::symlink(root.join("sub"), &to_sub).unwrap();
-
-        sources.push((linked, "which `--force` clears"));
-        sources.push((to_sub.join("..").join("node-db"), "which `--force` clears"));
-
-        // A database whose ImmutableDB is a link into the root, and one
-        // reached through a chain of links that passes through the root.
-        let split = node.root.path().join("split-db");
-        std::fs::create_dir_all(&split).unwrap();
-        std::fs::write(split.join("protocolMagicId"), MAGIC.to_string()).unwrap();
-        std::os::unix::fs::symlink(inside.join("immutable"), split.join("immutable")).unwrap();
-
-        let hop = root.join("hop");
-        std::os::unix::fs::symlink(fixture.db(), &hop).unwrap();
-        let chained = node.root.path().join("chained-db");
-        std::os::unix::fs::symlink(&hop, &chained).unwrap();
-
-        sources.push((split, "which `--force` clears"));
-        sources.push((chained, "which `--force` clears"));
-    }
-
     for (source, named) in &sources {
         let source = source.display().to_string();
-        let output = node.run(&["bootstrap", "--force", "immutabledb", "--source", &source]);
+        let output = immutabledb(&node, &source, &[]);
 
         assert_eq!(
             output.status.code(),
@@ -779,17 +1142,16 @@ fn force_refuses_a_source_it_would_lose_the_node_over() {
             "{source}: {}",
             stderr(&output)
         );
-        assert_eq!(
-            contents(&node),
-            before,
-            "{source}: --force cleared the node"
+        assert!(
+            !node.config.storage.path.exists(),
+            "{source}: refusal created storage"
         );
     }
 
     #[cfg(feature = "mithril")]
     for (source, named) in &sources {
         let source = source.display().to_string();
-        let output = mithril(&node, &source, &["--force"]);
+        let output = mithril(&node, &source, &[]);
 
         assert_eq!(
             output.status.code(),
@@ -802,18 +1164,12 @@ fn force_refuses_a_source_it_would_lose_the_node_over() {
             "{source}: {}",
             stderr(&output)
         );
-        assert_eq!(
-            contents(&node),
-            before,
-            "{source}: --force cleared the node"
+        assert!(
+            !node.config.storage.path.exists(),
+            "{source}: refusal created storage"
         );
     }
 
-    // A download from a later immutable file replays from the origin only
-    // over the files before it, whole, which an empty download directory
-    // lacks. The download reads them, and writes the rest, through the links
-    // already in its directory, so one whose ImmutableDB, or a file in it,
-    // links into the root goes with the clear too.
     #[cfg(feature = "mithril")]
     {
         let cut = tempfile::tempdir().unwrap();
@@ -822,37 +1178,15 @@ fn force_refuses_a_source_it_would_lose_the_node_over() {
         let bytes = std::fs::read(&chunk).unwrap();
         std::fs::write(&chunk, &bytes[..bytes.len() - 1]).unwrap();
 
-        #[allow(unused_mut)]
-        let mut dirs = vec![
+        let dirs = vec![
             (node.root.path().join("snapshot"), "immutable file 0 in"),
             (cut.path().to_path_buf(), "fails its checksum"),
         ];
-
-        #[cfg(unix)]
-        {
-            dirs.push((
-                node.root.path().join("split-db"),
-                "leads into the storage root",
-            ));
-
-            let each = node.root.path().join("each-file-db");
-            std::fs::create_dir_all(each.join("immutable")).unwrap();
-            for entry in std::fs::read_dir(inside.join("immutable")).unwrap() {
-                let file = entry.unwrap().path();
-                std::os::unix::fs::symlink(
-                    &file,
-                    each.join("immutable").join(file.file_name().unwrap()),
-                )
-                .unwrap();
-            }
-            dirs.push((each, "leads into the storage root"));
-        }
 
         for (dir, named) in &dirs {
             let dir = dir.display().to_string();
             let output = node.run(&[
                 "bootstrap",
-                "--force",
                 "mithril",
                 "--download-dir",
                 &dir,
@@ -866,11 +1200,13 @@ fn force_refuses_a_source_it_would_lose_the_node_over() {
 
             assert_eq!(output.status.code(), Some(1), "{dir}: {}", stderr(&output));
             assert!(said(&output).contains(named), "{dir}: {}", stderr(&output));
-            assert_eq!(contents(&node), before, "{dir}: --force cleared the node");
+            assert!(
+                !node.config.storage.path.exists(),
+                "{dir}: refusal created storage"
+            );
         }
     }
 
-    assert!(inside.join("immutable").is_dir(), "the source was cleared");
     assert_eq!(files(&fixture.db()), source_before, "the source changed");
 }
 
@@ -957,15 +1293,6 @@ fn a_database_beside_the_stores_replays_and_resumes() {
     assert_ok(&immutabledb(&node, &source, &["--continue"]));
     assert_eq!(contents(&node).cursor, Some(fixture.tip()));
     assert_healthy_at(&node, &fixture.tip());
-
-    // `--force` over an empty node clears nothing, so it takes nothing.
-    let node = fixture.node();
-    let inside = node.config.storage.path.join("node-db");
-    fixture.write_at(&inside, &[&fixture.blocks], MAGIC.into());
-    let source = inside.display().to_string();
-
-    assert_ok(&immutabledb(&node, &source, &["--force"]));
-    assert_eq!(contents(&node).cursor, Some(fixture.tip()));
 
     #[cfg(feature = "mithril")]
     {
@@ -1096,47 +1423,20 @@ fn a_failed_replay_names_its_cause() {
     );
 }
 
-/// A database named through `..` out of the storage root is the database
-/// beside it, which `--force` doesn't take: the replay reads it by that
-/// name, after the clear.
-#[test]
-fn force_replays_a_source_named_through_the_root() {
-    let fixture = Fixture::new();
-    let node = fixture.node();
-    fixture.populate(&node, 3);
-
-    let root = node.config.storage.path.clone();
-    let beside = root.parent().unwrap().join("node-db");
-    fixture.write_at(&beside, &[&fixture.blocks], MAGIC.into());
-    let source = root.join("..").join("node-db").display().to_string();
-
-    assert_ok(&node.run(&["bootstrap", "--force", "immutabledb", "--source", &source]));
-    assert_eq!(contents(&node).cursor, Some(fixture.tip()));
-    assert!(beside.join("immutable").is_dir(), "the source was cleared");
-}
-
 /// A snapshot restore interrupted before its first layer leaves its records
-/// over stores that hold no data. A `--force`d replay removes them with
-/// nothing else to clear, so the node it replays is not refused as that
-/// restore.
+/// over stores that hold no data. Replay commands refuse those records until
+/// `dolos data reset --yes` clears them, after which the replay succeeds.
 #[test]
-fn a_forced_replay_removes_an_interrupted_restores_records() {
+fn data_reset_removes_an_interrupted_restores_records_for_replay() {
     let fixture = Fixture::new();
     let source = fixture.source();
 
     #[cfg_attr(not(feature = "mithril"), allow(unused_mut))]
-    let mut replays: Vec<Vec<&str>> = vec![vec![
-        "bootstrap",
-        "--force",
-        "immutabledb",
-        "--source",
-        &source,
-    ]];
+    let mut replays: Vec<Vec<&str>> = vec![vec!["bootstrap", "immutabledb", "--source", &source]];
 
     #[cfg(feature = "mithril")]
     replays.push(vec![
         "bootstrap",
-        "--force",
         "mithril",
         "--skip-download",
         "--skip-validation",
@@ -1163,6 +1463,20 @@ fn a_forced_replay_removes_an_interrupted_restores_records() {
             std::fs::write(node.config.storage.path.join(name), "{}").unwrap();
         }
 
+        let refused = node.run(replay);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+        assert!(
+            said(&refused).contains("was interrupted"),
+            "{replay:?}: {}",
+            stderr(&refused)
+        );
+        assert!(
+            said(&refused).contains("dolos data reset --yes"),
+            "{replay:?}: {}",
+            stderr(&refused)
+        );
+
+        assert_ok(&node.run(&["data", "reset", "--yes"]));
         assert_ok(&node.run(replay));
 
         for name in records {
@@ -1252,200 +1566,24 @@ fn continue_past_the_source_tip_keeps_the_wal_window() {
     assert!(!fixture.db().exists(), "the snapshot outlived the resume");
 }
 
-/// A network root is resolved before `--force` clears anything: one holding
-/// no snapshot, one inside the storage root or a relative link to it, one whose
-/// snapshot's blobs link there, and one whose snapshot's inscription or blob
-/// index links there, are refused with the node, and the snapshot, as they
-/// were. One beside the storage root, named through it, is restored, and what
-/// it holds beside the layouts' own files, as a volume's `.Trashes`, is never
-/// read.
+/// A snapshot may lie in the storage root beside the stores when restored
+/// into an empty node, and the snapshot stays intact.
 #[test]
-fn force_refuses_a_snapshot_it_would_lose_the_node_over() {
+fn a_snapshot_beside_the_stores_restores() {
     let synced = Node::new();
     synced.sync();
     synced.stand_at_boundary();
 
-    let fixture = Fixture::new();
-    let node = fixture.node();
-    fixture.populate(&node, 3);
-    let before = contents(&node);
-
+    let node = Node::new();
     let snapshot = node.config.storage.path.join("snapshot");
     synced.write_snapshot(&snapshot);
-    let snapshot_before = files(&snapshot);
-    let dolos = snapshot.join("dolos");
 
-    #[allow(unused_mut)]
-    let mut sources = vec![
-        (
-            node.root.path().join("no-such-snapshot"),
-            "holds no `dolos` directory",
-        ),
-        (
-            snapshot.clone(),
-            "which `--force` clears before the restore: move the source out of the storage root",
-        ),
-    ];
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-
-        // As `ln -s ../data/snapshot srv/snapshot` leaves it: the target is read
-        // from the link's directory.
-        let srv = node.root.path().join("srv");
-        std::fs::create_dir_all(&srv).unwrap();
-        let relative = Path::new("..").join(snapshot.strip_prefix(node.root.path()).unwrap());
-        symlink(relative, srv.join("snapshot")).unwrap();
-        sources.push((srv.join("snapshot"), "which `--force` clears"));
-
-        // A root of its own whose snapshot's blob directories are the storage
-        // root's snapshot's, linked from its `blobs` directory, and from a
-        // directory elsewhere that its `blobs` links to.
-        let viewing = |view: &Path, blobs: &Path| {
-            let layout = view.join("dolos");
-            std::fs::create_dir_all(&layout).unwrap();
-            for entry in std::fs::read_dir(&dolos).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_file() {
-                    std::fs::copy(&path, layout.join(path.file_name().unwrap())).unwrap();
-                }
-            }
-
-            std::fs::create_dir_all(blobs).unwrap();
-            for entry in std::fs::read_dir(dolos.join("blobs")).unwrap() {
-                let path = entry.unwrap().path();
-                symlink(&path, blobs.join(path.file_name().unwrap())).unwrap();
-            }
-
-            copy_tree(&snapshot.join("blocks"), &view.join("blocks"));
-        };
-
-        let view = node.root.path().join("snapshot-view");
-        viewing(&view, &view.join("dolos").join("blobs"));
-        sources.push((view, "leads into the storage root"));
-
-        let nested = node.root.path().join("snapshot-nested");
-        let elsewhere = node.root.path().join("elsewhere").join("blobs");
-        viewing(&nested, &elsewhere);
-        symlink(&elsewhere, nested.join("dolos").join("blobs")).unwrap();
-        sources.push((nested, "leads into the storage root"));
-
-        // A root of its own, blobs and all, but for one file of the storage
-        // root's snapshot, linked in its place.
-        fn copy_tree(from: &Path, to: &Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let path = entry.unwrap().path();
-                let copy = to.join(path.file_name().unwrap());
-                if path.is_dir() {
-                    copy_tree(&path, &copy);
-                } else {
-                    std::fs::copy(&path, &copy).unwrap();
-                }
-            }
-        }
-
-        for (view, linked) in [
-            ("snapshot-layout", dolos_snapshot::dir::LAYOUT_FILE),
-            ("snapshot-index", dolos_snapshot::dir::INDEX_FILE),
-        ] {
-            let view = node.root.path().join(view);
-            copy_tree(&snapshot, &view);
-            let copied = view.join("dolos").join(linked);
-            std::fs::remove_file(&copied).unwrap();
-            symlink(dolos.join(linked), &copied).unwrap();
-            sources.push((view, "leads into the storage root"));
-        }
-    }
-
-    for (source, named) in sources {
-        let source = format!("file://{}", source.display());
-        let output = node.run(&["bootstrap", "--force", "stelae", "--source", &source]);
-
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{source}: {}",
-            stderr(&output)
-        );
-        assert!(
-            said(&output).contains(named),
-            "{source}: {}",
-            stderr(&output)
-        );
-        assert_eq!(
-            contents(&node),
-            before,
-            "{source}: --force cleared the node"
-        );
-    }
-
-    assert_eq!(files(&snapshot), snapshot_before, "the snapshot changed");
-
-    let beside = node.root.path().join("snapshot-beside");
-    synced.write_snapshot(&beside);
-    let through = node.config.storage.path.join("..").join("snapshot-beside");
-
-    #[cfg(unix)]
-    let trashes = {
-        use std::os::unix::fs::PermissionsExt;
-
-        let trashes = beside.join(".Trashes");
-        std::fs::create_dir_all(&trashes).unwrap();
-        std::os::unix::fs::symlink(&snapshot, trashes.join("snapshot")).unwrap();
-        std::fs::set_permissions(&trashes, std::fs::Permissions::from_mode(0o1311)).unwrap();
-        trashes
-    };
-
-    let restored = node.run(&[
-        "bootstrap",
-        "--force",
-        "stelae",
-        "--source",
-        &format!("file://{}", through.display()),
-    ]);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::set_permissions(&trashes, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    assert_ok(&restored);
+    assert_ok(&node.bootstrap_from(&format!("file://{}", snapshot.display())));
     assert_eq!(contents(&node).cursor, contents(&synced).cursor);
-}
-
-/// Without a clear, a snapshot may lie in the storage root beside the stores,
-/// whether or not `--force` is given over an empty node.
-#[test]
-fn a_snapshot_beside_the_stores_restores_without_a_clear() {
-    let synced = Node::new();
-    synced.sync();
-    synced.stand_at_boundary();
-
-    for flags in [&[][..], &["--force"][..]] {
-        let node = Node::new();
-        let snapshot = node.config.storage.path.join("snapshot");
-        synced.write_snapshot(&snapshot);
-
-        let mut args = vec!["bootstrap"];
-        args.extend_from_slice(flags);
-        let source = format!("file://{}", snapshot.display());
-        args.extend_from_slice(&["stelae", "--source", &source]);
-
-        assert_ok(&node.run(&args));
-        assert_eq!(
-            contents(&node).cursor,
-            contents(&synced).cursor,
-            "{flags:?}"
-        );
-        assert!(
-            snapshot.join("dolos").join("blobs").is_dir(),
-            "{flags:?}: the snapshot was taken"
-        );
-    }
+    assert!(
+        snapshot.join("dolos").join("blobs").is_dir(),
+        "the snapshot was taken"
+    );
 }
 
 /// A directory in the source that can't be listed, as a volume root's
@@ -1500,18 +1638,20 @@ fn an_empty_download_directory_is_a_usage_error() {
     );
 }
 
-/// `--continue` belongs to each source and not to the group, and says
-/// something about data in storage that `--force` and `--skip-if-data`
-/// contradict.
+/// Retired flags (`--force`, `--skip-if-data`), the retired `stelae`
+/// subcommand, and top-level `--continue` are usage errors (exit 2).
 #[test]
-fn continue_is_a_usage_error_outside_a_source_or_beside_another_answer() {
+fn retired_surface_and_misplaced_continue_are_usage_errors() {
     let fixture = Fixture::new();
     let node = fixture.node();
     let source = fixture.source();
 
     for args in [
-        &["bootstrap", "--continue", "stelae"][..],
-        &["bootstrap", "--force", "stelae", "--continue"][..],
+        &["bootstrap", "--continue"][..],
+        &["bootstrap", "--force"][..],
+        &["bootstrap", "--skip-if-data"][..],
+        &["bootstrap", "stelae"][..],
+        &["bootstrap", "stelae", "--continue"][..],
         &[
             "bootstrap",
             "--continue",
@@ -1519,17 +1659,9 @@ fn continue_is_a_usage_error_outside_a_source_or_beside_another_answer() {
             "--source",
             &source,
         ][..],
+        &["bootstrap", "--force", "immutabledb", "--source", &source][..],
         &[
             "bootstrap",
-            "--force",
-            "immutabledb",
-            "--source",
-            &source,
-            "--continue",
-        ][..],
-        &[
-            "bootstrap",
-            "--force",
             "--skip-if-data",
             "immutabledb",
             "--source",
@@ -1550,7 +1682,7 @@ fn continue_is_a_usage_error_outside_a_source_or_beside_another_answer() {
 
 /// A database for another network, one that does not say which network it is
 /// for, and a configuration for another protocol are refused before anything
-/// is written — `--force` included.
+/// is written.
 #[test]
 fn a_foreign_source_is_refused_before_any_write() {
     let fixture = Fixture::new();
@@ -1567,18 +1699,6 @@ fn a_foreign_source_is_refused_before_any_write() {
         stderr(&output)
     );
     assert!(!empty.config.storage.path.exists());
-
-    let populated = fixture.node();
-    fixture.populate(&populated, 3);
-    fixture.write(fixture.blocks.len(), 764_824_073);
-    let before = contents(&populated);
-    let output = populated.run(&["bootstrap", "--force", "immutabledb", "--source", &source]);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        contents(&populated),
-        before,
-        "--force cleared before the refusal"
-    );
 
     std::fs::remove_file(fixture.db().join("protocolMagicId")).unwrap();
     let output = immutabledb(&empty, &source, &[]);
@@ -1606,7 +1726,7 @@ fn a_foreign_source_is_refused_before_any_write() {
 }
 
 #[test]
-fn bootstrap_lists_its_three_sources() {
+fn bootstrap_lists_its_replay_sources_and_no_retired_flags() {
     let output = Node::new().run(&["bootstrap", "--help"]);
     let help = assert_ok(&output);
 
@@ -1622,9 +1742,10 @@ fn bootstrap_lists_its_three_sources() {
     let expected = [
         #[cfg(feature = "mithril")]
         "mithril",
-        "stelae",
         "immutabledb",
     ];
 
     assert_eq!(commands, expected, "{help}");
+    assert!(!help.contains("--force"), "{help}");
+    assert!(!help.contains("--skip-if-data"), "{help}");
 }

@@ -81,8 +81,7 @@ impl Default for Args {
 
 /// The aggregator to trust and the download directory, once the run is
 /// known to reach its stop epoch, and the directory to lie apart from what
-/// the bootstrap writes and, when `clears`, clears. The run deletes that
-/// directory at the end.
+/// the bootstrap writes. The run deletes that directory at the end.
 ///
 /// Under `--skip-download` the database already there must be one the
 /// replay reads, as `bootstrap immutabledb` checks its source; a replay from
@@ -92,7 +91,6 @@ pub(crate) fn resolve(
     config: &RootConfig,
     args: &Args,
     network: Option<&KnownNetwork>,
-    clears: bool,
 ) -> miette::Result<(MithrilSource, PathBuf)> {
     let source = mithril_source(args, network)?;
 
@@ -103,53 +101,24 @@ pub(crate) fn resolve(
         .context("resolving --download-dir")?;
 
     if args.skip_download {
-        super::immutable::check_database(config, &download_dir, args.replay.resume, clears)?;
+        super::immutable::check_database(config, &download_dir, args.replay.resume)?;
     } else {
         check_download_start(args, &download_dir)?;
-
-        if clears {
-            check_past_the_download_end(args, &download_dir)?;
-        }
-
-        check_download_dir(config, &download_dir, clears)?;
+        check_download_dir(config, &download_dir)?;
     }
 
     Ok((source, download_dir))
 }
 
-/// What the download writes in its directory: the `immutable` directory the
-/// replay reads, and the two files mithril-client creates beside it.
-const DOWNLOAD_WRITES: [&str; 3] = ["immutable", "protocolMagicId", "clean"];
-
-/// Refuse a directory to download into that the bootstrap would write under
-/// or, when `clears`, that clearing the storage root takes, with what is
-/// already at the names the download writes there ([`DOWNLOAD_WRITES`]):
-/// the replay reads through the links in `immutable`, and the download
-/// creates its two files through a link at their names.
+/// Refuse a directory to download into that the bootstrap would write under.
 ///
 /// The directory and the storage root are made before the second look, so
 /// that a second name for one of them, another case on a case-insensitive
 /// volume, which only their file identity tells, is refused before the
 /// download rather than found at the delete that ends the run. What a
 /// refused run made is removed again.
-fn check_download_dir(config: &RootConfig, dir: &Path, clears: bool) -> miette::Result<()> {
-    let check = || {
-        super::immutable::check_placement(config, &[dir], Placed::Download)?;
-
-        if clears {
-            super::refuse_what_the_clear_takes(
-                config,
-                dir,
-                &DOWNLOAD_WRITES.map(|name| dir.join(name)),
-                "the download directory",
-                "the download",
-                "download outside the storage root, or resume the replay a stop left there with \
-                 --continue --skip-download, without --force",
-            )?;
-        }
-
-        miette::Result::Ok(())
-    };
+fn check_download_dir(config: &RootConfig, dir: &Path) -> miette::Result<()> {
+    let check = || super::immutable::check_placement(config, &[dir], Placed::Download);
 
     check()?;
 
@@ -257,37 +226,6 @@ fn check_download_start(args: &Args, download_dir: &Path) -> miette::Result<()> 
                  doesn't read whole, which a replay from the origin reads: pass \
                  --download-start 0 to download them, or --continue to resume a node that holds \
                  them",
-                immutable.display()
-            )
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Refuse a download that ends before immutable files already in the
-/// download directory, unless each of them the replay reads reads whole: the
-/// download leaves them as they are, and the replay reads on into them, to
-/// every file but the last. Checked under a clear, so that a cut one is
-/// found before the node goes, as one before a later start is.
-fn check_past_the_download_end(args: &Args, download_dir: &Path) -> miette::Result<()> {
-    let Some(end) = args.download_end else {
-        return Ok(());
-    };
-
-    let immutable = download_dir.join("immutable");
-
-    let Some(last) = super::immutable::last_chunk(&immutable) else {
-        return Ok(());
-    };
-
-    for number in end.saturating_add(1)..last {
-        super::immutable::check_whole(&immutable, &format!("{number:05}")).with_context(|| {
-            format!(
-                "--download-end {end} leaves the immutable files after it as they are, and \
-                 immutable file {number} in {} doesn't read whole, which the replay reads on \
-                 into up to file {last}, the last there: remove the files after {end}, or pass \
-                 a later --download-end to download them",
                 immutable.display()
             )
         })?;
@@ -480,11 +418,8 @@ mod tests {
     }
 
     /// A download directory that holds the storage root, which the run would
-    /// delete the node with at the end, is refused before the download
-    /// whatever is to be cleared, and before anything is made. One beside the
-    /// stores in the root is refused only when `--force` is to clear the
-    /// root, so that the resume over it a stop recommends is accepted as the
-    /// download was.
+    /// delete the node with at the end, is refused before the download and
+    /// before anything is made. One beside the stores in the root is allowed.
     #[test]
     fn the_download_directory_is_checked_before_the_download() {
         let temp = tempfile::tempdir().unwrap();
@@ -492,33 +427,20 @@ mod tests {
         let root = config.storage.path.clone();
 
         for dir in [root.clone(), temp.path().to_path_buf()] {
-            for clears in [false, true] {
-                let message = resolve(&config, &downloading(&dir), None, clears)
-                    .unwrap_err()
-                    .to_string();
-                assert!(
-                    message.contains("lies in the download directory")
-                        && message.contains("--download-dir"),
-                    "{message}"
-                );
-                assert!(!root.exists(), "the refusal made the storage root");
-            }
+            let message = resolve(&config, &downloading(&dir), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("lies in the download directory")
+                    && message.contains("--download-dir"),
+                "{message}"
+            );
+            assert!(!root.exists(), "the refusal made the storage root");
         }
 
         let inside = root.join("snapshot");
-        let (_, resolved) = resolve(&config, &downloading(&inside), None, false).unwrap();
+        let (_, resolved) = resolve(&config, &downloading(&inside), None).unwrap();
         assert_eq!(resolved, inside);
-
-        let message = resolve(&config, &downloading(&inside), None, true)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            message.contains("the download directory")
-                && message.contains("which `--force` clears")
-                && message.contains("download outside the storage root")
-                && message.contains("--continue --skip-download, without --force"),
-            "{message}"
-        );
     }
 
     /// The download directory and the storage root are made before they are
@@ -549,7 +471,7 @@ mod tests {
                 .iter()
                 .fold(temp.path().to_path_buf(), |p, c| p.join(c));
 
-            let message = resolve(&config, &downloading(&dir), None, false)
+            let message = resolve(&config, &downloading(&dir), None)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -598,12 +520,12 @@ mod tests {
         config.storage.path = dangling;
         let dir = temp.path().join("newdl");
 
-        assert!(resolve(&config, &downloading(&dir), None, false).is_err());
+        assert!(resolve(&config, &downloading(&dir), None).is_err());
         assert!(!dir.exists(), "the failure left {}", dir.display());
     }
 
     /// A download directory named through `..` out of the storage root is
-    /// the directory beside it, which `--force` doesn't take.
+    /// the directory beside it.
     #[test]
     fn a_download_directory_named_through_the_root_lies_beside_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -611,313 +533,12 @@ mod tests {
         std::fs::create_dir_all(&config.storage.path).unwrap();
 
         let through = config.storage.path.join("..").join("snapshot");
-        let (_, resolved) = resolve(&config, &downloading(&through), None, true).unwrap();
+        let (_, resolved) = resolve(&config, &downloading(&through), None).unwrap();
 
         assert_eq!(
             std::fs::canonicalize(resolved).unwrap(),
             std::fs::canonicalize(temp.path().join("snapshot")).unwrap()
         );
-    }
-
-    /// Under `--force`, the download directory is read through the links
-    /// already at the names the download writes: one whose `immutable`
-    /// directory, or a file in it, links into the storage root is refused
-    /// before the clear, naming the link, and so is one whose `immutable`
-    /// directory links to a directory elsewhere whose files link there, and
-    /// one whose `protocolMagicId` or `clean` links there, with a range and
-    /// without. Without a clear, it lies beside the stores. A link back to
-    /// the directory it is in is read once.
-    #[cfg(unix)]
-    #[test]
-    fn under_a_clear_the_download_directory_is_read_through_its_links() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let config = config_over(temp.path());
-        let kept = config.storage.path.join("snapshot").join("immutable");
-        immutable_files(&kept, [0, 1]);
-
-        let linked = temp.path().join("linked");
-        std::fs::create_dir_all(&linked).unwrap();
-        symlink(&kept, linked.join("immutable")).unwrap();
-
-        let link_each_file = |dir: &Path| {
-            std::fs::create_dir_all(dir).unwrap();
-            for entry in std::fs::read_dir(&kept).unwrap() {
-                let file = entry.unwrap().path();
-                symlink(&file, dir.join(file.file_name().unwrap())).unwrap();
-            }
-        };
-
-        let each = temp.path().join("each");
-        link_each_file(&each.join("immutable"));
-
-        let nested = temp.path().join("nested");
-        std::fs::create_dir_all(&nested).unwrap();
-        link_each_file(&temp.path().join("outside").join("imm"));
-        symlink(
-            temp.path().join("outside").join("imm"),
-            nested.join("immutable"),
-        )
-        .unwrap();
-
-        let beside = |dir: &str, name: &str| {
-            let dir = temp.path().join(dir);
-            immutable_files(&dir.join("immutable"), [0, 1]);
-            symlink(config.storage.path.join("x").join(name), dir.join(name)).unwrap();
-            dir
-        };
-
-        let magic = beside("magic", "protocolMagicId");
-        let marked = beside("marked", "clean");
-
-        for (dir, link) in [
-            (&linked, linked.join("immutable")),
-            (&each, each.join("immutable")),
-            (&nested, nested.join("immutable")),
-            (&magic, magic.join("protocolMagicId")),
-            (&marked, marked.join("clean")),
-        ] {
-            for start in [Some(2), None] {
-                let mut args = downloading(dir);
-                args.download_start = start;
-
-                let message = resolve(&config, &args, None, true).unwrap_err().to_string();
-                assert!(
-                    message.contains(&format!("the link {}", link.display()))
-                        && message.contains("which `--force` clears"),
-                    "{start:?}: {message}"
-                );
-
-                assert!(resolve(&config, &args, None, false).is_ok(), "{start:?}");
-            }
-        }
-
-        let looped = temp.path().join("looped");
-        immutable_files(&looped.join("immutable"), [0, 1]);
-        symlink(
-            looped.join("immutable"),
-            looped.join("immutable").join("loop"),
-        )
-        .unwrap();
-        resolve(&config, &downloading(&looped), None, true).unwrap();
-    }
-
-    /// Under `--force`, only the names the download writes in the download
-    /// directory are read, among them its `immutable` directory, the one the
-    /// replay reads: what lies beside them, as a volume's `lost+found` or
-    /// `.Trashes`, is never read, whatever links it holds. In `immutable`, a
-    /// directory that can't be searched holds nothing the run reads, and nor
-    /// does a link through one, so both are passed over. One that can be
-    /// searched but not listed is refused, since what is reached through it
-    /// can't be told, and so is a download directory that can't be listed
-    /// whose `immutable` directory links into the root. Any other error
-    /// reading the source is named as it is.
-    #[cfg(unix)]
-    #[test]
-    fn under_a_clear_a_directory_that_cant_be_listed_is_refused_unless_it_cant_be_searched() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
-        let temp = tempfile::tempdir().unwrap();
-        let config = config_over(temp.path());
-        let kept = config.storage.path.join("snapshot").join("immutable");
-        immutable_files(&kept, [0, 1]);
-
-        let volume = temp.path().join("volume");
-        std::fs::create_dir_all(volume.join("immutable")).unwrap();
-        let lost = volume.join("lost+found");
-        std::fs::create_dir_all(&lost).unwrap();
-        let trashes = volume.join(".Trashes");
-        std::fs::create_dir_all(&trashes).unwrap();
-        symlink(&kept, trashes.join("kept")).unwrap();
-
-        let unsearched = temp.path().join("unsearched");
-        let locked = unsearched.join("immutable").join("lost+found");
-        std::fs::create_dir_all(&locked).unwrap();
-
-        let through = temp.path().join("through");
-        std::fs::create_dir_all(through.join("immutable")).unwrap();
-        let sealed = temp.path().join("outside").join("sealed");
-        let tree = temp.path().join("outside").join("tree");
-        std::fs::create_dir_all(&sealed).unwrap();
-        std::fs::create_dir_all(&tree).unwrap();
-        symlink(sealed.join("kept"), tree.join("kept")).unwrap();
-        symlink(&tree, through.join("immutable").join("extra")).unwrap();
-
-        let searched = temp.path().join("searched");
-        std::fs::create_dir_all(&searched).unwrap();
-        symlink(&kept, searched.join("immutable")).unwrap();
-
-        let unlisted = temp.path().join("unlisted").join("immutable");
-        std::fs::create_dir_all(&unlisted).unwrap();
-        symlink(kept.join("00000.chunk"), unlisted.join("00000.chunk")).unwrap();
-
-        let mode = |dir: &Path, mode| {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap()
-        };
-
-        let modes = [
-            (&lost, 0o000),
-            (&trashes, 0o1311),
-            (&locked, 0o000),
-            (&sealed, 0o000),
-            (&searched, 0o311),
-            (&unlisted, 0o311),
-        ];
-
-        for (dir, bits) in modes {
-            mode(dir, bits);
-        }
-
-        // Permissions don't bind a superuser, who lists them all anyway.
-        let bound = std::fs::read_dir(&lost).is_err();
-
-        let passed = [&volume, &unsearched, &through]
-            .map(|dir| resolve(&config, &downloading(dir), None, true).map(drop));
-        let linked = resolve(&config, &downloading(&searched), None, true).map(drop);
-        let refused = resolve(
-            &config,
-            &downloading(unlisted.parent().unwrap()),
-            None,
-            true,
-        )
-        .map(drop);
-
-        for (dir, _) in modes {
-            mode(dir, 0o755);
-        }
-
-        let said = |result: miette::Result<()>| {
-            result
-                .unwrap_err()
-                .chain()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(": ")
-        };
-
-        let message = said(linked);
-        assert!(
-            message.contains("which `--force` clears")
-                && message.contains(&format!(
-                    "the link {}",
-                    searched.join("immutable").display()
-                )),
-            "{message}"
-        );
-
-        let file = temp.path().join("snapfile");
-        std::fs::write(&file, []).unwrap();
-        let message = said(resolve(&config, &downloading(&file), None, true).map(drop));
-        assert!(
-            message.contains(&format!("reading {}", file.join("immutable").display()))
-                && !message.contains("can be searched"),
-            "{message}"
-        );
-
-        if !bound {
-            return;
-        }
-
-        for result in passed {
-            result.unwrap();
-        }
-
-        let message = said(refused);
-        assert!(
-            message.contains("which `--force` clears")
-                && message.contains("can be searched but not listed")
-                && message.contains(&unlisted.display().to_string())
-                && message.contains("make it readable"),
-            "{message}"
-        );
-    }
-
-    /// Under `--force`, the immutable files a download that ends early
-    /// leaves as they are must read whole, every one the replay reads on
-    /// into, which is all but the last file there: a cut or missing one is
-    /// refused before anything is cleared, with a range and with only an
-    /// end, while the last, here the empty chunk a node is still writing,
-    /// is never read. Without a clear, the replay finds out.
-    #[test]
-    fn under_a_clear_the_files_past_the_download_end_read_whole() {
-        use dolos_testing::{
-            blocks::write_immutable_chunks,
-            synthetic::{build_synthetic_blocks, SyntheticBlockConfig},
-        };
-
-        let temp = tempfile::tempdir().unwrap();
-        let config = config_over(temp.path());
-        let dir = temp.path().join("snapshot");
-        let immutable = dir.join("immutable");
-        std::fs::create_dir_all(&immutable).unwrap();
-
-        let (blocks, _, _) = build_synthetic_blocks(SyntheticBlockConfig {
-            block_count: 4,
-            slot: 0,
-            start_block: 0,
-            ..Default::default()
-        });
-        let write = || {
-            write_immutable_chunks(
-                &immutable,
-                &[&blocks[..1], &blocks[1..2], &blocks[2..3], &blocks[3..]],
-            )
-        };
-
-        let cut = |number: u64| {
-            let path = immutable.join(format!("{number:05}.chunk"));
-            let bytes = std::fs::read(&path).unwrap();
-            std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        };
-
-        let ending = |start: Option<u64>, end: u64| {
-            let mut args = downloading(&dir);
-            args.download_start = start;
-            args.download_end = Some(end);
-            args
-        };
-
-        let refused = |args: &Args| {
-            let report = resolve(&config, args, None, true).unwrap_err();
-            report
-                .chain()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(": ")
-        };
-
-        for args in [ending(Some(0), 1), ending(None, 1)] {
-            write();
-            assert!(resolve(&config, &args, None, true).is_ok());
-
-            cut(2);
-            let message = refused(&args);
-            assert!(
-                message.contains("--download-end 1 leaves")
-                    && message.contains("immutable file 2 in")
-                    && message.contains("doesn't read whole")
-                    && message.contains("up to file 4"),
-                "{message}"
-            );
-            assert!(resolve(&config, &args, None, false).is_ok());
-
-            assert!(resolve(&config, &ending(args.download_start, 2), None, true).is_ok());
-        }
-
-        write();
-        cut(1);
-        assert!(refused(&ending(None, 0)).contains("immutable file 1 in"));
-
-        write();
-        for extension in ["chunk", "primary", "secondary"] {
-            std::fs::remove_file(immutable.join(format!("00002.{extension}"))).unwrap();
-        }
-        assert!(refused(&ending(None, 1)).contains("immutable file 2 in"));
-
-        write();
-        cut(3);
-        assert!(refused(&ending(None, 1)).contains("immutable file 3 in"));
     }
 
     /// Write immutable files `numbers`, each holding no blocks.
@@ -950,7 +571,7 @@ mod tests {
         let mut args = downloading(&dir);
         args.download_start = Some(2);
 
-        let refused = |args: &Args| resolve(&config, args, None, false).unwrap_err().to_string();
+        let refused = |args: &Args| resolve(&config, args, None).unwrap_err().to_string();
 
         let message = refused(&args);
         assert!(
@@ -972,7 +593,7 @@ mod tests {
         assert!(refused(&args).contains("immutable file 1 in"));
 
         immutable_files(&immutable, [1]);
-        assert!(resolve(&config, &args, None, false).is_ok());
+        assert!(resolve(&config, &args, None).is_ok());
 
         std::fs::remove_dir_all(&dir).unwrap();
         immutable_files(&immutable, [1, 2]);
@@ -995,22 +616,22 @@ mod tests {
         );
 
         args.download_end = Some(4);
-        assert!(resolve(&config, &args, None, false).is_ok());
+        assert!(resolve(&config, &args, None).is_ok());
 
         args.download_end = None;
         args.replay.resume = true;
-        assert!(resolve(&config, &args, None, false).is_ok());
+        assert!(resolve(&config, &args, None).is_ok());
 
         args.replay.resume = false;
         args.download_start = Some(0);
-        assert!(resolve(&config, &args, None, false).is_ok());
+        assert!(resolve(&config, &args, None).is_ok());
     }
 
     /// The files a later download start skips are read to their ends, so
     /// that one cut short, as an overwritten or interrupted file leaves it,
-    /// is refused before `--force` clears anything rather than found by the
-    /// replay after it: a chunk cut with its index files intact, and a cut
-    /// secondary index, through either way of starting later.
+    /// is refused before the download rather than found by the replay after
+    /// it: a chunk cut with its index files intact, and a cut secondary
+    /// index, through either way of starting later.
     #[test]
     fn the_files_before_a_later_start_read_whole() {
         use dolos_testing::{
@@ -1033,7 +654,7 @@ mod tests {
         let write = || write_immutable_chunks(&immutable, &[&blocks[..2], &blocks[2..]]);
 
         let refused = |args: &Args| {
-            let report = resolve(&config, args, None, true).unwrap_err();
+            let report = resolve(&config, args, None).unwrap_err();
             report
                 .chain()
                 .map(ToString::to_string)
@@ -1053,7 +674,7 @@ mod tests {
 
         for args in [&later, &resumed] {
             write();
-            assert!(resolve(&config, args, None, true).is_ok());
+            assert!(resolve(&config, args, None).is_ok());
 
             cut("00001.chunk", blocks[2].len() / 2);
             let message = refused(args);
@@ -1096,32 +717,5 @@ mod tests {
         config.storage.state.path = None;
         delete_snapshot(&config, &dir).unwrap();
         assert!(!dir.exists(), "the snapshot outlived the delete");
-    }
-
-    /// The prompted path parses no arguments and still reads the
-    /// environment, with every other flag at its default.
-    #[cfg(feature = "utils")]
-    #[test]
-    fn the_environment_reaches_the_flags() {
-        let _guard = crate::common::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        std::env::set_var("DOLOS_MITHRIL_AGGREGATOR", "https://aggregator.example");
-        std::env::set_var("DOLOS_MITHRIL_GENESIS_VKEY", "5b31");
-
-        let parsed = super::super::from_environment::<Args>();
-
-        std::env::remove_var("DOLOS_MITHRIL_AGGREGATOR");
-        std::env::remove_var("DOLOS_MITHRIL_GENESIS_VKEY");
-
-        let args = parsed.unwrap();
-        assert_eq!(
-            args.aggregator.as_deref(),
-            Some("https://aggregator.example")
-        );
-        assert_eq!(args.genesis_vkey.as_deref(), Some("5b31"));
-        assert_eq!(args.download_dir, Args::default().download_dir);
-        assert_eq!(args.replay.chunk_size, Args::default().replay.chunk_size);
     }
 }

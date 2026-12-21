@@ -24,7 +24,6 @@ const TREE: &[&[&str]] = &[
     &["health"],
     &["bootstrap"],
     &["bootstrap", "mithril"],
-    &["bootstrap", "stelae"],
     &["bootstrap", "immutabledb"],
     &["sync"],
     &["sync", "catchup"],
@@ -62,6 +61,7 @@ const REMOVED: &[&[&str]] = &[
     &["eval"],
     &["bootstrap", "relay"],
     &["bootstrap", "snapshot"],
+    &["bootstrap", "stelae"],
     &["data", "summary"],
     &["data", "export"],
     &["data", "import-archive"],
@@ -204,12 +204,12 @@ fn every_help_matches_its_fixture() {
     assert_eq!(present, named, "fixtures for commands outside the tree");
 }
 
-/// `bootstrap stelae` and `immutabledb` are built without the `mithril`
+/// `bootstrap` and `bootstrap immutabledb` are built without the `mithril`
 /// feature; only `bootstrap mithril` needs it.
 #[test]
 #[cfg(feature = "utils")]
 fn bootstrap_lists_its_sources_by_feature() {
-    let mut expected = BTreeSet::from(["stelae".to_owned(), "immutabledb".to_owned()]);
+    let mut expected = BTreeSet::from(["immutabledb".to_owned()]);
 
     if cfg!(feature = "mithril") {
         expected.insert("mithril".to_owned());
@@ -217,9 +217,7 @@ fn bootstrap_lists_its_sources_by_feature() {
 
     assert_eq!(listed(&help(&["bootstrap"])), expected);
 
-    for source in ["stelae", "immutabledb"] {
-        help(&["bootstrap", source]);
-    }
+    help(&["bootstrap", "immutabledb"]);
 
     if !cfg!(feature = "mithril") {
         let output = dolos(&["bootstrap", "mithril", "--help"]);

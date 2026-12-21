@@ -1,4 +1,4 @@
-compatibility = "v2-beta.1"
+compatibility = "v2-beta.6"
 
 [chain]
 protocol = "cardano"

@@ -170,8 +170,8 @@ impl Placed {
 /// inside a store. Without a clear, a directory may lie in the storage root
 /// beside the stores, as a Mithril download into it does.
 ///
-/// Checked before `--force` clears anything and before a Mithril download
-/// writes, so that a source the run would take costs the operator nothing.
+/// Checked before a Mithril download writes, so that a source the run would
+/// take costs the operator nothing.
 pub(super) fn check_placement(
     config: &RootConfig,
     dirs: &[&Path],
@@ -208,19 +208,14 @@ pub(super) fn check_placement(
 
 /// The ImmutableDB of the Cardano node database `db`, once it is known that
 /// a replay can read it: placed apart from the storage the replay fills,
-/// holding blocks, and, for a replay from the origin, starting there; and,
-/// when `clears`, out of the reach of the clear, with every chunk from the
-/// origin to the tip there and whole.
+/// holding blocks, and, for a replay from the origin, starting there.
 ///
-/// Checked before `--force` clears anything, so that a source the clear
-/// would take, or one that isn't a whole database, costs the operator
-/// nothing. A resumed replay needs no origin: it reads on from its committed
+/// A resumed replay needs no origin: it reads on from its committed
 /// position, as a Mithril download from a later immutable file allows.
 pub(super) fn check_database(
     config: &RootConfig,
     db: &Path,
     resume: bool,
-    clears: bool,
 ) -> miette::Result<PathBuf> {
     let path = db.join("immutable");
 
@@ -233,55 +228,17 @@ pub(super) fn check_database(
 
     check_placement(config, &[db, &path], Placed::Database)?;
 
-    if clears {
-        super::refuse_what_the_clear_takes(
-            config,
-            &path,
-            std::slice::from_ref(&path),
-            "the ImmutableDB",
-            "the replay",
-            "move the database out of the storage root, or resume the replay a stop left over \
-             it with --continue, without --force",
-        )?;
-    }
-
     read_tip(&path)?;
 
     if !resume {
         check_origin(&path)?;
     }
 
-    if clears {
-        check_chunks(&path)?;
-    }
-
     Ok(path)
 }
 
-/// Refuse an ImmutableDB at `path` that a replay from the origin would stop
-/// short in: one with a chunk missing on the way to its tip, or a chunk that
-/// doesn't read whole.
-fn check_chunks(path: &Path) -> miette::Result<()> {
-    for (number, name) in chunks(path).iter().enumerate() {
-        if *name != format!("{number:05}") {
-            miette::bail!(
-                "chunk {number:05} of the ImmutableDB at {} is missing",
-                path.display()
-            );
-        }
-
-        check_whole(path, name).with_context(|| {
-            format!(
-                "chunk {name} of the ImmutableDB at {} doesn't read whole",
-                path.display()
-            )
-        })?;
-    }
-
-    Ok(())
-}
-
 /// The bytes of an entry of a secondary index.
+#[cfg(any(feature = "mithril", test))]
 const SECONDARY_ENTRY: u64 = 56;
 
 /// Refuse immutable file `name` at `path` unless it reads whole: its primary
@@ -292,6 +249,7 @@ const SECONDARY_ENTRY: u64 = 56;
 /// pallas reads an immutable file lazily, so one cut short opens, and fails
 /// only when the replay reaches the cut. This reads the ends alone, which
 /// are what a cut takes.
+#[cfg(any(feature = "mithril", test))]
 pub(super) fn check_whole(path: &Path, name: &str) -> miette::Result<()> {
     let [primary, secondary, chunk] =
         ["primary", "secondary", "chunk"].map(|extension| path.join(format!("{name}.{extension}")));
@@ -345,6 +303,7 @@ pub(super) fn check_whole(path: &Path, name: &str) -> miette::Result<()> {
 
 /// The length of `file`, and its bytes from the offset `start` gives for
 /// that length to its end; none when it gives none.
+#[cfg(any(feature = "mithril", test))]
 fn read_from(
     file: &Path,
     start: &dyn Fn(u64) -> Option<u64>,
@@ -409,12 +368,6 @@ fn chunks(path: &Path) -> Vec<String> {
     names.pop();
 
     names
-}
-
-/// The number of the last chunk file at `path`, the one pallas doesn't read.
-#[cfg(feature = "mithril")]
-pub(super) fn last_chunk(path: &Path) -> Option<u64> {
-    chunk_files(path).last()?.parse().ok()
 }
 
 /// The names of the chunk files at `path`, in order.
@@ -907,7 +860,7 @@ mod tests {
         let immutable = db.join("immutable");
 
         let refused = |resume| {
-            check_database(&config, &db, resume, false)
+            check_database(&config, &db, resume)
                 .expect_err("the database was accepted")
                 .to_string()
         };
@@ -918,10 +871,7 @@ mod tests {
         assert!(refused(false).contains("holds no blocks"));
 
         database(&db, &[&blocks[..2], &blocks[2..]]);
-        assert_eq!(
-            check_database(&config, &db, false, false).unwrap(),
-            immutable
-        );
+        assert_eq!(check_database(&config, &db, false).unwrap(), immutable);
 
         for chunk in ["00000", "00001"] {
             let secondary = immutable.join(format!("{chunk}.secondary"));
@@ -952,7 +902,7 @@ mod tests {
             std::fs::remove_file(immutable.join(file)).unwrap();
         }
         assert!(refused(false).contains("does not start at the chain's origin"));
-        assert!(check_database(&config, &db, true, false).is_ok());
+        assert!(check_database(&config, &db, true).is_ok());
     }
 
     /// A database the bootstrap would write under, or one inside a store it
@@ -1091,9 +1041,7 @@ mod tests {
         let mut config = config_over(temp.path());
         config.storage.archive.blocks_path = Some(elsewhere.join("immutable").join("blocks"));
 
-        let message = check_database(&config, &db, false, false)
-            .unwrap_err()
-            .to_string();
+        let message = check_database(&config, &db, false).unwrap_err().to_string();
         assert!(
             message.contains("the block segments at") && message.contains("lies in the database"),
             "{message}"
@@ -1188,133 +1136,6 @@ mod tests {
             message.contains("reading") && message.contains("00001.secondary"),
             "{message}"
         );
-    }
-
-    /// Under `--force`, every chunk from the origin to the tip must be there
-    /// and read whole, or the clear would leave the node to a replay that
-    /// stops at the first that doesn't. Without it, the replay finds out.
-    #[test]
-    fn under_a_clear_every_chunk_reads_whole() {
-        let temp = tempfile::tempdir().unwrap();
-        let config = config_over(temp.path());
-        let blocks = chain(6);
-        let db = temp.path().join("db");
-        let immutable = db.join("immutable");
-        let write = || database(&db, &[&blocks[..2], &blocks[2..4], &blocks[4..]]);
-        write();
-
-        assert!(check_database(&config, &db, false, true).is_ok());
-
-        let chunk = immutable.join("00001.chunk");
-        let bytes = std::fs::read(&chunk).unwrap();
-        std::fs::write(&chunk, &bytes[..blocks[2].len() / 2]).unwrap();
-
-        let message = chain_of(check_database(&config, &db, false, true).map(drop));
-        assert!(
-            message.contains("chunk 00001 of the ImmutableDB")
-                && message.contains("doesn't read whole")
-                && message.contains("before its last block"),
-            "{message}"
-        );
-        assert!(check_database(&config, &db, false, false).is_ok());
-
-        write();
-        for extension in ["chunk", "primary", "secondary"] {
-            std::fs::remove_file(immutable.join(format!("00001.{extension}"))).unwrap();
-        }
-
-        let message = chain_of(check_database(&config, &db, false, true).map(drop));
-        assert!(
-            message.contains("chunk 00001 of the ImmutableDB") && message.contains("is missing"),
-            "{message}"
-        );
-    }
-
-    /// Under `--force`, an ImmutableDB the clear would take is refused,
-    /// whatever names it: one in the storage root, one a link leads into the
-    /// root, through a chain of links or `..` included, and one whose chunk
-    /// is a link there. A database beside the root is not, whatever `..`
-    /// its path goes through.
-    #[cfg(unix)]
-    #[test]
-    fn a_database_the_clear_would_take_is_refused() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let config = config_over(temp.path());
-        let root = config.storage.path.clone();
-        let blocks = chain(4);
-
-        let check = |db: &Path| {
-            check_database(&config, db, false, true)
-                .err()
-                .map(|error| error.to_string())
-        };
-
-        let outside = temp.path().join("db");
-        database(&outside, &[&blocks]);
-        let inside = root.join("snapshot");
-        database(&inside, &[&blocks]);
-
-        assert_eq!(check(&outside), None);
-        let message = check(&inside).unwrap();
-        assert!(message.contains("which `--force` clears"), "{message}");
-
-        let linked = temp.path().join("linked");
-        std::fs::create_dir_all(&linked).unwrap();
-        symlink(inside.join("immutable"), linked.join("immutable")).unwrap();
-        assert!(check(&linked).is_some_and(|m| m.contains("which `--force` clears")));
-
-        symlink(&outside, root.join("hop")).unwrap();
-        let chained = temp.path().join("chained");
-        symlink(root.join("hop"), &chained).unwrap();
-        assert!(check(&chained).is_some_and(|m| m.contains("which `--force` clears")));
-
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        let back = temp.path().join("back");
-        symlink(root.join("sub").join("..").join("..").join("db"), &back).unwrap();
-        assert!(check(&back).is_some_and(|m| m.contains("which `--force` clears")));
-
-        let chunked = temp.path().join("chunked");
-        database(&chunked, &[&blocks]);
-        let chunk = chunked.join("immutable").join("00000.chunk");
-        std::fs::rename(&chunk, root.join("00000.chunk")).unwrap();
-        symlink(root.join("00000.chunk"), &chunk).unwrap();
-        let message = check(&chunked).unwrap();
-        assert!(
-            message.contains(&format!("the link {}", chunk.display()))
-                && message.contains("which `--force` clears"),
-            "{message}"
-        );
-
-        let around = dolos::storage::resolve_parent_dirs(&root.join("..").join("db")).unwrap();
-        assert_eq!(check(&around), None);
-    }
-
-    /// Another name for the storage root, the macOS firmlink alias or another
-    /// case on a case-insensitive volume, is the root to the clear.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_second_name_for_the_root_is_the_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let config = config_over(temp.path());
-        let root = std::fs::canonicalize(temp.path()).unwrap().join("data");
-        let blocks = chain(4);
-        database(&root.join("snapshot"), &[&blocks]);
-
-        let alias = Path::new("/System/Volumes/Data").join(root.strip_prefix("/").unwrap());
-        let upper = root.with_file_name("DATA");
-
-        for name in [alias, upper] {
-            if !name.is_dir() {
-                continue;
-            }
-
-            let message = check_database(&config, &name.join("snapshot"), false, true)
-                .unwrap_err()
-                .to_string();
-            assert!(message.contains("which `--force` clears"), "{message}");
-        }
     }
 
     /// An open that fails to open the stores, so that its error is a real

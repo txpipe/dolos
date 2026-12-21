@@ -131,8 +131,8 @@ const ARCHIVE: &[Store] = &[Store::Archive];
 const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Every command in the tree that opens the state or the archive, beside
-/// the stores it opens. `data reset` clears storage without opening it, and
-/// `bootstrap --force` is the remedy a refusal names. An in-place
+/// the stores it opens. `data reset` clears storage without opening it, and is
+/// the remedy a refusal names before re-bootstrapping. An in-place
 /// `data rebuild` opens only the archive: the state it replaces is removed
 /// unread, as `--yes` confirms.
 const OPENERS: &[(&[&str], &[Store])] = &[
@@ -159,9 +159,7 @@ const OPENERS: &[(&[&str], &[Store])] = &[
     (&["cache", "clear", "--all"], BOTH),
     (&["cache", "stats"], BOTH),
     (&["cache", "verify"], BOTH),
-    (&["bootstrap", "stelae"], BOTH),
-    (&["bootstrap", "stelae", "--skip-if-data"], BOTH),
-    (&["bootstrap", "stelae", "--continue"], BOTH),
+    (&["bootstrap"], BOTH),
     (&["bootstrap", "immutabledb", "--source", "db"], BOTH),
     (&["bootstrap", "mithril"], BOTH),
 ];
@@ -194,7 +192,11 @@ struct Fixture {
 impl Fixture {
     fn new(layout: Layout) -> Self {
         let elsewhere = tempfile::tempdir().unwrap();
-        let node = Node::with_tables(&layout.tables(elsewhere.path()));
+        let tables = format!(
+            "{}\n[bootstrap.stelae]\nsource = \"file:///unused\"\n",
+            layout.tables(elsewhere.path())
+        );
+        let node = Node::with_tables(&tables);
 
         Self {
             node,
@@ -461,10 +463,15 @@ fn every_opener_refuses(fixture: &Fixture, store: Store, case: Case) -> Vec<Stri
         let stderr = flat(&output.stderr);
         let context = format!("{store:?} {case:?} {args:?} (opens {opens:?})");
 
+        let supported = SUPPORTED_CONTRACTS
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let expected = [
             format!("{} store at {path}", store_name(store)),
             case.found(),
-            format!("opens stores that record `{}`", SUPPORTED_CONTRACTS[0]),
+            format!("opens stores that record {supported}"),
         ];
 
         if output.status.success() {
@@ -686,4 +693,42 @@ fn a_refused_archive_elsewhere_stops_every_command() {
 #[test]
 fn a_refused_archive_keeps_its_segments_elsewhere_intact() {
     assert_refusals(Store::Archive, Layout::BlocksElsewhere);
+}
+
+/// Stores created under `v2-beta.1` keep opening across commands without
+/// relabelling them, and a `v2-beta.1` configuration opens them too.
+#[test]
+fn a_v2_beta_1_store_opens_across_commands() {
+    let fixture = Fixture::synced(Layout::Root);
+    fixture.record(Store::State, Case::Identity("v2-beta.1"));
+    fixture.record(Store::Archive, Case::Identity("v2-beta.1"));
+    fixture.declare(Some("v2-beta.1"));
+
+    // `data stats` observes the v2-beta.1 stores, `bootstrap` skips the
+    // restore and seeds the empty WAL, and `sync status` then finds all three
+    // stores healthy and in agreement.
+    for args in [&["data", "stats"][..], &["bootstrap"], &["sync", "status"]] {
+        let output = fixture.run(args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed on v2-beta.1 stores: {}",
+            flat(&output.stderr)
+        );
+        if *args == ["bootstrap"] {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("bootstrap: skipped restore, seeded WAL"),
+                "{stdout}"
+            );
+        }
+    }
+
+    assert_eq!(
+        fixture.recorded(Store::State),
+        (Some("v2-beta.1".to_string()), Some(STORE_FORMAT))
+    );
+    assert_eq!(
+        fixture.recorded(Store::Archive),
+        (Some("v2-beta.1".to_string()), Some(STORE_FORMAT))
+    );
 }
