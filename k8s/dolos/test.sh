@@ -41,6 +41,15 @@ pod_header_of() {
 container_section_of() {
     awk -v start="$1" -v end="$2" '$0 == start {s=1; next} s && $0 == end {exit} s' "$3"
 }
+assert_bootstrap_init() {
+    _label=$1
+    _file=$2
+    grep -Fxq '      initContainers:' "$_file" || fail "$_label should render initContainers"
+    _init=$(container_section_of "        - name: bootstrap" "      containers:" "$_file")
+    test -n "$_init" || fail "$_label missing bootstrap init container"
+    printf '%s\n' "$_init" | grep -Fxq '          command: [dolos]' || fail "$_label init container command must be [dolos]"
+    printf '%s\n' "$_init" | grep -Fxq '          args: [-c, /etc/config/dolos.toml, bootstrap]' || fail "$_label init container args"
+}
 volumes_section_of() {
     awk '/^      volumes:$/{s=1; next} s && /^  volumeClaimTemplates:$/{exit} s' "$1"
 }
@@ -179,8 +188,8 @@ helm template t "$CHART" --values "$VALUES" \
 config_of "$OUT/snapshot-file.yaml" | grep -Fxq 'source = "file:///var/data/snapshots/preview"' ||
     fail "file:// snapshot.source not rendered"
 
-# R4: both warm lists, everyStart-only without snapshot, disabled init, and
-# rolling history with off-chain everyStart (R5 moved to Dolos).
+# R4: both warm lists, isolated snapshot-only / oncePerVolume-only / everyStart-only
+# activation, disabled init, and rolling history with off-chain everyStart (R5 moved to Dolos).
 helm template t "$CHART" --values "$VALUES" \
     --set 'cacheWarm.oncePerVolume={totals,assets}' \
     --set 'cacheWarm.everyStart={pool-offchain,drep-offchain,proposal-offchain}' >"$OUT/warm-both.yaml"
@@ -194,6 +203,31 @@ toml_table_of '[bootstrap.cache]' "$OUT/warm-both.toml" >"$OUT/warm-both.got"
 diff -u "$OUT/warm-both.expected" "$OUT/warm-both.got" || fail "both warm lists in [bootstrap.cache]"
 
 helm template t "$CHART" --values "$VALUES" \
+    --set snapshot.enabled=true \
+    --set-json 'cacheWarm.oncePerVolume=[]' \
+    --set-json 'cacheWarm.everyStart=[]' >"$OUT/snapshot-only.yaml"
+config_of "$OUT/snapshot-only.yaml" >"$OUT/snapshot-only.toml"
+printf '%s\n' '[bootstrap.stelae]' >"$OUT/snapshot-only.expected"
+toml_table_of '[bootstrap.stelae]' "$OUT/snapshot-only.toml" >"$OUT/snapshot-only.got"
+diff -u "$OUT/snapshot-only.expected" "$OUT/snapshot-only.got" || fail "snapshot-only [bootstrap.stelae]"
+grep -Fq '[bootstrap.cache]' "$OUT/snapshot-only.toml" && fail "snapshot-only rendered [bootstrap.cache]"
+assert_bootstrap_init "snapshot-only" "$OUT/snapshot-only.yaml"
+
+helm template t "$CHART" --values "$VALUES" \
+    --set snapshot.enabled=false \
+    --set 'cacheWarm.oncePerVolume={totals}' \
+    --set-json 'cacheWarm.everyStart=[]' >"$OUT/warm-once-only.yaml"
+config_of "$OUT/warm-once-only.yaml" >"$OUT/warm-once-only.toml"
+grep -Fq '[bootstrap.stelae]' "$OUT/warm-once-only.toml" && fail "oncePerVolume-only rendered [bootstrap.stelae]"
+cat >"$OUT/warm-once-only.expected" <<'EOF'
+[bootstrap.cache]
+once = ["totals"]
+EOF
+toml_table_of '[bootstrap.cache]' "$OUT/warm-once-only.toml" >"$OUT/warm-once-only.got"
+diff -u "$OUT/warm-once-only.expected" "$OUT/warm-once-only.got" || fail "oncePerVolume-only [bootstrap.cache]"
+assert_bootstrap_init "oncePerVolume-only" "$OUT/warm-once-only.yaml"
+
+helm template t "$CHART" --values "$VALUES" \
     --set snapshot.enabled=false \
     --set-json 'cacheWarm.oncePerVolume=[]' \
     --set 'cacheWarm.everyStart={pool-offchain}' >"$OUT/warm-every-only.yaml"
@@ -205,7 +239,7 @@ every_start = ["pool-offchain"]
 EOF
 toml_table_of '[bootstrap.cache]' "$OUT/warm-every-only.toml" >"$OUT/warm-every-only.got"
 diff -u "$OUT/warm-every-only.expected" "$OUT/warm-every-only.got" || fail "everyStart-only [bootstrap.cache]"
-grep -Fxq '      initContainers:' "$OUT/warm-every-only.yaml" || fail "everyStart-only should render initContainers"
+assert_bootstrap_init "everyStart-only" "$OUT/warm-every-only.yaml"
 
 helm template t "$CHART" --values "$VALUES" \
     --set snapshot.enabled=false \
@@ -668,10 +702,12 @@ test "$(sum "$OUT/default.yaml")" = "$(sum "$OUT/labels.yaml")" || fail "a label
 
 # Optional end-to-end validation with `dolos config check` when dolos is on PATH.
 if command -v dolos >/dev/null 2>&1; then
-    for cfg in example default snapshot-full warm-both no-init rolling-offchain; do
+    checked=0
+    for cfg in example default snapshot-full warm-both snapshot-only warm-once-only warm-every-only no-init rolling-offchain; do
         dolos -c "$OUT/$cfg.toml" config check >/dev/null || fail "dolos config check failed for $cfg.toml"
+        checked=$((checked + 1))
     done
-    echo "dolos config check: passed on 6 rendered configs"
+    echo "dolos config check: passed on $checked rendered configs"
 else
     echo "dolos not on PATH; skipping dolos config check"
 fi
