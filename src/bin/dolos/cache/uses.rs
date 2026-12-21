@@ -8,6 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use dolos_cardano::{
     eras::load_era_summary,
+    networks::KnownNetwork,
     periods::{
         assets::{
             assets_watermark, build_asset_entry, count_unindexed, first_mint_slot, sealed_subjects,
@@ -88,13 +89,28 @@ impl std::str::FromStr for AnchorsOrigin {
     }
 }
 
-/// Outside archive options forwarded from `dolos cache warm`.
+/// Outside archive options forwarded from `dolos cache warm` or `dolos
+/// bootstrap`.
 #[derive(Debug, Clone, Default)]
 pub struct OutsideSource {
     pub origin: Option<AnchorsOrigin>,
     pub insecure: bool,
     #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
     pub credentials: CredentialArgs,
+    /// When true, `origin` was already resolved from `[bootstrap]` and
+    /// `[chain]`, so `None` means no anchors repository exists rather than
+    /// guessing from genesis magic, and `network` is the configured known
+    /// network.
+    #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
+    pub pre_resolved: bool,
+    /// When true on an `oci://` repository, an absent anchors snapshot is a
+    /// benign skip (the network's official default) rather than a failure.
+    #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
+    pub allow_absent: bool,
+    #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
+    pub scratch_dir: Option<PathBuf>,
+    #[cfg_attr(not(feature = "minibf"), allow(dead_code))]
+    pub network: Option<&'static KnownNetwork>,
     #[cfg(all(test, feature = "minibf"))]
     pub(crate) test_opts: offchain::TestSourceOpts,
 }
@@ -105,6 +121,26 @@ impl OutsideSource {
             origin,
             insecure,
             credentials,
+            ..Self::default()
+        }
+    }
+
+    pub fn for_bootstrap(
+        origin: Option<AnchorsOrigin>,
+        insecure: bool,
+        credentials: CredentialArgs,
+        allow_absent: bool,
+        scratch_dir: Option<PathBuf>,
+        network: Option<&'static KnownNetwork>,
+    ) -> Self {
+        Self {
+            origin,
+            insecure,
+            credentials,
+            pre_resolved: true,
+            allow_absent,
+            scratch_dir,
+            network,
             #[cfg(all(test, feature = "minibf"))]
             test_opts: offchain::TestSourceOpts::default(),
         }

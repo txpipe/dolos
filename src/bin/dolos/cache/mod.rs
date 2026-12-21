@@ -172,7 +172,7 @@ pub async fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
 
 /// The domain the cache commands work on, once no other process holds the
 /// cache file.
-fn open_offline(config: &RootConfig) -> miette::Result<dolos::adapters::DomainAdapter> {
+pub(crate) fn open_offline(config: &RootConfig) -> miette::Result<dolos::adapters::DomainAdapter> {
     ensure_offline(&config.storage)?;
     crate::common::setup_domain(config)
 }
@@ -213,7 +213,7 @@ pub struct Namespaces<D> {
 }
 
 impl<D: Domain> Namespaces<D> {
-    fn use_of(&self, name: &str) -> miette::Result<Arc<dyn CacheUse<D>>> {
+    pub(crate) fn use_of(&self, name: &str) -> miette::Result<Arc<dyn CacheUse<D>>> {
         self.check_on(name)?;
 
         if let Some(found) = self.uses.iter().find(|x| x.namespace() == name) {
@@ -457,6 +457,16 @@ where
     .await
 }
 
+/// Whether a full scan updates the durable `cache-warmed` stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarmRecord {
+    /// Clear any prior stamp before a scan and stamp on zero-failure completion
+    /// (`dolos cache warm` and `[bootstrap.cache].once`).
+    Stamp,
+    /// Never stamp the namespace (`[bootstrap.cache].every_start`).
+    DoNotStamp,
+}
+
 /// [`warm_from`] at `pace`.
 pub async fn warm_paced_from<D, T>(
     domain: &D,
@@ -465,6 +475,33 @@ pub async fn warm_paced_from<D, T>(
     source: &Source,
     outside: &OutsideSource,
     pace: Pace,
+) -> miette::Result<Warmed>
+where
+    D: Domain<Cache = TieredCache<T>>,
+    T: CacheDiskTier,
+{
+    warm_paced_from_recording(
+        domain,
+        namespaces,
+        namespace,
+        source,
+        outside,
+        pace,
+        WarmRecord::Stamp,
+    )
+    .await
+}
+
+/// [`warm_paced_from`] with explicit control over whether `cache-warmed` is
+/// stamped.
+pub(crate) async fn warm_paced_from_recording<D, T>(
+    domain: &D,
+    namespaces: &Namespaces<D>,
+    namespace: &str,
+    source: &Source,
+    outside: &OutsideSource,
+    pace: Pace,
+    record: WarmRecord,
 ) -> miette::Result<Warmed>
 where
     D: Domain<Cache = TieredCache<T>>,
@@ -505,7 +542,10 @@ where
     };
 
     let disk = domain.cache().disk();
-    if matches!(source, Source::Scan) && disk.warmed(name).into_diagnostic()?.is_some() {
+    if record == WarmRecord::Stamp
+        && matches!(source, Source::Scan)
+        && disk.warmed(name).into_diagnostic()?.is_some()
+    {
         disk.clear_warmed(name).into_diagnostic()?;
         domain.cache().flush().into_diagnostic()?;
     }
@@ -571,7 +611,10 @@ where
         }
     }
 
-    if matches!(source, Source::Scan) && warmed.failed.is_empty() && warmed.no_repository.is_none()
+    if record == WarmRecord::Stamp
+        && matches!(source, Source::Scan)
+        && warmed.failed.is_empty()
+        && warmed.no_repository.is_none()
     {
         if let Some(version) = domain.cache().namespace_version(name) {
             disk.mark_warmed(name, version).into_diagnostic()?;
@@ -2125,6 +2168,87 @@ mod tests {
             .unwrap();
         assert!(warmed.failed.is_empty());
         assert_eq!(domain.cache().disk().warmed(TOTALS.name).unwrap(), None);
+
+        // Full scan with WarmRecord::DoNotStamp does not stamp.
+        let warmed = warm_paced_from_recording(
+            &domain,
+            &namespaces,
+            TOTALS.name,
+            &Source::Scan,
+            &OutsideSource::default(),
+            Pace::default(),
+            WarmRecord::DoNotStamp,
+        )
+        .await
+        .unwrap();
+        assert!(warmed.failed.is_empty());
+        assert_eq!(domain.cache().disk().warmed(TOTALS.name).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn warm_scan_do_not_stamp_fills_local_candidates_without_stamping() {
+        let dir = tempfile::tempdir().unwrap();
+        let domain = minting(dir.path());
+        let namespaces = register(&domain).unwrap();
+
+        let sealed = dolos_cardano::periods::assets::sealed_subjects(&domain).unwrap();
+        assert!(sealed.len() > 1, "{} sealed subjects", sealed.len());
+
+        let disk = domain.cache().disk();
+        assert_eq!(disk.entries(ASSETS.name).unwrap(), 0);
+        assert_eq!(disk.warmed(ASSETS.name).unwrap(), None);
+
+        let warmed = warm_paced_from_recording(
+            &domain,
+            &namespaces,
+            ASSETS.name,
+            &Source::Scan,
+            &OutsideSource::default(),
+            Pace::default(),
+            WarmRecord::DoNotStamp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(warmed.keys, sealed.len() as u64);
+        assert_eq!(warmed.kept, sealed.len() as u64);
+        assert!(warmed.failed.is_empty(), "{:?}", warmed.failed);
+        assert_eq!(disk.entries(ASSETS.name).unwrap(), sealed.len() as u64);
+        for subject in &sealed {
+            assert!(
+                disk.get(ASSETS.name, subject).unwrap().is_some(),
+                "expected persisted asset entry after DoNotStamp scan"
+            );
+        }
+        assert_eq!(disk.warmed(ASSETS.name).unwrap(), None);
+
+        // Removing one candidate entry and re-running with DoNotStamp must
+        // refill it while keeping the namespace unstamped.
+        domain.cache().remove(ASSETS.name, &sealed[0]).unwrap();
+        domain.cache().flush().unwrap();
+        assert!(disk.get(ASSETS.name, &sealed[0]).unwrap().is_none());
+        assert_eq!(
+            disk.entries(ASSETS.name).unwrap(),
+            (sealed.len() - 1) as u64
+        );
+
+        let refilled = warm_paced_from_recording(
+            &domain,
+            &namespaces,
+            ASSETS.name,
+            &Source::Scan,
+            &OutsideSource::default(),
+            Pace::default(),
+            WarmRecord::DoNotStamp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(refilled.keys, sealed.len() as u64);
+        assert_eq!(refilled.kept, 1);
+        assert_eq!(refilled.current, (sealed.len() - 1) as u64);
+        assert!(refilled.failed.is_empty(), "{:?}", refilled.failed);
+        assert!(disk.get(ASSETS.name, &sealed[0]).unwrap().is_some());
+        assert_eq!(disk.entries(ASSETS.name).unwrap(), sealed.len() as u64);
+        assert_eq!(disk.warmed(ASSETS.name).unwrap(), None);
     }
 
     #[tokio::test]

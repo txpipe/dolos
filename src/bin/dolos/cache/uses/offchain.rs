@@ -343,13 +343,17 @@ impl AnchorsSource {
     fn new<D: Domain>(domain: &D, outside: &OutsideSource) -> miette::Result<Self> {
         let genesis = domain.genesis();
         let network_magic = u64::from(genesis.network_magic());
-        let known = KnownNetwork::by_magic(network_magic).filter(|n| n.is_genesis_of(&genesis));
+        let known = if outside.pre_resolved {
+            outside.network
+        } else {
+            KnownNetwork::by_magic(network_magic).filter(|n| n.is_genesis_of(&genesis))
+        };
         let repo_target = |repository: Repository, network, explicit| -> miette::Result<Target> {
             Ok(Target::Repo {
                 auth: outside.credentials.auth(&repository, network)?,
                 repository,
                 insecure: outside.insecure,
-                scratch_dir: scratch_dir(domain.storage_config(), None),
+                scratch_dir: scratch_dir(domain.storage_config(), outside.scratch_dir.as_deref()),
                 explicit,
             })
         };
@@ -358,11 +362,14 @@ impl AnchorsSource {
             Some(AnchorsOrigin::Dir(path)) => Target::Dir(path.clone()),
             Some(AnchorsOrigin::Repo(repo)) => {
                 #[cfg(test)]
-                let explicit = !outside.test_opts.treat_origin_as_default;
+                let explicit = !outside.allow_absent && !outside.test_opts.treat_origin_as_default;
                 #[cfg(not(test))]
-                let explicit = true;
+                let explicit = !outside.allow_absent;
                 repo_target(repo.clone(), known, explicit)?
             }
+            None if outside.pre_resolved => Target::None(format!(
+                "network magic {network_magic} has no default anchors repository"
+            )),
             None => match known.filter(|n| !n.stelae.registry.is_empty()) {
                 Some(network) => {
                     let root: Repository = network.stelae.registry.parse().map_err(|e| {
