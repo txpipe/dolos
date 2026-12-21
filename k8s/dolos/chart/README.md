@@ -3,64 +3,57 @@
 A Helm chart for one serving [Dolos](https://github.com/txpipe/dolos) v2 node.
 Each release is a StatefulSet whose pod:
 
-1. restores a [stele](https://docs.txpipe.io/dolos/bootstrap) (a Stelae snapshot) into
-   its volume, once;
-2. warms the cache namespaces you name, each once;
-3. runs `dolos daemon`, following the chain and serving MiniBF, MiniKupo,
+1. prepares its volume with `dolos bootstrap`: restores a
+   [Stelae snapshot](https://docs.txpipe.io/dolos/bootstrap) once and warms
+   the cache namespaces declared in `[bootstrap.cache]`;
+2. runs `dolos daemon`, following the chain and serving MiniBF, MiniKupo,
    gRPC (UTxO RPC) and TRP;
-4. reports startup, liveness and readiness with `dolos health`.
+3. reports startup, liveness and readiness with `dolos health`.
 
 The chart names no cluster, registry mirror or network: what a release must
 supply is empty by default and refused at render when missing.
 
 ```sh
 helm install dolos-mainnet oci://ghcr.io/txpipe/charts/dolos \
-  --version 0.1.0 --namespace dolos --create-namespace \
+  --version 0.2.0 --namespace dolos --create-namespace \
   --values values.example.yaml
 ```
 
 [`values.example.yaml`](values.example.yaml) is a complete mainnet release.
-The image needs a Dolos build that ships `dolos health`, `2.0.0-beta.2` or
-later.
+The minimum Dolos build is `ghcr.io/txpipe/dolos:sha-470e9e7` (from commit
+`470e9e7e723713072f624c5dc408fe82f31f783f`) or any later build. That build
+implements `v2-beta.6` and accepts both `v2-beta.6` and `v2-beta.1` for
+`config.compatibility` and existing stores.
 
 ## What the pod does
 
 ### The init container
 
-The `bootstrap` init container runs in the same image as the node, with
-`-c /etc/config/dolos.toml`, and records each finished step as a marker file
-on the volume under `/var/data/<network>/`:
+When `snapshot.enabled` is `true`, either `cacheWarm` list is non-empty, or a
+verbatim `dolosToml` declares a `[bootstrap]` table, the pod runs a `bootstrap`
+init container directly in the Dolos image with no shell wrapper and no marker
+files:
 
-| step | command | marker |
-| ---- | ------- | ------ |
-| restore | `dolos bootstrap stelae --continue [--source …] --point …` | `.stele-restored` |
-| restore fallback, when `--continue` fails and left no restore records | `dolos bootstrap --skip-if-data stelae …`, then `dolos sync recover` | `.stele-restored` |
-| warm, per namespace | `dolos cache warm --namespace <ns> --scan` | `.cache-warmed-<ns>` |
-| warm at every start | `dolos cache warm --namespace <ns> --scan` (a failure is logged and ignored) | none |
-| report | `dolos sync status` (its result is ignored) | none |
+```text
+dolos -c /etc/config/dolos.toml bootstrap
+```
 
-A step whose marker exists is skipped, so a restarted or rescheduled pod goes
-straight to the daemon. The script stops at the first step that fails,
-before that step's marker: a restore that is interrupted (a node drain, an
-out-of-memory kill) resumes on the next start with `--continue`, and one
-Dolos refuses keeps the pod in `Init:CrashLoopBackOff` until you look at its
-log. The chart never passes `--force`.
+`dolos bootstrap` converges the volume from the store's own state:
 
-A restore in progress keeps its records, `.snapshot-restore-source.json` and
-`.snapshot-restore.json`, under `storage.path` (read from the effective
-`dolos.toml`), and removes them when it finishes. When `--continue` fails
-while they exist, the restore stopped part-way: the script says so and exits,
-the next start resumes it, and the error to read is `--continue`'s own, just
-above. Do not pass `--force` to such a volume: it discards what the restore
-has already written.
+- an empty volume restores from `[bootstrap.stelae]`;
+- an interrupted restore resumes from its restore records under `storage.path`;
+- a finished node (including a 0.1.0 volume carrying a `v2-beta.1` store) skips
+  the restore without needing any marker file;
+- `[bootstrap.cache] once` namespaces are stamped in `cache.redb`'s
+  `cache-warmed` table once warmed with zero failures (existing populated
+  caches from older builds are adopted without re-warming; a failure stops the
+  init container);
+- `[bootstrap.cache] every_start` namespaces are warmed on every pod start
+  without stamping (a failure is logged and the node starts without it).
 
-A stop after the restore finished but before its marker was written leaves a
-complete node with no records, which `--continue` refuses as having nothing
-to resume. The fallback keeps it: `--skip-if-data` exits 0 over a node and
-refuses a partial store, and `sync recover` seeds the write-ahead log if the
-stop left it empty. On an empty volume the fallback is a fresh restore, so a
-`--continue` that failed for a passing reason before any record was written
-(the registry was unreachable) is retried at once.
+The chart never passes `--force` and runs no trailing `sync status`. Any
+refusal from `dolos bootstrap` keeps the pod in `Init:CrashLoopBackOff` until
+you inspect its log.
 
 ### Probes
 
@@ -89,7 +82,7 @@ each check.
 | `network` | `""` | **required**: `mainnet`, `preprod`, `preview`, or `custom` with a verbatim `dolosToml`; the data lives under `/var/data/<network>` |
 | `image.repository` | `ghcr.io/txpipe/dolos` | |
 | `image.digest` | `""` | `sha256:<64 hex>`; set this or `image.tag`. With both, the pod pulls by digest |
-| `image.tag` | `""` | e.g. `2.0.0-beta.2` |
+| `image.tag` | `""` | minimum Dolos build: `sha-470e9e7` (`v2-beta.6`, also accepts `v2-beta.1`) or later |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | |
 | `replicas` | `1` | each replica is an independent node with its own volume, restore and sync |
@@ -107,13 +100,13 @@ give the whole file, or let the chart render it.
 
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` and `telemetry.*` value is ignored. Its `storage.path` must sit under `/var/data/<network>`, its listen addresses must match `serve.*.port`, and a `[health] max_lag_slots` that differs from `probes.maxLagSlots` is refused |
-| `config.compatibility` | `""` | **required** when `dolosToml` is empty: the configuration contract the image accepts, e.g. `v2-beta.1` (`dolos --version` prints it) |
+| `dolosToml` | `""` | the file, verbatim; when set, every `config.*` and `telemetry.*` value is ignored and `dolosToml` owns `[bootstrap]` (TOML-backed `snapshot.*` fields and non-empty `cacheWarm.*` lists are refused; `snapshot.existingSecret`, `bootstrapEnv`/`bootstrapEnvFrom` and `bootstrapResources` still apply when `dolosToml` holds `[bootstrap]`). Its `storage.path` must sit under `/var/data/<network>`, its listen addresses must match `serve.*.port`, and a `[health] max_lag_slots` that differs from `probes.maxLagSlots` is refused |
+| `config.compatibility` | `""` | **required** when `dolosToml` is empty: the configuration contract the image accepts, e.g. `v2-beta.6` (`sha-470e9e7` or later accepts `v2-beta.6` or `v2-beta.1`; `dolos --version` prints it) |
 | `config.upstreamPeer` | `""` | `host:port` of the upstream node; empty follows the network's default peer |
 | `config.mempoolPersistent` | `true` | |
 | `config.logLevel` | `info` | |
 | `config.health` | `{}` | extra keys of the rendered `[health]` table (e.g. `max_stall_seconds`, `max_tip_age_seconds`). `max_lag_slots` is set by `probes.maxLagSlots` and refused here |
-| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, …). Keys and tables the chart renders (`compatibility`, `[chain]`, `[upstream]`, `[storage] path`, `[mempool]`, `[serve]`, `[logging]`, `[health]`, `[telemetry]`) are refused |
+| `config.extra` | `""` | TOML appended to the rendered file, for tables the values above don't cover (`[storage.cache]`, `[history]`, …). Keys and tables the chart renders (`compatibility`, `[chain]`, `[upstream]`, `[storage] path`, `[mempool]`, `[serve]`, `[logging]`, `[health]`, `[telemetry]`, `[bootstrap]`) are refused |
 
 A rendered file sets `storage.path = "/var/data/<network>/db"`, `[health] max_lag_slots` from `probes.maxLagSlots`, and one
 `[serve.<api>]` table per enabled API, listening on `[::]:<port>`.
@@ -158,18 +151,32 @@ StatefulSet's `serviceName`, selecting only the release's selector labels (no
 
 ### Restore and cache
 
+These values render `[bootstrap.stelae]` and `[bootstrap.cache]` in
+`dolos.toml`, omitting default values, for `dolos bootstrap` (minimum build:
+`ghcr.io/txpipe/dolos:sha-470e9e7`).
+
 | value | default | meaning |
 | ----- | ------- | ------- |
-| `stele.source` | `""` | `oci://HOST/PATH` or `file:///DIR`; empty uses the network's official Stelae root. A custom network needs one. The chart mounts nothing for a `file://` source: the stele must already sit on the data volume, outside `/var/data/<network>/db`, and counts toward `persistence.size` |
-| `stele.point` | `latest` | `latest`, or `epoch-N` for the snapshot that opens epoch N. Registry sources only |
-| `stele.insecure` | `false` | plain HTTP to the registry; for a mirror inside the cluster only |
-| `stele.skipSpaceCheck` | `false` | skip the restore's disk-space preflight; only with a measured store size that justifies the volume |
-| `cacheWarm.namespaces` | `[totals, assets]` | cache namespaces warmed before the daemon starts; `[]` warms none. `cache warm` fails with the cache off or under rolling history, so a `dolos.toml` with `[storage.cache] enabled = false` or `[history] mode = "rolling"` is refused at render unless this is `[]` |
-| `cacheWarm.eachStart` | `[]` | cache namespaces warmed at every start of the init container, with no marker, after `cacheWarm.namespaces`; a failed warm logs a warning and the node starts without it (e.g. `[pool-offchain, drep-offchain, proposal-offchain]`). Refused when the cache is off or under rolling history |
+| `snapshot.enabled` | `true` | render `[bootstrap.stelae]` and run the `bootstrap` init container; ignored when `dolosToml` is set |
+| `snapshot.source` | `""` | `oci://HOST/PATH` or `file:///DIR`; empty omits `source` and uses the known network's official Stelae root. A custom network needs one. The chart mounts nothing for a `file://` source: the snapshot must already sit on the data volume, outside `/var/data/<network>/db`, and counts toward `persistence.size` |
+| `snapshot.point` | `latest` | `latest`, or `epoch-N` for the snapshot that opens epoch N; omitted when `latest`. Registry sources only |
+| `snapshot.insecure` | `false` | plain HTTP to the registry; for a mirror inside the cluster only |
+| `snapshot.scratchDir` | `""` | staging directory for pulled registry layers; empty uses `<storage.path>/scratch` |
+| `snapshot.skipSpaceCheck` | `false` | skip the restore's disk-space preflight; only with a measured store size that justifies the volume |
+| `snapshot.existingSecret` | `""` | optional Secret mounted via `envFrom` on the `bootstrap` init container only (for `DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD` or `DOLOS_STELAE_TOKEN`). Also usable with a verbatim `dolosToml` |
+| `cacheWarm.oncePerVolume` | `[totals, assets]` | rendered into `[bootstrap.cache] once`; warmed once per volume and cache format version (recorded in `cache.redb`). A failure stops the init container |
+| `cacheWarm.everyStart` | `[]` | rendered into `[bootstrap.cache] every_start`; warmed at every pod start with no stamp, e.g. `[pool-offchain, drep-offchain, proposal-offchain]`. A failure is logged and the node starts without it |
 
-Registry credentials, when a source needs them, go in as environment
-(`DOLOS_STELAE_USER`, `DOLOS_STELAE_PASSWORD` or `DOLOS_STELAE_TOKEN`) through
-`bootstrapEnv` or `bootstrapEnvFrom`, from a Secret you manage.
+The schema restricts both warm lists to Dolos's known namespaces (`totals`,
+`assets`, `pool-offchain`, `drep-offchain`, `proposal-offchain`) and the chart
+refuses listing the same namespace in both. Semantic rules (such as cache
+disabled, or archive-backed namespaces under `rolling`/`none` history) are
+validated by Dolos (`dolos config check` and `dolos bootstrap`), not by the
+chart. Removed keys from 0.1.0 are refused at render with a message naming
+their replacement.
+
+Registry credentials can also be passed through `bootstrapEnv` or
+`bootstrapEnvFrom` on the `bootstrap` init container only.
 
 ### Probes
 
@@ -280,17 +287,19 @@ object instead of clearing it.
   change note and how to keep the previous root behaviour.
 
 - **A new build.** Change `image.digest` (or `image.tag`) and
-  `helm upgrade`. The pod rolls; the init container finds its markers and
-  skips the restore and the warm, and the daemon opens the existing stores.
-  This holds for any build that opens stores of the identity the volume
-  records; a build that refuses them keeps the pod in `CrashLoopBackOff` with
-  `IncompatibleStore` in its log, and needs one of the two paths below.
-- **A cache namespace's format changes.** When a release's notes say a
-  namespace's format changed, Dolos empties that namespace on first open, and
-  its `.cache-warmed-<ns>` marker still skips the warm: answers stay correct,
-  but first reads are slow until reads refill it. To warm it again, delete the
-  marker before the upgrade, while the old pod runs:
-  `kubectl exec <fullname>-0 -c dolos -- rm /var/data/<network>/.cache-warmed-<ns>`.
+  `helm upgrade`. The pod rolls; `dolos bootstrap` inspects the store's own
+  state, sees a finished node, skips the restore and any already-warmed
+  `once` namespaces, and the daemon opens the existing stores. A volume
+  created by chart `0.1.0` (`v2-beta.1` store) is recognized as a finished node
+  by `sha-470e9e7` or later and upgrades in place without re-restoring or
+  re-warming populated caches. A build that refuses the store's compatibility
+  identity keeps the pod in `CrashLoopBackOff` with `IncompatibleStore` in its
+  log, and needs one of the two paths below.
+- **A cache namespace's format changes.** Dolos records warmed namespaces and
+  their format version in `cache.redb`'s `cache-warmed` table (there are no
+  marker files on the volume). When a namespace's format changes or is cleared
+  with `dolos cache clear`, `dolos bootstrap` re-warms it on the next start
+  when it is listed in `cacheWarm.oncePerVolume`.
 - **A configuration change.** The pod template carries a checksum of
   `dolos.toml`, so any change to it rolls the pod on `helm upgrade`.
 - **Values that change no file** (labels, resources, scheduling) roll the pod
@@ -304,7 +313,7 @@ Moving a node to 2.0.0 takes one of:
 
 - **A new volume.** Uninstall, delete the claim (`data-<fullname>-0`), set the
   new image and `config.compatibility`, and install: the pod restores a fresh
-  stele. This is the supported path, and costs a full restore.
+  snapshot. This is the supported path, and costs a full restore.
 - **A store relabel**, keeping the data. `cargo xtask store relabel` from the
   Dolos repository rewrites the identity a stopped store recorded. It is a
   development tool that does not ship in the image:
@@ -326,20 +335,20 @@ Moving a node to 2.0.0 takes one of:
 `k8s/dolos/test.sh` lints the chart, checks the schema's and templates'
 refusals, compares the render of `values.example.yaml` with
 `k8s/dolos/tests/values.example.golden.yaml` (`UPDATE_GOLDEN=1` rewrites it),
-and runs the rendered init script against a stub `dolos` to show the restore
-and each warm run once per volume. CI runs it on every change under
-`k8s/dolos/`.
+verifies the `bootstrap` init container runs `dolos bootstrap` with no shell
+wrapper, and runs `dolos config check` on rendered configurations when `dolos`
+is on `PATH`. CI runs it on every change under `k8s/dolos/`.
 
 A real restore is too heavy for CI. To check an install end to end, install a
 preview release with a small volume on a test cluster and watch it:
 
 ```sh
 helm install dolos-preview k8s/dolos/chart --namespace dolos-test --create-namespace \
-  --set network=preview --set image.tag=<version> \
-  --set config.compatibility=<identifier> --set persistence.size=50Gi
+  --set network=preview --set image.tag=sha-470e9e7 \
+  --set config.compatibility=v2-beta.6 --set persistence.size=50Gi
 kubectl -n dolos-test logs dolos-preview-0 -c bootstrap -f
 kubectl -n dolos-test get pod dolos-preview-0 -w   # Running, then 1/1 Ready
-kubectl -n dolos-test delete pod dolos-preview-0   # the new pod's bootstrap log shows every step skipped
+kubectl -n dolos-test delete pod dolos-preview-0   # the new pod's bootstrap log skips the restore and once-warmed caches
 ```
 
 ## Releasing the chart

@@ -131,31 +131,46 @@
       "additionalProperties": false
     },
     "stele": {
+      "description": "removed in 0.2.0: stele.* is now snapshot.*"
+    },
+    "snapshot": {
       "type": "object",
       "properties": {
+        "enabled": { "type": "boolean" },
         "source": {
           "type": "string",
           "anyOf": [{ "const": "" }, { "pattern": "^(oci://[^/]+/.+|file:///.+)$" }]
         },
         "point": { "type": "string", "pattern": "^(latest|epoch-[0-9]+)$" },
         "insecure": { "type": "boolean" },
-        "skipSpaceCheck": { "type": "boolean" }
+        "scratchDir": { "type": "string" },
+        "skipSpaceCheck": { "type": "boolean" },
+        "existingSecret": { "type": "string" },
+        "readAhead": { "description": "removed in 0.2.0" }
       },
       "additionalProperties": false
     },
     "cacheWarm": {
       "type": "object",
       "properties": {
-        "namespaces": {
+        "oncePerVolume": {
           "type": "array",
-          "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "items": {
+            "type": "string",
+            "enum": ["totals", "assets", "pool-offchain", "drep-offchain", "proposal-offchain"]
+          },
           "uniqueItems": true
         },
-        "eachStart": {
+        "everyStart": {
           "type": "array",
-          "items": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+          "items": {
+            "type": "string",
+            "enum": ["totals", "assets", "pool-offchain", "drep-offchain", "proposal-offchain"]
+          },
           "uniqueItems": true
-        }
+        },
+        "namespaces": { "description": "removed in 0.2.0" },
+        "eachStart": { "description": "removed in 0.2.0" }
       },
       "additionalProperties": false
     },

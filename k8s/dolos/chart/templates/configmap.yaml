@@ -1,3 +1,4 @@
+{{- include "dolos.checkRemoved" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

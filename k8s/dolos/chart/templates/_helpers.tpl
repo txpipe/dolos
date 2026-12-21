@@ -52,6 +52,7 @@ The serving tables of a rendered dolos.toml, in a fixed order.
 {{- define "dolos.config" -}}
 {{- if .Values.dolosToml -}}
 {{- include "dolos.checkVerbatimHealth" . -}}
+{{- include "dolos.checkVerbatimBootstrap" . -}}
 {{ .Values.dolosToml }}
 {{- else -}}
 {{- include "dolos.checkExtra" .Values.config.extra -}}
@@ -106,6 +107,44 @@ service_name = {{ $serviceName | quote }}
 metrics = {{ .Values.telemetry.metrics }}
 metrics_interval_seconds = {{ int .Values.telemetry.metricsIntervalSeconds }}
 {{- end }}
+{{- if and .Values.snapshot .Values.snapshot.enabled }}
+{{- $point := required "snapshot.point is required when snapshot.enabled is true" .Values.snapshot.point }}
+
+[bootstrap.stelae]
+{{- with .Values.snapshot.source }}
+source = {{ . | toJson }}
+{{- end }}
+{{- if ne $point "latest" }}
+point = {{ $point | toJson }}
+{{- end }}
+{{- if .Values.snapshot.insecure }}
+insecure = true
+{{- end }}
+{{- with .Values.snapshot.scratchDir }}
+scratch_dir = {{ . | toJson }}
+{{- end }}
+{{- if .Values.snapshot.skipSpaceCheck }}
+skip_space_check = true
+{{- end }}
+{{- end }}
+{{- $warm := .Values.cacheWarm | default dict }}
+{{- $once := $warm.oncePerVolume | default list }}
+{{- $every := $warm.everyStart | default list }}
+{{- range $ns := $once }}
+{{- if has $ns $every }}
+{{- fail (printf "cacheWarm: %q cannot appear in both oncePerVolume and everyStart" $ns) }}
+{{- end }}
+{{- end }}
+{{- if or (gt (len $once) 0) (gt (len $every) 0) }}
+
+[bootstrap.cache]
+{{- if gt (len $once) 0 }}
+once = {{ include "dolos.tomlValue" $once }}
+{{- end }}
+{{- if gt (len $every) 0 }}
+every_start = {{ include "dolos.tomlValue" $every }}
+{{- end }}
+{{- end }}
 {{- with .Values.config.extra }}
 
 {{ . | trim }}
@@ -158,34 +197,17 @@ exec:
 {{- end -}}
 
 {{/*
-The restore's source and point flags, shared by its --continue run and its
---skip-if-data fallback.
+True when the pod should run the `dolos bootstrap` init container.
 */}}
-{{- define "dolos.steleFlags" -}}
-{{- with .Values.stele.source }}--source {{ include "dolos.shellQuote" . }} {{ end -}}
---point {{ required "stele.point is required" .Values.stele.point | include "dolos.shellQuote" }}
-{{- if .Values.stele.insecure }} --insecure{{ end }}
-{{- if .Values.stele.skipSpaceCheck }} --skip-space-check{{ end }}
+{{- define "dolos.needInit" -}}
+{{- if .Values.dolosToml -}}
+{{- $toml := fromToml .Values.dolosToml -}}
+{{- if hasKey $toml "bootstrap" -}}true{{- end -}}
+{{- else -}}
+{{- $snap := .Values.snapshot | default dict -}}
+{{- $warm := .Values.cacheWarm | default dict -}}
+{{- if or $snap.enabled (gt (len ($warm.oncePerVolume | default list)) 0) (gt (len ($warm.everyStart | default list)) 0) -}}true{{- end -}}
 {{- end -}}
-
-{{/*
-One word for the init shell, single-quoted so nothing in it expands.
-*/}}
-{{- define "dolos.shellQuote" -}}
-'{{ . | toString | replace "'" "'\\''" }}'
-{{- end -}}
-
-{{/*
-storage.path of the effective dolos.toml, Dolos's default when unset. A
-relative path resolves against the working directory, /var/data, as in Dolos.
-*/}}
-{{- define "dolos.storagePath" -}}
-{{- $toml := fromToml . -}}
-{{- if hasKey $toml "Error" -}}
-{{- fail (printf "dolos.toml is not valid TOML: %s" (get $toml "Error")) -}}
-{{- end -}}
-{{- $storage := get $toml "storage" | default dict -}}
-{{- get $storage "path" | default "data" | toString -}}
 {{- end -}}
 
 {{/*
@@ -208,6 +230,7 @@ to set instead. Only applies to a rendered dolos.toml.
   (dict "key" "logging" "label" "[logging]" "by" "config.logLevel")
   (dict "key" "health" "label" "[health]" "by" "config.health (and probes.maxLagSlots for max_lag_slots)")
   (dict "key" "telemetry" "label" "[telemetry]" "by" "telemetry.*")
+  (dict "key" "bootstrap" "label" "[bootstrap]" "by" "snapshot.* and cacheWarm.*")
 -}}
 {{- range $rule := $owned -}}
 {{- if hasKey $toml $rule.key -}}
@@ -221,6 +244,36 @@ to set instead. Only applies to a rendered dolos.toml.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Refuse a verbatim dolosToml paired with TOML-backed snapshot.* or cacheWarm.*
+values; dolosToml owns [bootstrap].
+*/}}
+{{- define "dolos.checkVerbatimBootstrap" -}}
+{{- $snap := .Values.snapshot | default dict -}}
+{{- if $snap.source -}}
+{{- fail "dolosToml owns [bootstrap]; move snapshot.source to [bootstrap.stelae] in dolosToml" -}}
+{{- end -}}
+{{- if and $snap.point (ne $snap.point "latest") -}}
+{{- fail "dolosToml owns [bootstrap]; move snapshot.point to [bootstrap.stelae] in dolosToml" -}}
+{{- end -}}
+{{- if $snap.insecure -}}
+{{- fail "dolosToml owns [bootstrap]; move snapshot.insecure to [bootstrap.stelae] in dolosToml" -}}
+{{- end -}}
+{{- if $snap.scratchDir -}}
+{{- fail "dolosToml owns [bootstrap]; move snapshot.scratchDir to [bootstrap.stelae] in dolosToml" -}}
+{{- end -}}
+{{- if $snap.skipSpaceCheck -}}
+{{- fail "dolosToml owns [bootstrap]; move snapshot.skipSpaceCheck to [bootstrap.stelae] in dolosToml" -}}
+{{- end -}}
+{{- $warm := .Values.cacheWarm | default dict -}}
+{{- if gt (len ($warm.oncePerVolume | default list)) 0 -}}
+{{- fail "dolosToml owns [bootstrap]; set cacheWarm.oncePerVolume: [] and configure [bootstrap.cache] in dolosToml" -}}
+{{- end -}}
+{{- if gt (len ($warm.everyStart | default list)) 0 -}}
+{{- fail "dolosToml owns [bootstrap]; set cacheWarm.everyStart: [] and configure [bootstrap.cache] in dolosToml" -}}
 {{- end -}}
 {{- end -}}
 
@@ -252,27 +305,16 @@ Refuse values removed in 0.2.0, naming their replacements.
 {{- if hasKey .Values "services" -}}
 {{- fail "services.<api> is now serve.<api>.service, and services.type / services.annotations are now service.type / service.annotations" -}}
 {{- end -}}
+{{- if hasKey .Values "stele" -}}
+{{- fail "stele.* is now snapshot.*" -}}
 {{- end -}}
-
-{{/*
-Refuse a warm list the configuration turns off: `cache warm` fails when the
-cache is disabled, and for every namespace when rolling history prunes the
-archive, which would crash-loop the init container after the restore.
-*/}}
-{{- define "dolos.checkCacheWarm" -}}
-{{- if or .namespaces .eachStart -}}
-{{- $toml := fromToml .config -}}
-{{- if hasKey $toml "Error" -}}
-{{- fail (printf "dolos.toml is not valid TOML: %s" (get $toml "Error")) -}}
+{{- if and .Values.snapshot (hasKey .Values.snapshot "readAhead") -}}
+{{- fail "snapshot.readAhead was removed: [bootstrap.stelae] has no read_ahead key and Dolos chooses its own adaptive read-ahead" -}}
 {{- end -}}
-{{- $storage := get $toml "storage" | default dict -}}
-{{- $cache := get $storage "cache" | default dict -}}
-{{- if and (hasKey $cache "enabled") (not (get $cache "enabled")) -}}
-{{- fail "cacheWarm: dolos.toml sets [storage.cache] enabled = false, and cache warm needs the cache; set cacheWarm.namespaces: [] and cacheWarm.eachStart: []" -}}
+{{- if and .Values.cacheWarm (hasKey .Values.cacheWarm "namespaces") -}}
+{{- fail "cacheWarm.namespaces is now cacheWarm.oncePerVolume" -}}
 {{- end -}}
-{{- $history := get $toml "history" | default dict -}}
-{{- if eq (get $history "mode" | toString) "rolling" -}}
-{{- fail "cacheWarm: dolos.toml sets [history] mode = \"rolling\", under which cache warm refuses every namespace; set cacheWarm.namespaces: [] and cacheWarm.eachStart: []" -}}
-{{- end -}}
+{{- if and .Values.cacheWarm (hasKey .Values.cacheWarm "eachStart") -}}
+{{- fail "cacheWarm.eachStart is now cacheWarm.everyStart" -}}
 {{- end -}}
 {{- end -}}

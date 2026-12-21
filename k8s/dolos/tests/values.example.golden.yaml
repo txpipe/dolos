@@ -12,7 +12,7 @@ metadata:
     app.kubernetes.io/managed-by: Helm
 data:
   dolos.toml: |
-    compatibility = "v2-beta.1"
+    compatibility = "v2-beta.6"
     
     [chain]
     protocol = "cardano"
@@ -44,6 +44,11 @@ data:
     
     [health]
     max_lag_slots = 300
+    
+    [bootstrap.stelae]
+    
+    [bootstrap.cache]
+    once = ["totals", "assets"]
 ---
 # Source: dolos/templates/services.yaml
 apiVersion: v1
@@ -201,7 +206,7 @@ spec:
         app.kubernetes.io/name: dolos
         app.kubernetes.io/instance: dolos-mainnet
       annotations:
-        checksum/config: ad2530b1172404e37795745de49702544e1c93e000da2df9f6ee6f6925c28e12
+        checksum/config: 9dee3349514b808c8a5185d91e2c3dad068a4d30f63ed268443bae2c923e57cd
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -215,42 +220,10 @@ spec:
       terminationGracePeriodSeconds: 180
       initContainers:
         - name: bootstrap
-          image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
+          image: ghcr.io/txpipe/dolos:sha-470e9e7@sha256:bd8100047498211bb49d90be14a36af22e3a61cadc946fcf8dfe6477db48c8b5
           imagePullPolicy: IfNotPresent
-          command: [/bin/sh, -ec]
-          args:
-            - |
-              CONFIG=/etc/config/dolos.toml
-              DATA=/var/data/mainnet
-              STORE='/var/data/mainnet/db'
-              mkdir -p "$DATA"
-              if [ -f "$DATA/.stele-restored" ]; then
-                echo "stele already restored; skipping the restore"
-              elif dolos -c "$CONFIG" bootstrap stelae --continue --point 'latest'; then
-                touch "$DATA/.stele-restored"
-              elif [ -e "$STORE/.snapshot-restore-source.json" ] || [ -e "$STORE/.snapshot-restore.json" ]; then
-                echo "the restore stopped part-way and its records remain in $STORE; the next start resumes it"
-                echo "do not pass --force: it discards what the restore has written"
-                exit 1
-              else
-                echo "the restore left no records; checking for a finished node"
-                dolos -c "$CONFIG" bootstrap --skip-if-data stelae --point 'latest'
-                dolos -c "$CONFIG" sync recover
-                touch "$DATA/.stele-restored"
-              fi
-              if [ -f "$DATA/.cache-warmed-totals" ]; then
-                echo "cache namespace totals already warmed; skipping it"
-              else
-                dolos -c "$CONFIG" cache warm --namespace totals --scan
-                touch "$DATA/.cache-warmed-totals"
-              fi
-              if [ -f "$DATA/.cache-warmed-assets" ]; then
-                echo "cache namespace assets already warmed; skipping it"
-              else
-                dolos -c "$CONFIG" cache warm --namespace assets --scan
-                touch "$DATA/.cache-warmed-assets"
-              fi
-              dolos -c "$CONFIG" sync status || true
+          command: [dolos]
+          args: [-c, /etc/config/dolos.toml, bootstrap]
           workingDir: /var/data
           securityContext:
             allowPrivilegeEscalation: false
@@ -274,7 +247,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: dolos
-          image: ghcr.io/txpipe/dolos:2.0.0-beta.2@sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
+          image: ghcr.io/txpipe/dolos:sha-470e9e7@sha256:bd8100047498211bb49d90be14a36af22e3a61cadc946fcf8dfe6477db48c8b5
           imagePullPolicy: IfNotPresent
           command: [dolos]
           args: [-c, /etc/config/dolos.toml, daemon]
