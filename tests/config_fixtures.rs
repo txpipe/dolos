@@ -2552,3 +2552,376 @@ fn config_check_prints_resolved_bootstrap() {
         ],
     );
 }
+
+#[test]
+#[serial]
+fn init_mainnet_unattended_writes_bootstrap_stelae_for_config_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dolos.toml");
+
+    let output = run_dolos(dir.path(), &["init", "--known-network", "mainnet"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("dolos bootstrap"), "{stdout}");
+    assert!(stdout.contains("dolos daemon"), "{stdout}");
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("[bootstrap.stelae]"), "{written}");
+    assert!(!written.contains("source ="), "{written}");
+    assert!(!written.contains("point ="), "{written}");
+    assert!(!written.contains("[bootstrap.cache]"), "{written}");
+
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: oci://oci.stelae.store/cardano/mainnet (point latest)",
+            "bootstrap.anchors: oci://oci.stelae.store/cardano/mainnet/anchors",
+            "bootstrap.cache.once: none",
+            "bootstrap.cache.every_start: none",
+        ],
+    );
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://oci.stelae.store/cardano/mainnet"
+    );
+    assert_eq!(checked["bootstrap"]["stelae"]["point"], "latest");
+    assert_eq!(
+        checked["bootstrap"]["anchors"]["source"],
+        "oci://oci.stelae.store/cardano/mainnet/anchors"
+    );
+}
+
+#[test]
+#[serial]
+fn init_snapshot_with_overrides_and_warms_passes_config_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--known-network",
+            "mainnet",
+            "--snapshot-source",
+            "oci://mirror.example/cardano/mainnet",
+            "--snapshot-point",
+            "epoch-500",
+            "--warm-once",
+            "totals,assets",
+            "--warm-every-start",
+            "pool-offchain",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("dolos bootstrap"), "{stdout}");
+    assert!(stdout.contains("dolos daemon"), "{stdout}");
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://mirror.example/cardano/mainnet"
+    );
+    assert_eq!(checked["bootstrap"]["stelae"]["point"], "epoch-500");
+    assert_eq!(
+        checked["bootstrap"]["anchors"]["source"],
+        "oci://mirror.example/cardano/mainnet/anchors"
+    );
+    assert_eq!(
+        checked["bootstrap"]["cache"]["once"],
+        serde_json::json!(["totals", "assets"])
+    );
+    assert_eq!(
+        checked["bootstrap"]["cache"]["every_start"],
+        serde_json::json!(["pool-offchain"])
+    );
+}
+
+#[test]
+#[serial]
+fn init_sync_sources_omit_stelae_and_pass_config_check() {
+    for (source, expected_cmd) in [
+        ("mithril", "dolos sync mithril"),
+        ("immutabledb", "dolos sync immutabledb <PATH>"),
+        ("upstream", "dolos sync upstream"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = run_dolos(
+            dir.path(),
+            &["init", "--known-network", "preview", "--bootstrap", source],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{source}: {stdout}{stderr}");
+        assert!(stdout.contains(expected_cmd), "{source}: {stdout}");
+        assert!(stdout.contains("dolos daemon"), "{source}: {stdout}");
+
+        let written = std::fs::read_to_string(dir.path().join("dolos.toml")).unwrap();
+        assert!(!written.contains("[bootstrap"), "{source}: {written}");
+
+        let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+        assert!(
+            json_out.status.success(),
+            "{source}: {}",
+            String::from_utf8_lossy(&json_out.stderr)
+        );
+        let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert!(checked["bootstrap"].is_null(), "{source}: {checked}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--known-network",
+            "preview",
+            "--bootstrap",
+            "upstream",
+            "--warm-once",
+            "pool-offchain",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("dolos sync upstream"), "{stdout}");
+    assert!(stdout.contains("dolos bootstrap"), "{stdout}");
+    assert!(stdout.contains("dolos daemon"), "{stdout}");
+
+    let written = std::fs::read_to_string(dir.path().join("dolos.toml")).unwrap();
+    assert!(!written.contains("[bootstrap.stelae]"), "{written}");
+    assert!(written.contains("[bootstrap.cache]"), "{written}");
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert!(checked["bootstrap"]["stelae"].is_null(), "{checked}");
+    assert_eq!(
+        checked["bootstrap"]["cache"]["once"],
+        serde_json::json!(["pool-offchain"])
+    );
+}
+
+#[test]
+#[serial]
+fn init_custom_network_unattended_defaults_and_snapshot_override() {
+    let (dir, path) = beside_genesis("custom.toml", 42);
+
+    let output = run_dolos(dir.path(), &["init"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(
+        !std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[bootstrap"),
+        "custom network defaults to no [bootstrap]"
+    );
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert!(checked["bootstrap"].is_null(), "{checked}");
+
+    let before = std::fs::read(&path).unwrap();
+    let missing = run_dolos(dir.path(), &["init", "--bootstrap", "snapshot"]);
+    assert!(!missing.status.success());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    let with_source = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--bootstrap",
+            "snapshot",
+            "--snapshot-source",
+            "oci://registry.example/custom",
+        ],
+    );
+    assert!(
+        with_source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_source.stderr)
+    );
+    assert_check_prints(
+        dir.path(),
+        &["config", "check"],
+        &[
+            "bootstrap.stelae: oci://registry.example/custom (point latest)",
+            "bootstrap.anchors: oci://registry.example/custom/anchors",
+        ],
+    );
+}
+
+#[test]
+#[serial]
+fn init_refuses_contradictory_and_invalid_bootstrap_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--known-network",
+            "preview",
+            "--bootstrap",
+            "mithril",
+            "--snapshot-source",
+            "oci://registry.example/x",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+
+    let output = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--known-network",
+            "preview",
+            "--max-chain-history",
+            "86400",
+            "--warm-once",
+            "totals",
+        ],
+    );
+    assert!(!output.status.success());
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
+}
+
+#[test]
+#[serial]
+fn init_network_switch_resets_insecure_transport_and_keeps_local_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dolos.toml");
+
+    let output = run_dolos(
+        dir.path(),
+        &[
+            "init",
+            "--known-network",
+            "preview",
+            "--snapshot-source",
+            "oci://127.0.0.1:5000/preview",
+            "--snapshot-point",
+            "epoch-500",
+            "--warm-once",
+            "pool-offchain",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let initial = std::fs::read_to_string(&path).unwrap();
+    let marker = "[bootstrap.stelae]\n";
+    assert!(initial.contains(marker), "{initial}");
+    let updated = initial.replacen(
+        marker,
+        "[bootstrap.stelae]\ninsecure = true\nscratch_dir = \"staging\"\nskip_space_check = true\n",
+        1,
+    );
+    std::fs::write(&path, updated).unwrap();
+
+    // Same-network init keeps source, point, insecure transport, and local policy.
+    let same = run_dolos(dir.path(), &["init", "--known-network", "preview"]);
+    assert!(
+        same.status.success(),
+        "{}",
+        String::from_utf8_lossy(&same.stderr)
+    );
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://127.0.0.1:5000/preview"
+    );
+    assert_eq!(checked["bootstrap"]["stelae"]["point"], "epoch-500");
+    assert_eq!(checked["bootstrap"]["stelae"]["insecure"], true);
+    assert_eq!(checked["bootstrap"]["stelae"]["scratch_dir"], "staging");
+    assert_eq!(checked["bootstrap"]["stelae"]["skip_space_check"], true);
+    assert_eq!(checked["bootstrap"]["anchors"]["insecure"], true);
+    assert_eq!(
+        checked["bootstrap"]["cache"]["once"],
+        serde_json::json!(["pool-offchain"])
+    );
+
+    // Switching networks resets source, point, and insecure transport while
+    // preserving local staging, space-check, and cache policy.
+    let switched = run_dolos(dir.path(), &["init", "--known-network", "mainnet"]);
+    assert!(
+        switched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
+
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("[bootstrap.stelae]"), "{written}");
+    assert!(written.contains("scratch_dir = \"staging\""), "{written}");
+    assert!(written.contains("skip_space_check = true"), "{written}");
+    assert!(written.contains("[bootstrap.cache]"), "{written}");
+    for absent in ["insecure =", "source =", "point ="] {
+        assert!(!written.contains(absent), "{absent} in {written}");
+    }
+
+    let json_out = run_dolos(dir.path(), &["config", "check", "--format", "json"]);
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        checked["bootstrap"]["stelae"]["source"],
+        "oci://oci.stelae.store/cardano/mainnet"
+    );
+    assert_eq!(checked["bootstrap"]["stelae"]["point"], "latest");
+    assert_eq!(checked["bootstrap"]["stelae"]["insecure"], false);
+    assert_eq!(checked["bootstrap"]["stelae"]["scratch_dir"], "staging");
+    assert_eq!(checked["bootstrap"]["stelae"]["skip_space_check"], true);
+    assert_eq!(
+        checked["bootstrap"]["anchors"]["source"],
+        "oci://oci.stelae.store/cardano/mainnet/anchors"
+    );
+    assert_eq!(checked["bootstrap"]["anchors"]["insecure"], false);
+    assert_eq!(
+        checked["bootstrap"]["cache"]["once"],
+        serde_json::json!(["pool-offchain"])
+    );
+}

@@ -1,8 +1,10 @@
 use clap::Parser;
 use dolos_cardano::networks::{self, KnownNetwork, Peer};
 use dolos_core::config::{
-    ChainConfig, GrpcConfig, HistoryConfig, HistoryWindow, MinibfConfig, MinikupoConfig,
-    PeerConfig, RelayConfig, RootConfig, TrpConfig, UpstreamConfig,
+    BootstrapCacheConfig, BootstrapConfig, ChainConfig, GrpcConfig, HistoryConfig, HistoryMode,
+    HistoryWindow, MinibfConfig, MinikupoConfig, PeerConfig, RelayConfig, RootConfig,
+    StelaeBootstrapConfig, TrpConfig, UpstreamConfig, ARCHIVE_CACHE_NAMESPACES,
+    OFFCHAIN_CACHE_NAMESPACES,
 };
 use inquire::{Confirm, MultiSelect, Select, Text};
 use miette::{Context as _, IntoDiagnostic};
@@ -112,6 +114,73 @@ impl Display for RemotePeerChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BootstrapMethod {
+    Snapshot,
+    Mithril,
+    Immutabledb,
+    Upstream,
+}
+
+impl BootstrapMethod {
+    const VARIANTS: &'static [Self] = &[
+        Self::Snapshot,
+        Self::Mithril,
+        Self::Immutabledb,
+        Self::Upstream,
+    ];
+}
+
+impl Display for BootstrapMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Snapshot => f.write_str("Stelae snapshot"),
+            Self::Mithril => f.write_str("Mithril snapshot"),
+            Self::Immutabledb => f.write_str("Local ImmutableDB"),
+            Self::Upstream => f.write_str("Upstream peer"),
+        }
+    }
+}
+
+fn allowed_warm_namespaces(history: &HistoryConfig) -> Vec<&'static str> {
+    let mut allowed = Vec::new();
+    if history.mode == HistoryMode::Full {
+        allowed.extend_from_slice(ARCHIVE_CACHE_NAMESPACES);
+    }
+    allowed.extend_from_slice(OFFCHAIN_CACHE_NAMESPACES);
+    allowed
+}
+
+fn every_start_candidates(allowed: &[&'static str], once: &[&str]) -> Vec<&'static str> {
+    allowed
+        .iter()
+        .copied()
+        .filter(|ns| !once.contains(ns))
+        .collect()
+}
+
+fn prune_disallowed_cache(config: &mut RootConfig) {
+    let allowed = config
+        .storage
+        .cache
+        .enabled
+        .then(|| allowed_warm_namespaces(&config.history));
+    let Some(bootstrap) = config.bootstrap.as_mut() else {
+        return;
+    };
+    if let Some(cache) = bootstrap.cache.as_mut() {
+        let keep = |ns: &String| allowed.as_ref().is_some_and(|a| a.contains(&ns.as_str()));
+        cache.once.retain(keep);
+        cache.every_start.retain(keep);
+        if cache.is_empty() {
+            bootstrap.cache = None;
+        }
+    }
+    if bootstrap.stelae.is_none() && bootstrap.cache.is_none() {
+        config.bootstrap = None;
+    }
+}
+
 #[derive(Debug, Parser)]
 pub struct Args {
     /// Use one of the well-known networks
@@ -125,6 +194,27 @@ pub struct Args {
     /// How much history of the chain to keep on disk
     #[arg(long)]
     max_chain_history: Option<u64>,
+
+    /// How the node loads its initial chain data (default: snapshot on a known
+    /// network)
+    #[arg(long, value_enum)]
+    bootstrap: Option<BootstrapMethod>,
+
+    /// Stelae snapshot source (`oci://HOST/PATH` or `file://DIR`)
+    #[arg(long, value_name = "URL")]
+    snapshot_source: Option<String>,
+
+    /// Stelae snapshot point (`latest` or `epoch-N`)
+    #[arg(long, value_name = "POINT")]
+    snapshot_point: Option<String>,
+
+    /// Cache namespaces to warm once per volume
+    #[arg(long, value_name = "NS", value_delimiter = ',', num_args = 1..)]
+    warm_once: Option<Vec<String>>,
+
+    /// Cache namespaces to warm on every bootstrap run
+    #[arg(long, value_name = "NS", value_delimiter = ',', num_args = 1..)]
+    warm_every_start: Option<Vec<String>>,
 
     /// Serve clients via gRPC
     #[arg(long)]
@@ -151,11 +241,17 @@ pub struct Args {
     enable_relay: Option<bool>,
 }
 
-struct ConfigEditor(RootConfig);
+struct ConfigEditor {
+    config: RootConfig,
+    bootstrap_method: Option<BootstrapMethod>,
+}
 
 impl Default for ConfigEditor {
     fn default() -> Self {
-        let editor = Self(RootConfig::new(chain_config(&networks::MAINNET)));
+        let editor = Self {
+            config: RootConfig::new(chain_config(&networks::MAINNET)),
+            bootstrap_method: None,
+        };
 
         let editor = editor
             .apply_serve_grpc(Some(true))
@@ -171,18 +267,45 @@ impl Default for ConfigEditor {
 }
 
 impl ConfigEditor {
-    /// Switching networks drops the peer chosen for the previous one. Names
-    /// resolve without regard to case, so `Preview` is not a switch to
-    /// `preview`.
+    fn from_existing(config: RootConfig) -> Self {
+        let bootstrap_method = config
+            .bootstrap
+            .as_ref()
+            .and_then(|b| b.stelae.as_ref())
+            .map(|_| BootstrapMethod::Snapshot);
+
+        Self {
+            config,
+            bootstrap_method,
+        }
+    }
+
+    fn default_stelae_source(&self) -> Option<&'static str> {
+        KnownNetwork::by_name(&self.config.chain.network).map(|n| n.stelae.registry)
+    }
+
+    /// Switching networks drops the peer and registry-specific snapshot
+    /// settings chosen for the previous one. Names resolve without regard to
+    /// case, so `Preview` is not a switch to `preview`.
     fn apply_known_network(mut self, network: Option<&'static KnownNetwork>) -> Self {
         if let Some(network) = network {
-            let current = KnownNetwork::by_name(&self.0.chain.network);
+            let current = KnownNetwork::by_name(&self.config.chain.network);
 
             if !current.is_some_and(|current| std::ptr::eq(current, network)) {
-                self.0.upstream = None;
+                self.config.upstream = None;
+                if let Some(stelae) = self
+                    .config
+                    .bootstrap
+                    .as_mut()
+                    .and_then(|b| b.stelae.as_mut())
+                {
+                    stelae.source = None;
+                    stelae.point = StelaeBootstrapConfig::DEFAULT_POINT.to_string();
+                    stelae.insecure = false;
+                }
             }
 
-            self.0.chain = chain_config(network);
+            self.config.chain = chain_config(network);
         }
 
         self
@@ -192,9 +315,9 @@ impl ConfigEditor {
     /// default, which the node uses without it.
     fn apply_remote_peer(mut self, value: Option<&String>) -> Self {
         if let Some(remote_peer) = value {
-            let default = KnownNetwork::by_name(&self.0.chain.network).map(|x| x.default_peer);
+            let default = KnownNetwork::by_name(&self.config.chain.network).map(|x| x.default_peer);
 
-            self.0.upstream =
+            self.config.upstream =
                 (default != Some(remote_peer.as_str())).then(|| UpstreamConfig::peer(remote_peer));
         }
 
@@ -202,7 +325,7 @@ impl ConfigEditor {
     }
 
     fn apply_history_pruning(mut self, value: HistoryPrunningOptions) -> Self {
-        self.0.history = value.into();
+        self.config.history = value.into();
 
         self
     }
@@ -215,12 +338,78 @@ impl ConfigEditor {
         }
     }
 
+    fn stelae_mut(&mut self) -> &mut StelaeBootstrapConfig {
+        self.config
+            .bootstrap
+            .get_or_insert_with(BootstrapConfig::default)
+            .stelae
+            .get_or_insert_with(StelaeBootstrapConfig::default)
+    }
+
+    fn apply_bootstrap_method(mut self, method: Option<BootstrapMethod>) -> Self {
+        self.bootstrap_method = method;
+        if method == Some(BootstrapMethod::Snapshot) {
+            self.stelae_mut();
+        } else if let Some(bootstrap) = self.config.bootstrap.as_mut() {
+            bootstrap.stelae = None;
+            if bootstrap.cache.is_none() {
+                self.config.bootstrap = None;
+            }
+        }
+        self
+    }
+
+    fn apply_snapshot_source(mut self, source: Option<&str>) -> Self {
+        if let Some(raw) = source {
+            let default = self.default_stelae_source();
+            self.stelae_mut().source = (default != Some(raw)).then(|| raw.to_string());
+        }
+        self
+    }
+
+    fn apply_snapshot_point(mut self, point: Option<&str>) -> Self {
+        if let Some(raw) = point {
+            self.stelae_mut().point = raw.to_string();
+        }
+        self
+    }
+
+    fn apply_warm_namespaces(
+        mut self,
+        once: Option<&[String]>,
+        every_start: Option<&[String]>,
+    ) -> Self {
+        if once.is_none() && every_start.is_none() {
+            return self;
+        }
+        let bootstrap = self
+            .config
+            .bootstrap
+            .get_or_insert_with(BootstrapConfig::default);
+        let cache = bootstrap
+            .cache
+            .get_or_insert_with(BootstrapCacheConfig::default);
+        if let Some(once) = once {
+            cache.once = once.to_vec();
+        }
+        if let Some(every_start) = every_start {
+            cache.every_start = every_start.to_vec();
+        }
+        if cache.is_empty() {
+            bootstrap.cache = None;
+        }
+        if bootstrap.stelae.is_none() && bootstrap.cache.is_none() {
+            self.config.bootstrap = None;
+        }
+        self
+    }
+
     fn apply_serve_grpc(mut self, value: Option<bool>) -> Self {
         if let Some(value) = value {
             if value {
-                self.0.serve.grpc = GrpcConfig::new("[::]:50051".into()).into();
+                self.config.serve.grpc = GrpcConfig::new("[::]:50051".into()).into();
             } else {
-                self.0.serve.grpc = None;
+                self.config.serve.grpc = None;
             }
         }
 
@@ -230,9 +419,9 @@ impl ConfigEditor {
     fn apply_serve_minibf(mut self, value: Option<bool>) -> Self {
         if let Some(value) = value {
             if value {
-                self.0.serve.minibf = MinibfConfig::new("[::]:3000".parse().unwrap()).into();
+                self.config.serve.minibf = MinibfConfig::new("[::]:3000".parse().unwrap()).into();
             } else {
-                self.0.serve.minibf = None;
+                self.config.serve.minibf = None;
             }
         }
 
@@ -242,9 +431,10 @@ impl ConfigEditor {
     fn apply_serve_minikupo(mut self, value: Option<bool>) -> Self {
         if let Some(value) = value {
             if value {
-                self.0.serve.minikupo = MinikupoConfig::new("[::]:1442".parse().unwrap()).into();
+                self.config.serve.minikupo =
+                    MinikupoConfig::new("[::]:1442".parse().unwrap()).into();
             } else {
-                self.0.serve.minikupo = None;
+                self.config.serve.minikupo = None;
             }
         }
 
@@ -254,9 +444,9 @@ impl ConfigEditor {
     fn apply_serve_trp(mut self, value: Option<bool>) -> Self {
         if let Some(value) = value {
             if value {
-                self.0.serve.trp = TrpConfig::new("[::]:8164".parse().unwrap(), None).into();
+                self.config.serve.trp = TrpConfig::new("[::]:8164".parse().unwrap(), None).into();
             } else {
-                self.0.serve.trp = None;
+                self.config.serve.trp = None;
             }
         }
 
@@ -269,12 +459,12 @@ impl ConfigEditor {
             if value {
                 use dolos_core::config::OuroborosConfig;
 
-                self.0.serve.ouroboros = OuroborosConfig {
+                self.config.serve.ouroboros = OuroborosConfig {
                     listen_path: "dolos.socket".into(),
                 }
                 .into();
             } else {
-                self.0.serve.ouroboros = None;
+                self.config.serve.ouroboros = None;
             }
         }
 
@@ -290,20 +480,31 @@ impl ConfigEditor {
     fn apply_enable_relay(mut self, value: Option<bool>) -> Self {
         if let Some(value) = value {
             if value {
-                self.0.relay = RelayConfig {
+                self.config.relay = RelayConfig {
                     listen_address: "[::]:30031".into(),
                 }
                 .into();
             } else {
-                self.0.relay = None;
+                self.config.relay = None;
             }
         }
 
         self
     }
 
-    fn fill_values_from_args(self, args: &Args) -> Self {
-        self.apply_known_network(args.known_network)
+    fn fill_values_from_args(self, args: &Args) -> miette::Result<Self> {
+        if matches!(args.bootstrap, Some(m) if m != BootstrapMethod::Snapshot)
+            && (args.snapshot_source.is_some() || args.snapshot_point.is_some())
+        {
+            return Err(crate::output::Usage::new(
+                "--snapshot-source and --snapshot-point apply only with --bootstrap snapshot",
+                None,
+            )
+            .into());
+        }
+
+        let editor = self
+            .apply_known_network(args.known_network)
             .apply_remote_peer(args.remote_peer.as_ref())
             .apply_max_chain_history(args.max_chain_history)
             .apply_serve_grpc(args.serve_grpc)
@@ -311,13 +512,35 @@ impl ConfigEditor {
             .apply_serve_minikupo(args.serve_minikupo)
             .apply_serve_trp(args.serve_trp)
             .apply_serve_ouroboros(args.serve_ouroboros)
-            .apply_enable_relay(args.enable_relay)
+            .apply_enable_relay(args.enable_relay);
+
+        let method = if let Some(method) = args.bootstrap {
+            Some(method)
+        } else if args.snapshot_source.is_some() || args.snapshot_point.is_some() {
+            Some(BootstrapMethod::Snapshot)
+        } else if let Some(method) = editor.bootstrap_method {
+            Some(method)
+        } else if KnownNetwork::by_name(&editor.config.chain.network).is_some() {
+            Some(BootstrapMethod::Snapshot)
+        } else {
+            None
+        };
+
+        let mut editor = editor.apply_bootstrap_method(method);
+        if method == Some(BootstrapMethod::Snapshot) {
+            editor = editor
+                .apply_snapshot_source(args.snapshot_source.as_deref())
+                .apply_snapshot_point(args.snapshot_point.as_deref());
+        }
+
+        Ok(editor
+            .apply_warm_namespaces(args.warm_once.as_deref(), args.warm_every_start.as_deref()))
     }
 
     fn prompt_known_network(self) -> miette::Result<Self> {
         let options = KnownNetwork::all().to_vec();
 
-        let selected = KnownNetwork::by_name(&self.0.chain.network);
+        let selected = KnownNetwork::by_name(&self.config.chain.network);
 
         let starting_cursor = selected
             .and_then(|x| options.iter().position(|y| std::ptr::eq(*y, x)))
@@ -333,9 +556,9 @@ impl ConfigEditor {
     }
 
     fn prompt_remote_peer(self) -> miette::Result<Self> {
-        let network = KnownNetwork::by_name(&self.0.chain.network);
+        let network = KnownNetwork::by_name(&self.config.chain.network);
 
-        let current = match &self.0.upstream {
+        let current = match &self.config.upstream {
             Some(UpstreamConfig::Peer(PeerConfig {
                 peer_address: Some(address),
             })) => address.as_str(),
@@ -387,14 +610,115 @@ impl ConfigEditor {
         Ok(self.apply_remote_peer(Some(&value)))
     }
 
+    fn prompt_bootstrap(self) -> miette::Result<Self> {
+        let default_method =
+            self.bootstrap_method
+                .unwrap_or(if self.default_stelae_source().is_some() {
+                    BootstrapMethod::Snapshot
+                } else {
+                    BootstrapMethod::Upstream
+                });
+        let starting_cursor = BootstrapMethod::VARIANTS
+            .iter()
+            .position(|m| *m == default_method)
+            .unwrap_or_default();
+        let method = Select::new(
+            "How do you want to load the initial chain data?",
+            BootstrapMethod::VARIANTS.to_vec(),
+        )
+        .with_starting_cursor(starting_cursor)
+        .prompt()
+        .into_diagnostic()
+        .context("asking how to load initial chain data")?;
+
+        let mut editor = self.apply_bootstrap_method(Some(method));
+        if method != BootstrapMethod::Snapshot {
+            prune_disallowed_cache(&mut editor.config);
+            return Ok(editor);
+        }
+
+        let stelae = editor
+            .config
+            .bootstrap
+            .as_ref()
+            .and_then(|b| b.stelae.as_ref());
+        let current_source = stelae
+            .and_then(|s| s.source.as_deref())
+            .or_else(|| editor.default_stelae_source())
+            .unwrap_or_default()
+            .to_string();
+        let current_point = stelae
+            .map(|s| s.point.as_str())
+            .unwrap_or(StelaeBootstrapConfig::DEFAULT_POINT)
+            .to_string();
+
+        let source = Text::new("Snapshot source (oci://HOST/PATH or file://DIR):")
+            .with_default(&current_source)
+            .prompt()
+            .into_diagnostic()
+            .context("asking for snapshot source")?;
+        let point = Text::new("Snapshot point (latest or epoch-N):")
+            .with_default(&current_point)
+            .prompt()
+            .into_diagnostic()
+            .context("asking for snapshot point")?;
+        editor = editor
+            .apply_snapshot_source(Some(&source))
+            .apply_snapshot_point(Some(&point));
+
+        if !editor.config.storage.cache.enabled {
+            prune_disallowed_cache(&mut editor.config);
+            return Ok(editor);
+        }
+
+        let allowed = allowed_warm_namespaces(&editor.config.history);
+        let existing = editor
+            .config
+            .bootstrap
+            .as_ref()
+            .and_then(|b| b.cache.as_ref());
+        let pick = |msg: &str, opts: &[&'static str], cur: Option<&[String]>| {
+            let defaults: Vec<usize> = cur
+                .into_iter()
+                .flatten()
+                .filter_map(|ns| opts.iter().position(|o| o == ns))
+                .collect();
+            MultiSelect::new(msg, opts.to_vec())
+                .with_default(&defaults)
+                .without_filtering()
+                .prompt()
+                .into_diagnostic()
+        };
+
+        let once = pick(
+            "Which cache namespaces should be warmed once per volume?",
+            &allowed,
+            existing.map(|c| c.once.as_slice()),
+        )
+        .context("asking for once-warmed cache namespaces")?;
+        let every_opts = every_start_candidates(&allowed, &once);
+        let every_start = if every_opts.is_empty() {
+            Vec::new()
+        } else {
+            pick(
+                "Which cache namespaces should be warmed on every start?",
+                &every_opts,
+                existing.map(|c| c.every_start.as_slice()),
+            )
+            .context("asking for every-start cache namespaces")?
+        };
+        let to_owned = |v: Vec<&'static str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        Ok(editor.apply_warm_namespaces(Some(&to_owned(once)), Some(&to_owned(every_start))))
+    }
+
     fn is_api_enabled(&self, api: AvailableApi) -> bool {
         match api {
-            AvailableApi::UtxoRpc => self.0.serve.grpc.is_some(),
-            AvailableApi::Minibf => self.0.serve.minibf.is_some(),
-            AvailableApi::Minikupo => self.0.serve.minikupo.is_some(),
-            AvailableApi::Trp => self.0.serve.trp.is_some(),
+            AvailableApi::UtxoRpc => self.config.serve.grpc.is_some(),
+            AvailableApi::Minibf => self.config.serve.minibf.is_some(),
+            AvailableApi::Minikupo => self.config.serve.minikupo.is_some(),
+            AvailableApi::Trp => self.config.serve.trp.is_some(),
             #[cfg(unix)]
-            AvailableApi::Ouroboros => self.0.serve.ouroboros.is_some(),
+            AvailableApi::Ouroboros => self.config.serve.ouroboros.is_some(),
         }
     }
 
@@ -432,7 +756,7 @@ impl ConfigEditor {
 
     fn prompt_enable_relay(self) -> miette::Result<Self> {
         let value = Confirm::new("Do you want to act as a relay for other nodes?")
-            .with_default(self.0.relay.is_some())
+            .with_default(self.config.relay.is_some())
             .prompt()
             .into_diagnostic()
             .context("asking for relay enabled")?;
@@ -457,6 +781,7 @@ impl ConfigEditor {
             .prompt_known_network()?
             .prompt_remote_peer()?
             .prompt_history_pruning()?
+            .prompt_bootstrap()?
             .prompt_serve_apis()?
             .prompt_enable_relay()?;
 
@@ -464,12 +789,16 @@ impl ConfigEditor {
     }
 
     fn save(self, path: &Path) -> miette::Result<()> {
-        self.0
+        self.config
             .validate()
             .into_diagnostic()
             .context("validating the generated config")?;
 
-        let config = toml::to_string_pretty(&self.0)
+        crate::common::check_bootstrap(&self.config)
+            .into_diagnostic()
+            .context("validating the generated config")?;
+
+        let config = toml::to_string_pretty(&self.config)
             .into_diagnostic()
             .context("serializing config toml")?;
 
@@ -504,20 +833,26 @@ fn write_config(
     config: miette::Result<RootConfig>,
     config_file: &Path,
     args: &Args,
-    confirm: impl FnOnce(ConfigEditor) -> miette::Result<ConfigEditor>,
-) -> miette::Result<RootConfig> {
-    let editor = refuse_unreadable(config, config_file)?
-        .map(ConfigEditor)
+    confirm: impl FnOnce(ConfigEditor, bool) -> miette::Result<ConfigEditor>,
+) -> miette::Result<(RootConfig, Option<BootstrapMethod>)> {
+    let existing = refuse_unreadable(config, config_file)?;
+    let has_existing = existing.is_some();
+    let editor = existing
+        .map(ConfigEditor::from_existing)
         .unwrap_or_default()
-        .fill_values_from_args(args);
+        .fill_values_from_args(args)?;
 
-    confirm(editor)?.save(config_file)?;
+    let editor = confirm(editor, has_existing)?;
+    let method = editor.bootstrap_method;
+    editor.save(config_file)?;
 
     println!("config saved to {}", config_file.display());
 
-    crate::common::load_config(Some(config_file))
+    let loaded = crate::common::load_config(Some(config_file))
         .into_diagnostic()
-        .context("loading configuration")
+        .context("loading configuration")?;
+
+    Ok((loaded, method))
 }
 
 /// `dolos <command>` on `config_file`.
@@ -529,14 +864,73 @@ fn command_on(config_file: &Path, command: &str) -> String {
     }
 }
 
+fn next_hints(
+    config: &RootConfig,
+    config_file: &Path,
+    method: Option<BootstrapMethod>,
+) -> Vec<String> {
+    let emulated = config
+        .upstream
+        .as_ref()
+        .is_some_and(UpstreamConfig::is_emulator);
+    let bootstrap = config.bootstrap.as_ref();
+    let has_stelae = bootstrap.and_then(|b| b.stelae.as_ref()).is_some();
+    let has_cache = bootstrap
+        .and_then(|b| b.cache.as_ref())
+        .is_some_and(|c| !c.is_empty());
+
+    let mut hints = Vec::new();
+    if !emulated {
+        let sync = match method {
+            Some(BootstrapMethod::Mithril) => Some(("sync mithril", "dolos sync mithril --help")),
+            Some(BootstrapMethod::Immutabledb) => {
+                Some(("sync immutabledb <PATH>", "dolos sync immutabledb --help"))
+            }
+            Some(BootstrapMethod::Upstream) => {
+                Some(("sync upstream", "dolos sync upstream --help"))
+            }
+            Some(BootstrapMethod::Snapshot) | None => None,
+        };
+        if let Some((cmd, help)) = sync {
+            hints.push(format!(
+                "- run `{}` to load the chain data (see `{help}`)",
+                command_on(config_file, cmd)
+            ));
+            if has_cache {
+                hints.push(format!(
+                    "- run `{}` to warm the configured cache namespaces",
+                    command_on(config_file, "bootstrap")
+                ));
+            }
+        } else if method == Some(BootstrapMethod::Snapshot) || has_stelae {
+            hints.push(format!(
+                "- run `{}` to load the chain data (see `dolos bootstrap --help`)",
+                command_on(config_file, "bootstrap")
+            ));
+        } else if has_cache {
+            hints.push(format!(
+                "- run `{}` to warm the configured cache namespaces",
+                command_on(config_file, "bootstrap")
+            ));
+        }
+    }
+
+    hints.push(format!(
+        "- run `{}` to start the node",
+        command_on(config_file, "daemon")
+    ));
+    hints
+}
+
 /// No terminal to prompt on and no network to write: a usage error, which
 /// names the flags that make `init` unattended.
 fn refuse_unattended() -> ! {
     clap::Error::raw(
         clap::error::ErrorKind::MissingRequiredArgument,
         "no terminal to prompt on; pass --known-network <NAME> to write the configuration \
-         unattended, with --remote-peer, --max-chain-history, --serve-* and --enable-relay \
-         as needed (see `dolos init --help`)\n",
+         unattended, with --remote-peer, --max-chain-history, --bootstrap, --snapshot-source, \
+         --snapshot-point, --warm-once, --warm-every-start, --serve-* and --enable-relay as \
+         needed (see `dolos init --help`)\n",
     )
     .exit()
 }
@@ -552,34 +946,20 @@ pub fn run(
 
     let interactive = std::io::stdin().is_terminal();
 
-    let config = write_config(config, config_file, args, |editor| {
+    let (config, method) = write_config(config, config_file, args, |editor, has_existing| {
         if interactive {
             editor.confirm_values()
-        } else if args.known_network.is_some() {
+        } else if args.known_network.is_some() || has_existing {
             Ok(editor)
         } else {
             refuse_unattended()
         }
     })?;
 
-    let emulated = config
-        .upstream
-        .as_ref()
-        .is_some_and(UpstreamConfig::is_emulator);
-
     println!("\nnext:");
-
-    if !emulated {
-        println!(
-            "- run `{}` to load the chain data (see `dolos bootstrap --help`)",
-            command_on(config_file, "bootstrap")
-        );
+    for hint in next_hints(&config, config_file, method) {
+        println!("{hint}");
     }
-
-    println!(
-        "- run `{}` to start the node",
-        command_on(config_file, "daemon")
-    );
 
     Ok(())
 }
@@ -598,7 +978,7 @@ mod tests {
     fn write_unprompted(config_file: &Path, args: &Args) -> miette::Result<RootConfig> {
         let config = dolos_core::config::load(Some(config_file)).map_err(miette::Report::from_err);
 
-        write_config(config, config_file, args, Ok)
+        write_config(config, config_file, args, |editor, _| Ok(editor)).map(|(cfg, _)| cfg)
     }
 
     /// The setup a fresh init writes works: the saved config loads, the
@@ -614,7 +994,7 @@ mod tests {
         let config_file = dir.path().join("dolos.toml");
 
         let mut editor = ConfigEditor::default();
-        editor.0.storage.path = data.clone();
+        editor.config.storage.path = data.clone();
         editor.save(&config_file).unwrap();
 
         // Parsed as written: `load` would apply the developer's `DOLOS_`
@@ -657,25 +1037,38 @@ mod tests {
         stores.archive.shutdown().unwrap();
     }
 
-    /// Bootstrap sources and credentials are inputs of the bootstrap
-    /// commands, so a generated config carries none of them — and still loads.
+    /// A fresh snapshot config writes `[bootstrap.stelae]`, omits default
+    /// `source` and `point`, keeps legacy top-level sections absent, and loads.
     #[test]
-    fn a_fresh_config_carries_no_bootstrap_section() {
+    fn a_fresh_snapshot_config_writes_bootstrap_stelae() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dolos.toml");
 
         ConfigEditor::default()
-            .apply_known_network(Some(&networks::PREPROD))
+            .fill_values_from_args(&init_args(&["--known-network", "preprod"]))
+            .unwrap()
             .save(&path)
             .unwrap();
 
         let written = std::fs::read_to_string(&path).unwrap();
 
-        for section in ["[mithril", "[snapshot", "[stelae"] {
-            assert!(!written.contains(section), "{written}");
+        assert!(written.contains("[bootstrap.stelae]"), "{written}");
+        for absent in [
+            "[mithril",
+            "[snapshot",
+            "[stelae",
+            "[bootstrap.cache]",
+            "source =",
+            "point =",
+        ] {
+            assert!(!written.contains(absent), "{absent} in {written}");
         }
 
-        dolos_core::config::load(Some(&path)).expect("the generated config loads");
+        let loaded = dolos_core::config::load(Some(&path)).expect("the generated config loads");
+        assert_eq!(
+            loaded.bootstrap.unwrap().stelae.unwrap(),
+            StelaeBootstrapConfig::default()
+        );
     }
 
     /// A config an older `init` wrote carries `[mithril]`; init reports where
@@ -741,7 +1134,10 @@ mod tests {
             .collect();
         assert_eq!(files, ["other.toml"]);
 
-        let expected = ConfigEditor::default().fill_values_from_args(&args).0;
+        let expected = ConfigEditor::default()
+            .fill_values_from_args(&args)
+            .unwrap()
+            .config;
         assert_eq!(expected.chain, ChainConfig::known("preview"));
         assert_eq!(reloaded, expected);
         assert_eq!(dolos_core::config::load(Some(&path)).unwrap(), expected);
@@ -777,10 +1173,15 @@ mod tests {
         let args = init_args(&["--known-network", "preview"]);
 
         std::env::set_var("DOLOS_SERVE__MAX_CONCURRENT_QUERIES", "7");
-        let reloaded = write_config(Err(miette::miette!("no file yet")), &path, &args, Ok);
+        let reloaded = write_config(
+            Err(miette::miette!("no file yet")),
+            &path,
+            &args,
+            |editor, _| Ok(editor),
+        );
         std::env::remove_var("DOLOS_SERVE__MAX_CONCURRENT_QUERIES");
 
-        assert_eq!(reloaded.unwrap().serve.max_concurrent_queries, 7);
+        assert_eq!(reloaded.unwrap().0.serve.max_concurrent_queries, 7);
 
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(!written.contains("max_concurrent_queries = 7"), "{written}");
@@ -802,27 +1203,70 @@ mod tests {
     fn with_peer(chain: ChainConfig) -> ConfigEditor {
         let mut config = RootConfig::new(chain);
         config.upstream = Some(UpstreamConfig::peer("my-relay:3001"));
-        ConfigEditor(config)
+        ConfigEditor::from_existing(config)
     }
 
-    /// A re-run on the same network keeps a custom peer, whatever the case
-    /// of the network's name; a switch, from a known or a custom network,
-    /// drops it.
+    /// A re-run on the same network keeps a custom peer and snapshot override,
+    /// whatever the case of the network's name; a switch, from a known or a
+    /// custom network, drops them and resets registry-specific transport policy
+    /// while preserving local staging, space-check, and cache policy.
     #[test]
     fn only_a_network_switch_drops_the_peer() {
         let peer = Some(UpstreamConfig::peer("my-relay:3001"));
+        let cache = Some(BootstrapCacheConfig {
+            once: vec!["totals".into()],
+            every_start: vec!["pool-offchain".into()],
+        });
+        let staging = Some(PathBuf::from("staging"));
+        let snapshot_bootstrap = |source: &str, point: &str| {
+            Some(BootstrapConfig {
+                stelae: Some(StelaeBootstrapConfig {
+                    source: Some(source.into()),
+                    point: point.into(),
+                    insecure: true,
+                    scratch_dir: staging.clone(),
+                    skip_space_check: true,
+                }),
+                cache: cache.clone(),
+            })
+        };
 
         for network in ["preview", "Preview"] {
-            let editor = with_peer(ChainConfig::known(network))
-                .apply_known_network(Some(&networks::PREVIEW));
-            assert_eq!(editor.0.upstream, peer, "{network}");
-            assert_eq!(editor.0.chain, ChainConfig::known("preview"));
+            let mut base = RootConfig::new(ChainConfig::known(network));
+            base.upstream = peer.clone();
+            base.bootstrap = snapshot_bootstrap("oci://mirror.example/preview", "epoch-500");
+            let editor =
+                ConfigEditor::from_existing(base).apply_known_network(Some(&networks::PREVIEW));
+            assert_eq!(editor.config.upstream, peer, "{network}");
+            assert_eq!(editor.config.chain, ChainConfig::known("preview"));
+            let bootstrap = editor.config.bootstrap.unwrap();
+            let stelae = bootstrap.stelae.unwrap();
+            assert_eq!(
+                stelae.source.as_deref(),
+                Some("oci://mirror.example/preview")
+            );
+            assert_eq!(stelae.point, "epoch-500");
+            assert!(stelae.insecure, "{network}");
+            assert_eq!(stelae.scratch_dir, staging, "{network}");
+            assert!(stelae.skip_space_check, "{network}");
+            assert_eq!(bootstrap.cache, cache, "{network}");
         }
 
+        let mut switched = RootConfig::new(ChainConfig::known("preview"));
+        switched.upstream = peer.clone();
+        switched.bootstrap = snapshot_bootstrap("oci://mirror.example/preview", "epoch-500");
         let editor =
-            with_peer(ChainConfig::known("preview")).apply_known_network(Some(&networks::PREPROD));
-        assert_eq!(editor.0.upstream, None);
-        assert_eq!(editor.0.chain, ChainConfig::known("preprod"));
+            ConfigEditor::from_existing(switched).apply_known_network(Some(&networks::PREPROD));
+        assert_eq!(editor.config.upstream, None);
+        assert_eq!(editor.config.chain, ChainConfig::known("preprod"));
+        let bootstrap = editor.config.bootstrap.unwrap();
+        let stelae = bootstrap.stelae.unwrap();
+        assert_eq!(stelae.source, None);
+        assert_eq!(stelae.point, StelaeBootstrapConfig::DEFAULT_POINT);
+        assert!(!stelae.insecure);
+        assert_eq!(stelae.scratch_dir, staging);
+        assert!(stelae.skip_space_check);
+        assert_eq!(bootstrap.cache, cache);
 
         let custom = ChainConfig::custom(dolos_core::config::CardanoConfig {
             magic: 42,
@@ -830,16 +1274,32 @@ mod tests {
             genesis: dolos_core::config::GenesisConfig::in_dir(Path::new("genesis")),
             custom_utxos: vec![],
         });
-        let editor = with_peer(custom).apply_known_network(Some(&networks::PREVIEW));
-        assert_eq!(editor.0.upstream, None);
-        assert_eq!(editor.0.chain, ChainConfig::known("preview"));
+        let mut custom_editor = with_peer(custom);
+        custom_editor.config.bootstrap =
+            snapshot_bootstrap("oci://127.0.0.1:5000/custom", "epoch-12");
+        let editor = custom_editor.apply_known_network(Some(&networks::PREVIEW));
+        assert_eq!(editor.config.upstream, None);
+        assert_eq!(editor.config.chain, ChainConfig::known("preview"));
+        let bootstrap = editor.config.bootstrap.unwrap();
+        let stelae = bootstrap.stelae.unwrap();
+        assert_eq!(stelae.source, None);
+        assert_eq!(stelae.point, StelaeBootstrapConfig::DEFAULT_POINT);
+        assert!(!stelae.insecure);
+        assert_eq!(stelae.scratch_dir, staging);
+        assert!(stelae.skip_space_check);
+        assert_eq!(bootstrap.cache, cache);
 
-        let editor = with_peer(ChainConfig::known("preview")).apply_known_network(None);
-        assert_eq!(editor.0.upstream, peer);
+        let mut unchanged = with_peer(ChainConfig::known("preview"));
+        unchanged.config.bootstrap =
+            snapshot_bootstrap("oci://mirror.example/preview", "epoch-500");
+        let editor = unchanged.apply_known_network(None);
+        assert_eq!(editor.config.upstream, peer);
+        assert!(editor.config.bootstrap.unwrap().stelae.unwrap().insecure);
     }
 
-    /// A known network carries its genesis, peer, rollback window and store
-    /// tuning, so the written file names none of them.
+    /// A known network carries its genesis, peer, rollback window, store
+    /// tuning and default snapshot source/point, so the written file names
+    /// none of them while still carrying `[bootstrap.stelae]`.
     #[test]
     fn a_known_network_config_writes_no_derived_fields() {
         for network in KnownNetwork::all() {
@@ -856,6 +1316,11 @@ mod tests {
                 )),
                 "{written}"
             );
+            assert!(
+                written.contains("[bootstrap.stelae]"),
+                "{}: missing [bootstrap.stelae] in {written}",
+                network.name
+            );
 
             for absent in [
                 "upstream",
@@ -864,7 +1329,9 @@ mod tests {
                 "wal",
                 "[sync",
                 "preset",
-                "bootstrap",
+                "source =",
+                "point =",
+                "[bootstrap.cache]",
             ] {
                 assert!(
                     !written.contains(absent),
@@ -885,7 +1352,8 @@ mod tests {
             let args = init_args(&["--known-network", "preview", "--remote-peer", remote_peer]);
             ConfigEditor::default()
                 .fill_values_from_args(&args)
-                .0
+                .unwrap()
+                .config
                 .upstream
         };
 
@@ -933,7 +1401,292 @@ mod tests {
 
         let editor =
             ConfigEditor::default().apply_history_pruning(HistoryPrunningOptions::Custom(5));
-        editor.0.validate().unwrap();
-        assert_eq!(editor.0.history.max_slots(), Some(5));
+        editor.config.validate().unwrap();
+        assert_eq!(editor.config.history.max_slots(), Some(5));
+    }
+
+    #[test]
+    fn snapshot_omits_defaults_and_writes_overrides_and_warms() {
+        let args = init_args(&[
+            "--known-network",
+            "mainnet",
+            "--snapshot-source",
+            networks::MAINNET.stelae.registry,
+            "--snapshot-point",
+            "latest",
+        ]);
+        let editor = ConfigEditor::default()
+            .fill_values_from_args(&args)
+            .unwrap();
+        let stelae = editor.config.bootstrap.unwrap().stelae.unwrap();
+        assert_eq!(stelae.source, None);
+        assert_eq!(stelae.point, "latest");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dolos.toml");
+        let args = init_args(&[
+            "--known-network",
+            "mainnet",
+            "--snapshot-source",
+            "oci://mirror.example/mainnet",
+            "--snapshot-point",
+            "epoch-500",
+            "--warm-once",
+            "totals,assets",
+            "--warm-every-start",
+            "pool-offchain",
+            "--warm-every-start",
+            "drep-offchain",
+        ]);
+        let cfg = write_unprompted(&path, &args).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("source = \"oci://mirror.example/mainnet\""),
+            "{written}"
+        );
+        assert!(written.contains("point = \"epoch-500\""), "{written}");
+        assert!(written.contains("[bootstrap.cache]"), "{written}");
+
+        let bootstrap = cfg.bootstrap.as_ref().unwrap();
+        let cache = bootstrap.cache.as_ref().unwrap();
+        assert_eq!(cache.once, ["totals", "assets"]);
+        assert_eq!(cache.every_start, ["pool-offchain", "drep-offchain"]);
+
+        let hints = next_hints(
+            &cfg,
+            Path::new("dolos.toml"),
+            Some(BootstrapMethod::Snapshot),
+        );
+        assert_eq!(
+            hints,
+            [
+                "- run `dolos bootstrap` to load the chain data (see `dolos bootstrap --help`)",
+                "- run `dolos daemon` to start the node",
+            ]
+        );
+    }
+
+    #[test]
+    fn warm_flags_accept_multiple_space_separated_values() {
+        let args = init_args(&[
+            "--known-network",
+            "preview",
+            "--warm-once",
+            "totals",
+            "assets",
+            "--warm-every-start",
+            "pool-offchain",
+            "proposal-offchain",
+        ]);
+        let editor = ConfigEditor::default()
+            .fill_values_from_args(&args)
+            .unwrap();
+        let cache = editor.config.bootstrap.unwrap().cache.unwrap();
+        assert_eq!(cache.once, ["totals", "assets"]);
+        assert_eq!(cache.every_start, ["pool-offchain", "proposal-offchain"]);
+    }
+
+    #[test]
+    fn sync_sources_omit_stelae_and_print_matching_hints() {
+        let cases = [
+            (
+                "mithril",
+                BootstrapMethod::Mithril,
+                "dolos sync mithril",
+                "dolos sync mithril --help",
+            ),
+            (
+                "immutabledb",
+                BootstrapMethod::Immutabledb,
+                "dolos sync immutabledb <PATH>",
+                "dolos sync immutabledb --help",
+            ),
+            (
+                "upstream",
+                BootstrapMethod::Upstream,
+                "dolos sync upstream",
+                "dolos sync upstream --help",
+            ),
+        ];
+
+        for (flag, method, cmd, help) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dolos.toml");
+            let cfg = write_unprompted(
+                &path,
+                &init_args(&["--known-network", "preview", "--bootstrap", flag]),
+            )
+            .unwrap();
+            assert!(cfg.bootstrap.is_none(), "{flag}: {:?}", cfg.bootstrap);
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(!written.contains("[bootstrap"), "{flag}: {written}");
+            assert_eq!(
+                next_hints(&cfg, Path::new("dolos.toml"), Some(method)),
+                [
+                    format!("- run `{cmd}` to load the chain data (see `{help}`)"),
+                    "- run `dolos daemon` to start the node".to_string(),
+                ]
+            );
+
+            let with_warm = write_unprompted(
+                &path,
+                &init_args(&[
+                    "--known-network",
+                    "preview",
+                    "--bootstrap",
+                    flag,
+                    "--warm-once",
+                    "pool-offchain",
+                ]),
+            )
+            .unwrap();
+            let bootstrap = with_warm.bootstrap.as_ref().unwrap();
+            assert!(bootstrap.stelae.is_none(), "{flag}");
+            assert_eq!(bootstrap.cache.as_ref().unwrap().once, ["pool-offchain"]);
+            assert_eq!(
+                next_hints(&with_warm, Path::new("dolos.toml"), Some(method)),
+                [
+                    format!("- run `{cmd}` to load the chain data (see `{help}`)"),
+                    "- run `dolos bootstrap` to warm the configured cache namespaces".to_string(),
+                    "- run `dolos daemon` to start the node".to_string(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn custom_network_defaults_to_no_bootstrap_and_requires_source_for_snapshot() {
+        let custom = || {
+            let mut config =
+                RootConfig::new(ChainConfig::custom(dolos_core::config::CardanoConfig {
+                    magic: 42,
+                    is_testnet: true,
+                    genesis: dolos_core::config::GenesisConfig::in_dir(Path::new("genesis")),
+                    custom_utxos: vec![],
+                }));
+            config.upstream = Some(UpstreamConfig::peer("relay.example:3001"));
+            config
+        };
+
+        let editor = ConfigEditor::from_existing(custom())
+            .fill_values_from_args(&init_args(&[]))
+            .unwrap();
+        assert_eq!(editor.bootstrap_method, None);
+        assert_eq!(editor.config.bootstrap, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dolos.toml");
+        let missing_source = ConfigEditor::from_existing(custom())
+            .fill_values_from_args(&init_args(&["--bootstrap", "snapshot"]))
+            .unwrap();
+        let err = format!("{:?}", missing_source.save(&path).unwrap_err());
+        assert!(err.contains("bootstrap.stelae.source"), "{err}");
+        assert!(!path.exists());
+
+        let with_source = ConfigEditor::from_existing(custom())
+            .fill_values_from_args(&init_args(&[
+                "--bootstrap",
+                "snapshot",
+                "--snapshot-source",
+                "oci://registry.example/custom",
+            ]))
+            .unwrap();
+        with_source.save(&path).unwrap();
+    }
+
+    #[test]
+    fn warm_candidates_follow_history_mode_and_exclude_once() {
+        let full = allowed_warm_namespaces(&HistoryConfig::default());
+        assert_eq!(
+            full,
+            [
+                "totals",
+                "assets",
+                "pool-offchain",
+                "drep-offchain",
+                "proposal-offchain",
+            ]
+        );
+        assert_eq!(
+            every_start_candidates(&full, &["totals", "pool-offchain"]),
+            ["assets", "drep-offchain", "proposal-offchain"]
+        );
+
+        let rolling = allowed_warm_namespaces(&HistoryConfig::rolling(HistoryWindow::slots(100)));
+        assert_eq!(
+            rolling,
+            ["pool-offchain", "drep-offchain", "proposal-offchain"]
+        );
+
+        let none = allowed_warm_namespaces(&HistoryConfig::none());
+        assert_eq!(
+            none,
+            ["pool-offchain", "drep-offchain", "proposal-offchain"]
+        );
+    }
+
+    #[test]
+    fn contradictory_and_invalid_bootstrap_args_fail_without_writing() {
+        let err = ConfigEditor::default()
+            .fill_values_from_args(&init_args(&[
+                "--known-network",
+                "preview",
+                "--bootstrap",
+                "mithril",
+                "--snapshot-source",
+                "oci://mirror.example/preview",
+            ]))
+            .err()
+            .unwrap();
+        assert!(
+            err.downcast_ref::<crate::output::Usage>().is_some(),
+            "{err:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dolos.toml");
+        std::fs::write(&path, "original\n").unwrap();
+
+        for bad in [
+            vec!["--known-network", "preview", "--warm-once", "unknown-ns"],
+            vec![
+                "--known-network",
+                "preview",
+                "--max-chain-history",
+                "86400",
+                "--warm-once",
+                "totals",
+            ],
+            vec![
+                "--known-network",
+                "preview",
+                "--warm-once",
+                "totals",
+                "--warm-every-start",
+                "totals",
+            ],
+            vec![
+                "--known-network",
+                "preview",
+                "--snapshot-source",
+                "https://bad.example/snap",
+            ],
+            vec![
+                "--known-network",
+                "preview",
+                "--snapshot-point",
+                "not-a-point",
+            ],
+        ] {
+            let editor = ConfigEditor::default()
+                .fill_values_from_args(&init_args(&bad))
+                .unwrap();
+            assert!(editor.save(&path).is_err(), "{bad:?}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "original\n",
+                "{bad:?}"
+            );
+        }
     }
 }
