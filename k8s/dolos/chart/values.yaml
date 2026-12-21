@@ -9,8 +9,7 @@
 fullnameOverride: ""
 
 # The network the node follows: mainnet, preprod, preview, or custom with a
-# verbatim dolosToml. The data lives under /var/data/<network>, and the
-# restore and cache-warm markers sit there.
+# verbatim dolosToml. The data lives under /var/data/<network>.
 network: ""
 
 image:
@@ -18,7 +17,8 @@ image:
   # sha256:<64 hex>. Set this or tag; with both, the pod pulls by digest and
   # the tag is only a label.
   digest: ""
-  # e.g. 2.0.0-beta.2.
+  # Minimum Dolos build: sha-470e9e7 (implements v2-beta.6, accepts v2-beta.6
+  # or v2-beta.1) or later.
   tag: ""
   pullPolicy: IfNotPresent
 
@@ -49,15 +49,20 @@ podDisruptionBudget:
   minAvailable: null
 
 # dolos.toml carried verbatim into the ConfigMap and mounted at
-# /etc/config/dolos.toml. When set, `config` below is ignored; its
-# storage.path must sit under /var/data/<network>, and its listen addresses
-# must match the ports in `serve`.
+# /etc/config/dolos.toml. When set, `config.*` and `telemetry.*` below are
+# ignored and dolosToml owns [bootstrap] (TOML-backed snapshot.* fields and
+# non-empty cacheWarm.* lists are refused; snapshot.existingSecret,
+# bootstrapEnv, bootstrapEnvFrom and bootstrapResources still apply when
+# dolosToml holds a [bootstrap] table). Its storage.path must sit under
+# /var/data/<network>, and its listen addresses must match the ports in
+# `serve`.
 dolosToml: ""
 
 # Used when dolosToml is empty: the chart renders dolos.toml from these and
 # from `serve`, with storage.path /var/data/<network>/db.
 config:
-  # The configuration contract the image accepts, e.g. v2-beta.1. Required.
+  # The configuration contract the image accepts, e.g. v2-beta.6 (sha-470e9e7
+  # or later accepts v2-beta.6 or v2-beta.1). Required.
   compatibility: ""
   # host:port of the upstream node. Empty follows the network's default peer.
   upstreamPeer: ""
@@ -70,7 +75,7 @@ config:
   # Extra TOML appended to the rendered file, for tables the values above do
   # not cover ([storage.cache], [history], ...). Keys and tables the chart
   # renders (compatibility, [chain], [upstream], [storage] path, [mempool],
-  # [serve], [logging], [health], [telemetry]) are refused.
+  # [serve], [logging], [health], [telemetry], [bootstrap]) are refused.
   extra: ""
 
 # OTLP trace and metric export. When enabled, the chart renders a [telemetry]
@@ -143,30 +148,36 @@ readyLabel:
   key: ""
   value: "true"
 
-# The stele the init container restores, once per volume.
-stele:
-  # oci://HOST/PATH or file://DIR. Empty uses the network's official root;
-  # a custom network needs one.
+# Snapshot restore rendered into [bootstrap.stelae] (defaults omitted) and run
+# by `dolos bootstrap`. Requires Dolos sha-470e9e7 or later (v2-beta.6).
+snapshot:
+  enabled: true
+  # oci://HOST/PATH or file:///DIR. Empty omits source and uses the known
+  # network's official Stelae root; a custom network needs one.
   source: ""
-  # latest, or epoch-N. Registry sources only.
+  # latest, or epoch-N. Omitted when latest.
   point: latest
   # Plain HTTP to the registry; for a mirror inside the cluster only.
   insecure: false
+  # Staging directory for pulled registry layers. Empty uses <storage.path>/scratch.
+  scratchDir: ""
   # Skip the restore's disk-space preflight. Only with a measured store size
   # that justifies the volume.
   skipSpaceCheck: false
+  # Optional Secret mounted via envFrom on the bootstrap init container only
+  # (e.g. DOLOS_STELAE_USER / DOLOS_STELAE_PASSWORD / DOLOS_STELAE_TOKEN).
+  # Also usable with a verbatim dolosToml.
+  existingSecret: ""
 
-# Cache namespaces the init container warms with `dolos cache warm --scan`
-# after the restore and before the daemon starts, each once per volume. Set
-# [] when dolos.toml turns the cache off or sets rolling history: the render
-# refuses a non-empty list then, since `cache warm` would fail.
+# Cache namespaces rendered into [bootstrap.cache] and warmed by `dolos bootstrap`.
+# Known namespaces: totals, assets, pool-offchain, drep-offchain, proposal-offchain.
 cacheWarm:
-  namespaces: [totals, assets]
-  # Namespaces warmed at every start of the init container, with no marker,
-  # after the restore and the `namespaces` warms and before `sync status`.
-  # A failed warm logs a warning and the node starts without it, e.g.
-  # [pool-offchain, drep-offchain, proposal-offchain].
-  eachStart: []
+  # Warmed once per volume and cache format version (recorded in cache.redb).
+  # A failure stops the init container.
+  oncePerVolume: [totals, assets]
+  # Warmed at every pod start with no stamp, e.g. [pool-offchain, drep-offchain,
+  # proposal-offchain]. A failure is logged and the node starts without it.
+  everyStart: []
 
 probes:
   # The readiness lag bound, in slots, used for both the readiness probe's

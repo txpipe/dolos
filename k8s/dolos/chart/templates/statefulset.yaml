@@ -5,10 +5,6 @@
 {{- end -}}
 {{- $image := include "dolos.image" . -}}
 {{- $config := include "dolos.config" . -}}
-{{- $data := printf "/var/data/%s" $network -}}
-{{- $stele := include "dolos.steleFlags" . -}}
-{{- $store := include "dolos.storagePath" $config -}}
-{{- include "dolos.checkCacheWarm" (dict "config" $config "namespaces" .Values.cacheWarm.namespaces "eachStart" .Values.cacheWarm.eachStart) -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -73,60 +69,13 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /*
-      The restore runs with --continue: an empty volume restores from scratch
-      and a partial one resumes. A failed --continue over a restore's records
-      stops there, to be resumed on the next start. Without records, a stop
-      after a restore finished but before its marker leaves a node --continue
-      refuses as nothing to resume, so the script falls back to --skip-if-data,
-      which exits 0 over a node, then `sync recover` seeds a WAL the stop left
-      empty. `sh -e` stops before a marker unless its step exits 0, and a
-      refusal crash-loops the pod until someone looks. Never --force.
-      */}}
+      {{- if include "dolos.needInit" . }}
       initContainers:
         - name: bootstrap
           image: {{ $image }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: [/bin/sh, -ec]
-          args:
-            - |
-              CONFIG=/etc/config/dolos.toml
-              DATA={{ $data }}
-              STORE={{ include "dolos.shellQuote" $store }}
-              mkdir -p "$DATA"
-              if [ -f "$DATA/.stele-restored" ]; then
-                echo "stele already restored; skipping the restore"
-              elif dolos -c "$CONFIG" bootstrap stelae --continue {{ $stele }}; then
-                touch "$DATA/.stele-restored"
-              elif [ -e "$STORE/.snapshot-restore-source.json" ] || [ -e "$STORE/.snapshot-restore.json" ]; then
-                echo "the restore stopped part-way and its records remain in $STORE; the next start resumes it"
-                echo "do not pass --force: it discards what the restore has written"
-                exit 1
-              else
-                echo "the restore left no records; checking for a finished node"
-                dolos -c "$CONFIG" bootstrap --skip-if-data stelae {{ $stele }}
-                dolos -c "$CONFIG" sync recover
-                touch "$DATA/.stele-restored"
-              fi
-              {{- range .Values.cacheWarm.namespaces }}
-              {{- if not (regexMatch "^[a-z0-9_-]+$" .) }}
-              {{- fail (printf "cacheWarm.namespaces: %q is not a namespace name" .) }}
-              {{- end }}
-              if [ -f "$DATA/.cache-warmed-{{ . }}" ]; then
-                echo "cache namespace {{ . }} already warmed; skipping it"
-              else
-                dolos -c "$CONFIG" cache warm --namespace {{ . }} --scan
-                touch "$DATA/.cache-warmed-{{ . }}"
-              fi
-              {{- end }}
-              {{- range .Values.cacheWarm.eachStart }}
-              {{- if not (regexMatch "^[a-z0-9_-]+$" .) }}
-              {{- fail (printf "cacheWarm.eachStart: %q is not a namespace name" .) }}
-              {{- end }}
-              dolos -c "$CONFIG" cache warm --namespace {{ . }} --scan \
-                || echo "warm of {{ . }} from the anchors archive failed (exit $?); the cell starts without it and tries at its next start"
-              {{- end }}
-              dolos -c "$CONFIG" sync status || true
+          command: [dolos]
+          args: [-c, /etc/config/dolos.toml, bootstrap]
           workingDir: /var/data
           {{- with .Values.securityContext }}
           securityContext:
@@ -137,7 +86,11 @@ spec:
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- $initEnvFrom := concat (.Values.envFrom | default list) (.Values.bootstrapEnvFrom | default list) }}
+          {{- $secretEnvFrom := list }}
+          {{- with (.Values.snapshot | default dict).existingSecret }}
+          {{- $secretEnvFrom = list (dict "secretRef" (dict "name" .)) }}
+          {{- end }}
+          {{- $initEnvFrom := concat (.Values.envFrom | default list) $secretEnvFrom (.Values.bootstrapEnvFrom | default list) }}
           {{- with $initEnvFrom }}
           envFrom:
             {{- toYaml . | nindent 12 }}
@@ -154,6 +107,7 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+      {{- end }}
       containers:
         - name: dolos
           image: {{ $image }}

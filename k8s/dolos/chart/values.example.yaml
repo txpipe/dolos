@@ -1,19 +1,20 @@
 # A mainnet node sized for a production serving load. Install it with:
 #
 #   helm install dolos-mainnet oci://ghcr.io/txpipe/charts/dolos \
-#     --version 0.1.0 --values values.example.yaml
+#     --version 0.2.0 --values values.example.yaml
 #
-# The digest is the multi-architecture 2.0.0-beta.2 image; pin the build you run.
+# Minimum Dolos build: sha-470e9e7 (implements v2-beta.6, accepts v2-beta.6 or
+# v2-beta.1). Pin the build you run.
 
 network: mainnet
 
 image:
   repository: ghcr.io/txpipe/dolos
-  tag: 2.0.0-beta.2
-  digest: sha256:6825fec0553336e687cbc9eb61d186d7bb1f8cc805f361a87366c2d2deca9aa8
+  tag: sha-470e9e7
+  digest: sha256:bd8100047498211bb49d90be14a36af22e3a61cadc946fcf8dfe6477db48c8b5
 
 config:
-  compatibility: v2-beta.1
+  compatibility: v2-beta.6
 
 # Dolos pushes OTLP traces and metrics and exposes no scrape endpoint.
 # telemetry:
@@ -34,7 +35,9 @@ serve:
       max_optimize_rounds: 10
 
 cacheWarm:
-  namespaces: [totals, assets]
+  oncePerVolume: [totals, assets]
+  # e.g. [pool-offchain, drep-offchain, proposal-offchain]
+  everyStart: []
 
 probes:
   maxLagSlots: 300
