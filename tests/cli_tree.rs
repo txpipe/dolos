@@ -27,10 +27,6 @@ const TREE: &[&[&str]] = &[
     &["sync", "upstream"],
     &["sync", "mithril"],
     &["sync", "immutabledb"],
-    &["sync", "status"],
-    &["sync", "recover"],
-    &["sync", "dump"],
-    &["sync", "rollback"],
     &["data"],
     &["data", "stats"],
     &["data", "inspect"],
@@ -38,10 +34,14 @@ const TREE: &[&[&str]] = &[
     &["data", "dump", "state"],
     &["data", "dump", "logs"],
     &["data", "dump", "blocks"],
+    &["data", "dump", "wal"],
     &["data", "check"],
     &["data", "housekeeping"],
     &["data", "reset"],
     &["data", "rebuild"],
+    &["data", "status"],
+    &["data", "recover"],
+    &["data", "rollback"],
     &["cache"],
     &["cache", "warm"],
     &["cache", "clear"],
@@ -65,6 +65,10 @@ const REMOVED: &[&[&str]] = &[
     &["bootstrap", "mithril"],
     &["bootstrap", "immutabledb"],
     &["sync", "catchup"],
+    &["sync", "status"],
+    &["sync", "recover"],
+    &["sync", "dump"],
+    &["sync", "rollback"],
     &["data", "summary"],
     &["data", "export"],
     &["data", "import-archive"],
@@ -208,25 +212,16 @@ fn every_help_matches_its_fixture() {
 }
 
 /// `bootstrap` takes no subcommands; `sync` lists `upstream`, `immutabledb`,
-/// `status`, `recover`, `rollback`, plus `mithril` and `dump` by feature.
+/// plus `mithril` by feature; `data` lists `status`, `recover`, `rollback`,
+/// plus `utils`-gated subcommands.
 #[test]
 fn sync_lists_its_sources_by_feature() {
     assert!(listed(&help(&["bootstrap"])).is_empty());
 
-    let mut expected = BTreeSet::from([
-        "upstream".to_owned(),
-        "immutabledb".to_owned(),
-        "status".to_owned(),
-        "recover".to_owned(),
-        "rollback".to_owned(),
-    ]);
+    let mut expected = BTreeSet::from(["upstream".to_owned(), "immutabledb".to_owned()]);
 
     if cfg!(feature = "mithril") {
         expected.insert("mithril".to_owned());
-    }
-
-    if cfg!(feature = "utils") {
-        expected.insert("dump".to_owned());
     }
 
     assert_eq!(listed(&help(&["sync"])), expected);
@@ -236,6 +231,45 @@ fn sync_lists_its_sources_by_feature() {
 
     if !cfg!(feature = "mithril") {
         let output = dolos(&["sync", "mithril", "--help"]);
+        assert_eq!(output.status.code(), Some(2));
+    }
+
+    let mut data_expected = BTreeSet::from([
+        "status".to_owned(),
+        "recover".to_owned(),
+        "rollback".to_owned(),
+    ]);
+
+    if cfg!(feature = "utils") {
+        data_expected.extend([
+            "stats".to_owned(),
+            "inspect".to_owned(),
+            "dump".to_owned(),
+            "check".to_owned(),
+            "housekeeping".to_owned(),
+            "reset".to_owned(),
+            "rebuild".to_owned(),
+        ]);
+    }
+
+    assert_eq!(listed(&help(&["data"])), data_expected);
+
+    help(&["data", "status"]);
+    help(&["data", "recover"]);
+    help(&["data", "rollback"]);
+
+    if cfg!(feature = "utils") {
+        assert_eq!(
+            listed(&help(&["data", "dump"])),
+            BTreeSet::from([
+                "state".to_owned(),
+                "logs".to_owned(),
+                "blocks".to_owned(),
+                "wal".to_owned(),
+            ])
+        );
+    } else {
+        let output = dolos(&["data", "dump", "--help"]);
         assert_eq!(output.status.code(), Some(2));
     }
 }

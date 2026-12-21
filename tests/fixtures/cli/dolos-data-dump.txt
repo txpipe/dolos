@@ -1,4 +1,4 @@
-prints records from the state, the logs or the blocks
+prints records from the state, the logs, the blocks or the WAL
 
 Usage: dolos data dump [OPTIONS] <COMMAND>
 
@@ -6,6 +6,7 @@ Commands:
   state   dumps the entities of a state namespace
   logs    dumps the records of a log namespace
   blocks  dumps the archive's blocks
+  wal     dumps the WAL's entries
   help    Print this message or the help of the given subcommand(s)
 
 Options:

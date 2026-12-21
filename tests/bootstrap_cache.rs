@@ -294,7 +294,7 @@ fn assert_node_starts_cleanly(node: &Node, expected_cursor: &dolos_core::ChainPo
     domain.shutdown().unwrap();
     drop(domain);
 
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     let summary: dolos::cli::DataSummary = serde_json::from_str(&assert_ok(&status)).unwrap();
     assert_eq!(summary.wal.tip_slot, Some(expected_cursor.slot()));
     assert_eq!(summary.state.tip_slot, Some(expected_cursor.slot()));

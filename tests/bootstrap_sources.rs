@@ -223,10 +223,10 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
-/// The node reports healthy at `tip`: `sync status` finds its WAL intact and
+/// The node reports healthy at `tip`: `data status` finds its WAL intact and
 /// the stores in agreement, and the WAL, state and archive all stand on `tip`.
 fn assert_healthy_at(node: &Node, tip: &ChainPoint) {
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     let summary: dolos::cli::DataSummary = serde_json::from_str(&assert_ok(&status)).unwrap();
 
     assert_eq!(summary.wal.tip_slot, Some(tip.slot()));
@@ -1473,7 +1473,7 @@ fn data_reset_removes_an_interrupted_restores_records_for_replay() {
         }
         assert_healthy_at(&node, &fixture.tip());
 
-        let recover = node.run(&["sync", "recover", "--dry-run"]);
+        let recover = node.run(&["data", "recover", "--dry-run"]);
         assert!(
             !said(&recover).contains("was interrupted"),
             "{replay:?}: {}",

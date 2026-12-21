@@ -1,8 +1,10 @@
-Where the WAL, the state and the archive stand, and whether the WAL's blocks chain; reads only
+dumps the WAL's entries
 
-Usage: dolos sync status [OPTIONS]
+Usage: dolos data dump wal [OPTIONS]
 
 Options:
+      --start <SLOT>     Start at the WAL entry at, or nearest to, this slot
+      --limit <N>        How many entries to print; 0 prints them all [default: 100]
       --format <FORMAT>  How to print the result: text for people, JSON for scripts [default: text]
                          [possible values: text, json]
   -c, --config <CONFIG>  

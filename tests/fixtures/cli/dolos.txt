@@ -5,8 +5,7 @@ Usage: dolos [OPTIONS] <COMMAND>
 Commands:
   init       Initialize the node configuration
   daemon     Run the node in all its glory
-  sync       Sync from an upstream peer, Mithril or a local ImmutableDB, and inspect, recover or
-             roll back the WAL
+  sync       Sync from an upstream peer, Mithril or a local ImmutableDB
   serve      Just serve data through apis
   data       Commands to interact with data
   config     Commands over the configuration file

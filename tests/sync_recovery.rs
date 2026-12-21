@@ -1,4 +1,4 @@
-//! The `sync` group's WAL commands over datasets a live sync wrote: in
+//! The `data` group's WAL commands over datasets a live sync wrote: in
 //! agreement, left behind the WAL by a crash, beside a WAL that cannot replay
 //! them, and with a WAL whose blocks do not chain.
 
@@ -136,6 +136,7 @@ fn empty_state(node: &Node) {
 }
 
 /// Append `count` entries without a block past `past`, one a slot.
+#[cfg(feature = "utils")]
 fn pad_wal(node: &Node, past: &ChainPoint, count: u64) {
     let wal = dolos::storage::open_wal_store::<CardanoDelta>(&node.config).unwrap();
 
@@ -244,7 +245,7 @@ fn a_synced_dataset_is_healthy_and_left_as_it_was() {
     let tip = point(&blocks[3]);
     let before = files(&node.config.storage.path);
 
-    let output = node.run(&["sync", "status", "--format", "json"]);
+    let output = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
 
     let status = json(&output);
@@ -263,14 +264,15 @@ fn a_synced_dataset_is_healthy_and_left_as_it_was() {
     assert_eq!(status["rollback_window"]["blocks"], 3);
     assert_eq!(status["healthy"], true);
 
-    let text = node.run(&["sync", "status"]);
+    let text = node.run(&["data", "status"]);
     assert_eq!(code(&text), Some(0));
     assert!(stdout(&text).ends_with("healthy\n"), "{}", stdout(&text));
 
     for args in [
-        &["sync", "status"][..],
-        &["sync", "dump"],
-        &["sync", "recover", "--dry-run"],
+        &["data", "status"][..],
+        #[cfg(feature = "utils")]
+        &["data", "dump", "wal"],
+        &["data", "recover", "--dry-run"],
     ] {
         let output = node.run(args);
         assert_eq!(
@@ -290,7 +292,7 @@ fn a_wal_whose_blocks_do_not_chain_is_unhealthy() {
     let (node, blocks) = synced();
     rewrite_wal_block(&node, &point(&blocks[1]), blocks[0].to_vec());
 
-    let output = node.run(&["sync", "status", "--format", "json"]);
+    let output = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&output), Some(3), "{}", stderr_words(&output));
 
     let status = json(&output);
@@ -304,7 +306,7 @@ fn a_wal_whose_blocks_do_not_chain_is_unhealthy() {
     let (node, blocks) = synced();
     rewrite_wal_block(&node, &point(&blocks[2]), vec![0x80]);
 
-    let output = node.run(&["sync", "status", "--format", "json"]);
+    let output = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&output), Some(3), "{}", stderr_words(&output));
 
     let status = json(&output);
@@ -321,12 +323,13 @@ fn a_missing_dataset_is_refused_and_left_missing() {
     let hash = hash_of(&tip);
 
     for args in [
-        &["sync", "status"][..],
-        &["sync", "dump"],
-        &["sync", "recover"],
-        &["sync", "recover", "--dry-run"],
+        &["data", "status"][..],
+        #[cfg(feature = "utils")]
+        &["data", "dump", "wal"],
+        &["data", "recover"],
+        &["data", "recover", "--dry-run"],
         &[
-            "sync", "rollback", "--slot", "100", "--hash", &hash, "--yes",
+            "data", "rollback", "--slot", "100", "--hash", &hash, "--yes",
         ],
     ] {
         let output = node.run(args);
@@ -613,7 +616,7 @@ fn interrupted_rollback_reconciles_existing_and_missing_archive_blocks() {
         if !matches!(after, RollbackInterruption::Archive) {
             assert_eq!(before_recovery_segments, segments, "{after:?}");
         }
-        let output = node.run(&["sync", "recover"]);
+        let output = node.run(&["data", "recover"]);
         assert_eq!(
             code(&output),
             Some(0),
@@ -631,7 +634,7 @@ fn interrupted_rollback_reconciles_existing_and_missing_archive_blocks() {
         }
         assert_eq!(segment_bytes(&node), segments, "{after:?}");
 
-        let output = node.run(&["sync", "recover"]);
+        let output = node.run(&["data", "recover"]);
         assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
         assert_eq!(ReplayContents::read_node(&node, &genesis), expected);
         assert_eq!(wal_bytes(&node), wal);
@@ -640,7 +643,7 @@ fn interrupted_rollback_reconciles_existing_and_missing_archive_blocks() {
         let slot = to.slot().to_string();
         let hash = hash_of(&to);
         let output = node.run(&[
-            "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+            "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
         ]);
         assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
         assert_eq!(
@@ -749,7 +752,7 @@ fn a_conflicting_archived_suffix_is_refused_before_any_state_replay() {
     let before = ReplayContents::read_node(&node, &genesis);
     let wal = wal_bytes(&node);
     let segments = segment_bytes(&node);
-    let output = node.run(&["sync", "recover"]);
+    let output = node.run(&["data", "recover"]);
     assert!(!output.status.success(), "{}", stdout(&output));
     assert_eq!(ReplayContents::read_node(&node, &genesis), before);
     assert_eq!(wal_bytes(&node), wal);
@@ -786,7 +789,7 @@ fn a_lag_the_wal_covers_is_replayed() {
         let (node, blocks) = lagging(crash);
         let tip = point(&blocks[3]);
 
-        let status = node.run(&["sync", "status", "--format", "json"]);
+        let status = node.run(&["data", "status", "--format", "json"]);
         assert_eq!(code(&status), Some(3), "{crash:?}");
         assert!(!json(&status)["disagreements"]
             .as_array()
@@ -794,13 +797,13 @@ fn a_lag_the_wal_covers_is_replayed() {
             .is_empty());
 
         let before = files(&node.config.storage.path);
-        let args = ["sync", "recover", "--dry-run", "--format", "json"];
+        let args = ["data", "recover", "--dry-run", "--format", "json"];
         let dry_run = node.run(&args);
         assert_eq!(code(&dry_run), Some(0), "{}", stderr_words(&dry_run));
         assert_eq!(json(&dry_run)["action"], "replay", "{crash:?}");
         assert_unchanged(&args, &before, &files(&node.config.storage.path));
 
-        let output = node.run(&["sync", "recover", "--format", "json"]);
+        let output = node.run(&["data", "recover", "--format", "json"]);
         assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
         assert_eq!(json(&output)["action"], "replay");
 
@@ -810,15 +813,15 @@ fn a_lag_the_wal_covers_is_replayed() {
             "{crash:?}"
         );
 
-        let status = node.run(&["sync", "status"]);
+        let status = node.run(&["data", "status"]);
         assert_eq!(code(&status), Some(0), "{crash:?}: {}", stdout(&status));
     }
 }
 
 /// ESTART leaves the state cursor holding only the slot of the epoch's first
 /// block, which a crash after that block's WAL commit keeps it at: the state
-/// has every block before the slot and not the one at it. `sync status` says
-/// so, and `sync recover` replays the block.
+/// has every block before the slot and not the one at it. `data status` says
+/// so, and `data recover` replays the block.
 #[test]
 fn a_state_at_a_slot_without_its_block_replays_it() {
     let (node, genesis, blocks) = fixture("");
@@ -832,7 +835,7 @@ fn a_state_at_a_slot_without_its_block_replays_it() {
 
     set_state_cursor(&node, ChainPoint::Slot(tip.slot()));
 
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&status), Some(3), "{}", stdout(&status));
     let disagreements = json(&status)["disagreements"].to_string();
     assert!(
@@ -841,14 +844,14 @@ fn a_state_at_a_slot_without_its_block_replays_it() {
         "{disagreements}"
     );
 
-    let dry_run = node.run(&["sync", "recover", "--dry-run", "--format", "json"]);
+    let dry_run = node.run(&["data", "recover", "--dry-run", "--format", "json"]);
     assert_eq!(code(&dry_run), Some(0), "{}", stderr_words(&dry_run));
     let planned = json(&dry_run);
     assert_eq!(planned["action"], "replay");
     assert_eq!(planned["steps"][0]["store"], "state", "{planned}");
     assert_eq!(planned["steps"][0]["entries"], 1, "{planned}");
 
-    let output = node.run(&["sync", "recover"]);
+    let output = node.run(&["data", "recover"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
 
     assert_eq!(
@@ -857,13 +860,13 @@ fn a_state_at_a_slot_without_its_block_replays_it() {
     );
     assert_eq!(utxo_set(&node), utxo_set(&synced().0));
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
 }
 
-/// The disagreements `sync status` reports, with its exit code.
+/// The disagreements `data status` reports, with its exit code.
 fn disagreements(node: &Node) -> (Option<i32>, Vec<String>) {
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     let found = json(&status)["disagreements"]
         .as_array()
         .unwrap()
@@ -980,7 +983,7 @@ fn a_wal_that_cannot_replay_the_stores_is_discarded_only_when_asked() {
     let state = point(&blocks[1]);
     reset_wal(&node, &tip);
 
-    let refused = node.run(&["sync", "recover"]);
+    let refused = node.run(&["data", "recover"]);
     let message = stderr_words(&refused);
     assert_eq!(code(&refused), Some(2), "{message}");
     assert!(
@@ -999,7 +1002,7 @@ fn a_wal_that_cannot_replay_the_stores_is_discarded_only_when_asked() {
 
     let before = files(&node.config.storage.path);
     let args = [
-        "sync",
+        "data",
         "recover",
         "--discard-wal",
         "--dry-run",
@@ -1011,7 +1014,7 @@ fn a_wal_that_cannot_replay_the_stores_is_discarded_only_when_asked() {
     assert_eq!(json(&dry_run)["action"], "discard_wal");
     assert_unchanged(&args, &before, &files(&node.config.storage.path));
 
-    let discarded = node.run(&["sync", "recover", "--discard-wal"]);
+    let discarded = node.run(&["data", "recover", "--discard-wal"]);
     assert_eq!(code(&discarded), Some(0), "{}", stderr_words(&discarded));
     assert!(
         stderr_words(&discarded).contains("rollback history is lost"),
@@ -1025,7 +1028,7 @@ fn a_wal_that_cannot_replay_the_stores_is_discarded_only_when_asked() {
     );
 
     // The reset point is as far back as a rollback reaches, undoing nothing.
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
     assert_eq!(json(&status)["rollback_window"]["from_slot"], state.slot());
     assert_eq!(json(&status)["rollback_window"]["blocks"], 0);
@@ -1048,7 +1051,7 @@ fn a_rollback_window_past_a_reset_point_counts_every_block() {
     let floor = point(&blocks[1]);
     reset_wal(&node, &tip);
 
-    let discarded = node.run(&["sync", "recover", "--discard-wal"]);
+    let discarded = node.run(&["data", "recover", "--discard-wal"]);
     assert_eq!(code(&discarded), Some(0), "{}", stderr_words(&discarded));
 
     let domain = start(&node, &genesis);
@@ -1056,7 +1059,7 @@ fn a_rollback_window_past_a_reset_point_counts_every_block() {
     domain.shutdown().unwrap();
     drop(domain);
 
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
     let window = &json(&status)["rollback_window"];
     assert_eq!(window["from_slot"], floor.slot(), "{window}");
@@ -1065,7 +1068,7 @@ fn a_rollback_window_past_a_reset_point_counts_every_block() {
 
     let (slot, hash) = (floor.slot().to_string(), hash_of(&floor));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(
@@ -1083,15 +1086,15 @@ fn a_wal_without_blocks_is_seeded_without_the_flag() {
     let tip = point(&blocks[3]);
     empty_wal(&node);
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(3), "{}", stdout(&status));
 
-    let dry_run = node.run(&["sync", "recover", "--dry-run", "--format", "json"]);
+    let dry_run = node.run(&["data", "recover", "--dry-run", "--format", "json"]);
     assert_eq!(code(&dry_run), Some(0), "{}", stderr_words(&dry_run));
     assert_eq!(json(&dry_run)["action"], "seed_wal");
     assert_eq!(json(&dry_run)["gap"], serde_json::Value::Null);
 
-    let output = node.run(&["sync", "recover"]);
+    let output = node.run(&["data", "recover"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(0), "{message}");
     assert!(!message.contains("rollback history is lost"), "{message}");
@@ -1101,7 +1104,7 @@ fn a_wal_without_blocks_is_seeded_without_the_flag() {
         (Some(tip.clone()), Some(tip.clone()), Some(tip.slot()))
     );
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
 }
 
@@ -1114,7 +1117,7 @@ fn a_wal_holding_only_origin_reads_as_empty() {
     let tip = point(&blocks[3]);
     reset_wal(&node, &ChainPoint::Origin);
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     let text = stdout(&status);
     assert_eq!(code(&status), Some(3), "{text}");
     assert!(text.contains("wal        empty"), "{text}");
@@ -1131,7 +1134,7 @@ fn a_wal_holding_only_origin_reads_as_empty() {
         "{text}"
     );
 
-    let status = json(&node.run(&["sync", "status", "--format", "json"]));
+    let status = json(&node.run(&["data", "status", "--format", "json"]));
     assert_eq!(status["wal"]["start_slot"], 0, "{status}");
     assert_eq!(status["wal"]["tip_slot"], 0, "{status}");
     assert_eq!(status["rollback_window"], serde_json::Value::Null);
@@ -1153,14 +1156,14 @@ fn a_genesis_only_dataset_reads_as_empty() {
         (Some(ChainPoint::Origin), Some(ChainPoint::Origin), None)
     );
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     let text = stdout(&status);
     assert_eq!(code(&status), Some(0), "{text}");
     assert!(text.contains("wal        empty"), "{text}");
     assert!(text.contains("state      empty"), "{text}");
     assert!(!text.contains("slot 0"), "{text}");
 
-    let status = json(&node.run(&["sync", "status", "--format", "json"]));
+    let status = json(&node.run(&["data", "status", "--format", "json"]));
     assert_eq!(status["state"]["tip_slot"], 0, "{status}");
 }
 
@@ -1182,7 +1185,7 @@ fn a_state_at_origin_behind_the_wal_reads_as_empty_and_replays() {
         (Some(tip.clone()), Some(ChainPoint::Origin), None)
     );
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     let text = stdout(&status);
     assert_eq!(code(&status), Some(3), "{text}");
     assert!(text.contains("state      empty"), "{text}");
@@ -1194,7 +1197,7 @@ fn a_state_at_origin_behind_the_wal_reads_as_empty_and_replays() {
         "{text}"
     );
 
-    let output = node.run(&["sync", "recover"]);
+    let output = node.run(&["data", "recover"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(
         store_positions(&node),
@@ -1214,13 +1217,13 @@ fn a_state_without_a_cursor_is_refused() {
     let emptied = (Some(tip.clone()), None, Some(tip.slot()));
     assert_eq!(store_positions(&node), emptied);
 
-    let dry_run = node.run(&["sync", "recover", "--dry-run", "--format", "json"]);
+    let dry_run = node.run(&["data", "recover", "--dry-run", "--format", "json"]);
     assert_eq!(code(&dry_run), Some(0), "{}", stderr_words(&dry_run));
     assert_eq!(json(&dry_run)["action"], "refuse");
 
     for args in [
-        &["sync", "recover"][..],
-        &["sync", "recover", "--discard-wal"],
+        &["data", "recover"][..],
+        &["data", "recover", "--discard-wal"],
     ] {
         let output = node.run(args);
         let message = stderr_words(&output);
@@ -1270,12 +1273,15 @@ fn a_start_refuses_an_archive_without_a_state() {
         assert_eq!(store_positions(&node), stranded, "{args:?}");
     }
 
-    let output = node.run(&["data", "rebuild", "--yes"]);
-    assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
-    assert_eq!(
-        store_positions(&node),
-        (Some(tip.clone()), Some(tip.clone()), Some(tip.slot()))
-    );
+    #[cfg(feature = "utils")]
+    {
+        let output = node.run(&["data", "rebuild", "--yes"]);
+        assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
+        assert_eq!(
+            store_positions(&node),
+            (Some(tip.clone()), Some(tip.clone()), Some(tip.slot()))
+        );
+    }
 }
 
 /// The state at the tip, the archive two blocks back, and a WAL reset to the
@@ -1288,8 +1294,8 @@ fn an_archive_behind_the_state_is_refused_even_with_the_flag() {
     reset_wal(&node, &tip);
 
     for args in [
-        &["sync", "recover"][..],
-        &["sync", "recover", "--discard-wal"],
+        &["data", "recover"][..],
+        &["data", "recover", "--discard-wal"],
     ] {
         let output = node.run(args);
         let message = stderr_words(&output);
@@ -1340,7 +1346,7 @@ fn break_wal_entry(node: &Node, at: &ChainPoint) {
 /// A WAL this release can't read is kept while a store still needs a block
 /// it holds: after a crash between the state's commit and the archive's, of
 /// another version or failing to decode where the archive's replay reads
-/// it, and under a state cursor holding only a slot. `sync recover` stops,
+/// it, and under a state cursor holding only a slot. `data recover` stops,
 /// saying why and what to do, and leaves the WAL byte for byte; its dry run
 /// reads it as empty, warning that a writable open keeps it.
 #[test]
@@ -1372,7 +1378,7 @@ fn a_wal_a_store_still_needs_is_kept_by_recover() {
         let wal = node.config.wal_path().unwrap();
         let before = std::fs::read(&wal).unwrap();
 
-        let dry_run = node.run(&["sync", "recover", "--dry-run"]);
+        let dry_run = node.run(&["data", "recover", "--dry-run"]);
         let warned = stderr_words(&dry_run);
         assert!(
             warned.contains("a writable open keeps it"),
@@ -1380,7 +1386,7 @@ fn a_wal_a_store_still_needs_is_kept_by_recover() {
         );
         assert!(std::fs::read(&wal).unwrap() == before, "{case}: dry run");
 
-        let output = node.run(&["sync", "recover"]);
+        let output = node.run(&["data", "recover"]);
         let message = stderr_words(&output);
         assert_eq!(code(&output), Some(1), "{case}: {message}");
 
@@ -1402,14 +1408,14 @@ fn a_wal_a_store_still_needs_is_kept_by_recover() {
 
 /// After a crash before the state's commit, the state and the archive agree
 /// and a start syncs the WAL's blocks again: a WAL of another version is
-/// wiped, and `sync recover` seeds it at the state cursor.
+/// wiped, and `data recover` seeds it at the state cursor.
 #[test]
 fn a_wal_no_store_needs_is_reset_by_recover() {
     let (node, blocks) = lagging(CrashAfter::Wal);
     let at = point(&blocks[1]);
     stamp_wal(&node, dolos_redb3::wal::CURRENT_WAL_VERSION + 1);
 
-    let output = node.run(&["sync", "recover", "--format", "json"]);
+    let output = node.run(&["data", "recover", "--format", "json"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(json(&output)["action"], "seed_wal");
 
@@ -1423,7 +1429,7 @@ fn a_wal_no_store_needs_is_reset_by_recover() {
 /// synced blocks, in the WAL, and the state at the main block, as a crash
 /// before the main block's archive commit leaves them. An archive holding
 /// only the boundary block lacks the main one at its own tip slot, so
-/// `sync recover` keeps a WAL of another version byte for byte; with both
+/// `data recover` keeps a WAL of another version byte for byte; with both
 /// archived, it resets it and seeds it at the state cursor.
 #[test]
 fn a_wal_holding_the_block_an_archive_lacks_at_its_tip_slot_is_kept() {
@@ -1468,7 +1474,7 @@ fn a_wal_holding_the_block_an_archive_lacks_at_its_tip_slot_is_kept() {
         let wal = node.config.wal_path().unwrap();
         let before = std::fs::read(&wal).unwrap();
 
-        let output = node.run(&["sync", "recover", "--format", "json"]);
+        let output = node.run(&["data", "recover", "--format", "json"]);
         let message = stderr_words(&output);
 
         if archived_main {
@@ -1588,7 +1594,7 @@ fn a_rollback_moves_every_store_to_the_point() {
     let hash = hash_of(&to);
 
     let before = files(&node.config.storage.path);
-    let unconfirmed = ["sync", "rollback", "--slot", &slot, "--hash", &hash];
+    let unconfirmed = ["data", "rollback", "--slot", &slot, "--hash", &hash];
     let output = node.run(&unconfirmed);
     assert_eq!(code(&output), Some(2), "{}", stderr_words(&output));
     assert!(stderr_words(&output).contains("--yes"));
@@ -1598,7 +1604,7 @@ fn a_rollback_moves_every_store_to_the_point() {
     let elsewhere = hash_of(&point(&blocks[0]));
     let tip_slot = tip.slot().to_string();
     let outside = [
-        "sync", "rollback", "--slot", &tip_slot, "--hash", &elsewhere, "--yes",
+        "data", "rollback", "--slot", &tip_slot, "--hash", &elsewhere, "--yes",
     ];
     let output = node.run(&outside);
     assert_eq!(code(&output), Some(1), "{}", stderr_words(&output));
@@ -1610,7 +1616,7 @@ fn a_rollback_moves_every_store_to_the_point() {
 
     // The all-zero point, which names the WAL's Origin entry, not a block.
     let zeros = "0".repeat(64);
-    let origin = ["sync", "rollback", "--slot", "0", "--hash", &zeros, "--yes"];
+    let origin = ["data", "rollback", "--slot", "0", "--hash", &zeros, "--yes"];
     let output = node.run(&origin);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(1), "{message}");
@@ -1625,7 +1631,7 @@ fn a_rollback_moves_every_store_to_the_point() {
     );
 
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
 
@@ -1634,7 +1640,7 @@ fn a_rollback_moves_every_store_to_the_point() {
         (Some(to.clone()), Some(to.clone()), Some(to.slot()))
     );
 
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
     assert_eq!(json(&status)["rollback_window"]["blocks"], 1);
 }
@@ -1654,21 +1660,21 @@ fn an_archive_ahead_of_the_wal_points_to_a_sync() {
         (Some(to.clone()), Some(to.clone()), Some(archive))
     );
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(3), "{}", stdout(&status));
     assert!(stdout(&status).contains("is ahead of the WAL tip"));
 
     let first = point(&blocks[0]);
     let (slot, hash) = (first.slot().to_string(), hash_of(&first));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(1), "{message}");
     assert!(message.contains("dolos sync upstream"), "{message}");
-    assert!(!message.contains("sync recover"), "{message}");
+    assert!(!message.contains("data recover"), "{message}");
 
-    let output = node.run(&["sync", "recover"]);
+    let output = node.run(&["data", "recover"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(0), "{message}");
     assert!(message.contains("dolos sync upstream"), "{message}");
@@ -1686,13 +1692,13 @@ fn an_ephemeral_archive_is_left_out() {
     let (node, _, blocks) = synced_on(EPHEMERAL_ARCHIVE);
     let to = point(&blocks[1]);
 
-    let status = node.run(&["sync", "status", "--format", "json"]);
+    let status = node.run(&["data", "status", "--format", "json"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
     assert_eq!(json(&status)["archive_kept"], false);
 
     let (slot, hash) = (to.slot().to_string(), hash_of(&to));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(store_positions(&node), (Some(to.clone()), Some(to), None));
@@ -1702,7 +1708,7 @@ fn an_ephemeral_archive_is_left_out() {
     let state = point(&blocks[1]);
     reset_wal(&node, &point(&blocks[3]));
 
-    let output = node.run(&["sync", "recover", "--discard-wal"]);
+    let output = node.run(&["data", "recover", "--discard-wal"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(
         store_positions(&node),
@@ -1718,7 +1724,7 @@ fn a_replay_without_a_kept_archive_reaches_the_state_alone() {
         let (node, blocks) = lagging_on(CrashAfter::Wal, tables);
         let tip = point(&blocks[3]);
 
-        let dry_run = node.run(&["sync", "recover", "--dry-run", "--format", "json"]);
+        let dry_run = node.run(&["data", "recover", "--dry-run", "--format", "json"]);
         assert_eq!(
             code(&dry_run),
             Some(0),
@@ -1730,7 +1736,7 @@ fn a_replay_without_a_kept_archive_reaches_the_state_alone() {
         assert_eq!(plan["steps"].as_array().unwrap().len(), 1, "{tables}{plan}");
         assert_eq!(plan["steps"][0]["store"], "state", "{tables}{plan}");
 
-        let output = node.run(&["sync", "recover"]);
+        let output = node.run(&["data", "recover"]);
         let message = stderr_words(&output);
         assert_eq!(code(&output), Some(0), "{tables}{message}");
         assert!(!message.contains("ERROR"), "{tables}{message}");
@@ -1741,7 +1747,7 @@ fn a_replay_without_a_kept_archive_reaches_the_state_alone() {
             "{tables}"
         );
 
-        let status = node.run(&["sync", "status"]);
+        let status = node.run(&["data", "status"]);
         assert_eq!(code(&status), Some(0), "{tables}{}", stdout(&status));
     }
 }
@@ -1754,13 +1760,13 @@ fn a_rollback_refuses_stores_behind_the_wal() {
     let hash = hash_of(&to);
 
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     let message = stderr_words(&output);
 
     assert_eq!(code(&output), Some(1), "{message}");
     assert!(message.contains("the stores disagree"), "{message}");
-    assert!(message.contains("dolos sync recover"), "{message}");
+    assert!(message.contains("dolos data recover"), "{message}");
     assert_eq!(
         store_positions(&node),
         (Some(point(&blocks[3])), Some(to.clone()), Some(to.slot()))
@@ -1777,13 +1783,13 @@ fn a_rollback_with_only_the_archive_behind_points_to_recover() {
 
     let (slot, hash) = (to.slot().to_string(), hash_of(&to));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(1), "{message}");
     assert!(message.contains("archive, at slot"), "{message}");
     assert!(message.contains("is behind the WAL tip"), "{message}");
-    assert!(message.contains("dolos sync recover"), "{message}");
+    assert!(message.contains("dolos data recover"), "{message}");
     assert!(!message.contains("sync upstream"), "{message}");
     assert_eq!(
         store_positions(&node),
@@ -1816,7 +1822,7 @@ fn an_emptied_rolling_archive_is_refilled_from_the_wal() {
 
     let (slot, hash) = (to.slot().to_string(), hash_of(&to));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(
@@ -1824,16 +1830,16 @@ fn an_emptied_rolling_archive_is_refilled_from_the_wal() {
         (Some(to.clone()), Some(to.clone()), None)
     );
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(3), "{}", stdout(&status));
 
-    let dry_run = node.run(&["sync", "recover", "--dry-run", "--format", "json"]);
+    let dry_run = node.run(&["data", "recover", "--dry-run", "--format", "json"]);
     let plan = json(&dry_run);
     assert_eq!(plan["action"], "replay", "{plan}");
     assert_eq!(plan["steps"][0]["store"], "archive", "{plan}");
     assert_eq!(plan["steps"][0]["covered"], true, "{plan}");
 
-    let output = node.run(&["sync", "recover"]);
+    let output = node.run(&["data", "recover"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(0), "{message}");
     assert!(!message.contains("ERROR"), "{message}");
@@ -1842,13 +1848,13 @@ fn an_emptied_rolling_archive_is_refilled_from_the_wal() {
         (Some(to.clone()), Some(to.clone()), Some(to.slot()))
     );
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
 
     let first = point(&blocks[0]);
     let (slot, hash) = (first.slot().to_string(), hash_of(&first));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
 }
@@ -1876,14 +1882,14 @@ fn an_emptied_rolling_archive_with_nothing_to_replay_waits_for_a_sync() {
 
     let (slot, hash) = (reset.slot().to_string(), hash_of(&reset));
     let output = node.run(&[
-        "sync", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
+        "data", "rollback", "--slot", &slot, "--hash", &hash, "--yes",
     ]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
 
     let emptied = (Some(reset.clone()), Some(reset.clone()), None);
     assert_eq!(store_positions(&node), emptied);
 
-    let output = node.run(&["sync", "recover", "--format", "json"]);
+    let output = node.run(&["data", "recover", "--format", "json"]);
     let message = stderr_words(&output);
     assert_eq!(code(&output), Some(0), "{message}");
     assert_eq!(json(&output)["action"], "none");
@@ -1895,15 +1901,16 @@ fn an_emptied_rolling_archive_with_nothing_to_replay_waits_for_a_sync() {
     domain.shutdown().unwrap();
     drop(domain);
 
-    let status = node.run(&["sync", "status"]);
+    let status = node.run(&["data", "status"]);
     assert_eq!(code(&status), Some(0), "{}", stdout(&status));
 }
 
+#[cfg(feature = "utils")]
 #[test]
 fn a_dump_is_bounded_by_its_limit() {
     let (node, blocks) = synced();
 
-    let output = node.run(&["sync", "dump", "--limit", "2", "--format", "json"]);
+    let output = node.run(&["data", "dump", "wal", "--limit", "2", "--format", "json"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
 
     let records: Vec<serde_json::Value> = stdout(&output)
@@ -1919,11 +1926,11 @@ fn a_dump_is_bounded_by_its_limit() {
     }
 
     // Origin, then every block.
-    let output = node.run(&["sync", "dump", "--limit", "0", "--format", "json"]);
+    let output = node.run(&["data", "dump", "wal", "--limit", "0", "--format", "json"]);
     assert_eq!(stdout(&output).lines().count(), blocks.len() + 1);
 
     let start = point(&blocks[2]).slot().to_string();
-    let output = node.run(&["sync", "dump", "--start", &start, "--format", "json"]);
+    let output = node.run(&["data", "dump", "wal", "--start", &start, "--format", "json"]);
     let first: serde_json::Value =
         serde_json::from_str(stdout(&output).lines().next().unwrap()).unwrap();
     assert_eq!(first["slot"], point(&blocks[2]).slot());
@@ -1931,6 +1938,7 @@ fn a_dump_is_bounded_by_its_limit() {
 }
 
 /// Data rows of the text tables in `text`, and how many tables hold them.
+#[cfg(feature = "utils")]
 fn table_rows(text: &str) -> (usize, usize) {
     let tables = text.lines().filter(|line| line.contains("Slot")).count();
     let rows = text.lines().filter(|line| line.starts_with("| ")).count();
@@ -1938,6 +1946,7 @@ fn table_rows(text: &str) -> (usize, usize) {
     (rows - tables, tables)
 }
 
+#[cfg(feature = "utils")]
 #[test]
 fn a_dump_is_bounded_unless_told_otherwise() {
     let (node, blocks) = synced();
@@ -1947,22 +1956,22 @@ fn a_dump_is_bounded_unless_told_otherwise() {
     // Origin, every block, then the padding.
     let entries = 1 + blocks.len() + padding as usize;
 
-    let output = node.run(&["sync", "dump", "--format", "json"]);
+    let output = node.run(&["data", "dump", "wal", "--format", "json"]);
     assert_eq!(stdout(&output).lines().count(), 100);
 
-    let output = node.run(&["sync", "dump", "--limit", "0", "--format", "json"]);
+    let output = node.run(&["data", "dump", "wal", "--limit", "0", "--format", "json"]);
     assert_eq!(stdout(&output).lines().count(), entries);
 
-    let output = node.run(&["sync", "dump"]);
+    let output = node.run(&["data", "dump", "wal"]);
     assert_eq!(code(&output), Some(0), "{}", stderr_words(&output));
     assert_eq!(table_rows(&stdout(&output)), (100, 1));
 
     // A bounded dump is one table, however long.
-    let output = node.run(&["sync", "dump", "--limit", "1050"]);
+    let output = node.run(&["data", "dump", "wal", "--limit", "1050"]);
     assert_eq!(table_rows(&stdout(&output)), (1050, 1));
 
     // Every entry, a table at a time.
-    let output = node.run(&["sync", "dump", "--limit", "0"]);
+    let output = node.run(&["data", "dump", "wal", "--limit", "0"]);
     assert_eq!(table_rows(&stdout(&output)), (entries, 2));
 }
 
@@ -2194,11 +2203,6 @@ fn sync_lists_its_commands_and_runs_none_bare() {
         #[cfg(feature = "mithril")]
         "mithril",
         "immutabledb",
-        "status",
-        "recover",
-        #[cfg(feature = "utils")]
-        "dump",
-        "rollback",
         "help",
     ];
 
@@ -2219,6 +2223,10 @@ fn sync_lists_its_commands_and_runs_none_bare() {
     for removed in [
         &["sync", "--until-tip"][..],
         &["sync", "catchup"],
+        &["sync", "status"],
+        &["sync", "recover"],
+        &["sync", "dump"],
+        &["sync", "rollback"],
         &["sync", "upstream", "--follow"],
         &["sync", "upstream", "--max-blocks", "1"],
     ] {

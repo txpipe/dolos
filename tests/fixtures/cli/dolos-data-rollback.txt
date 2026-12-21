@@ -1,6 +1,6 @@
 Roll the WAL, the state and the archive back to a block the WAL holds
 
-Usage: dolos sync rollback [OPTIONS] --slot <SLOT> --hash <HASH>
+Usage: dolos data rollback [OPTIONS] --slot <SLOT> --hash <HASH>
 
 Options:
       --slot <SLOT>      The slot of the block to roll back to

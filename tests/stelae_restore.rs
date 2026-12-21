@@ -174,7 +174,7 @@ fn a_refused_store_is_replaced_after_data_reset() {
     drop(unmarked);
 
     for refused in [
-        node.run(&["sync", "status"]),
+        node.run(&["data", "status"]),
         node.bootstrap(),
         node.run(&["sync", "immutabledb", "db", "--continue"]),
     ] {
@@ -569,7 +569,7 @@ fn a_finished_node_with_no_wal_skips_restore_and_seeds_wal() {
         "{stdout}"
     );
     assert_eq!(wal_tip(&node), published.contents.cursor);
-    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+    assert_ok(&node.run(&["data", "status", "--format", "json"]));
 }
 
 /// A WAL-seeding failure is fatal both after a fresh restore and on a
@@ -641,7 +641,7 @@ fn wal_seed_failure_is_fatal_after_restore_and_on_skip_and_recovers_once_fixed()
         "{third}"
     );
     assert_eq!(wal_tip(&node), published.contents.cursor);
-    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+    assert_ok(&node.run(&["data", "status", "--format", "json"]));
 }
 
 /// Foreign data — storage holding data that is neither a finished node (no
@@ -746,7 +746,7 @@ fn bootstrap_restores_over_an_empty_zero_byte_wal() {
     assert!(stdout.contains("bootstrap: restored snapshot"), "{stdout}");
     assert_eq!(Contents::read(&node), published.contents);
     assert_eq!(wal_tip(&node), published.contents.cursor);
-    assert_ok(&node.run(&["sync", "status", "--format", "json"]));
+    assert_ok(&node.run(&["data", "status", "--format", "json"]));
 
     // 2. Finished node whose WAL is a zero-byte file skips restore and seeds it.
     std::fs::write(&wal, b"").unwrap();
@@ -1331,10 +1331,10 @@ const RUNS_ON_STORES: &[&[&str]] = &[
     &["daemon"],
     &["serve"],
     &["sync", "upstream"],
-    &["sync", "recover"],
-    &["sync", "recover", "--dry-run"],
+    &["data", "recover"],
+    &["data", "recover", "--dry-run"],
     &[
-        "sync",
+        "data",
         "rollback",
         "--slot",
         "1",

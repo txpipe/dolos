@@ -291,7 +291,7 @@ fn render_domain_build_error(storage_path: &Path, error: DomainBuildError) -> mi
             };
             let help: &str = match (wal, state) {
                 (_, Some(_)) => {
-                    "run `dolos sync recover --discard-wal` to rebuild the WAL from the current state"
+                    "run `dolos data recover --discard-wal` to rebuild the WAL from the current state"
                 }
                 _ => "storage may be corrupted; consider re-bootstrapping with `dolos bootstrap`",
             };
@@ -309,7 +309,7 @@ fn render_domain_build_error(storage_path: &Path, error: DomainBuildError) -> mi
         },
         DomainBuildError::Bootstrap(error @ dolos_core::DomainError::WalGap { .. }) => {
             miette::miette!(
-                help = "To see the missing blocks, run `dolos sync recover --dry-run`. To reset the WAL to the state cursor, run `dolos sync recover --discard-wal`. This command erases the rollback history of the WAL.",
+                help = "To see the missing blocks, run `dolos data recover --dry-run`. To reset the WAL to the state cursor, run `dolos data recover --discard-wal`. This command erases the rollback history of the WAL.",
                 "{error}, so Dolos does not replay it"
             )
         }

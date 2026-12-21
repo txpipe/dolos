@@ -73,7 +73,7 @@ pub enum Output {
 }
 
 impl Golden {
-    /// The file stem of its golden, as `dolos-sync-status`.
+    /// The file stem of its golden, as `dolos-data-status`.
     pub fn stem(&self) -> String {
         stem(self.command)
     }
@@ -93,7 +93,7 @@ pub fn stem(command: &str) -> String {
 
 /// The command an `after_recover` row runs first: its writable open resets
 /// a WAL this build can't read, and it seeds the WAL again from the state.
-pub const RECOVER: &[&str] = &["sync", "recover", "--format", "json"];
+pub const RECOVER: &[&str] = &["data", "recover", "--format", "json"];
 
 const fn golden(
     command: &'static str,
@@ -173,32 +173,6 @@ pub const GOLDENS: &[Golden] = &[
         0,
         Output::Nothing,
     ),
-    golden(
-        "dolos sync status",
-        &["sync", "status", "--format", "json"],
-        0,
-        Output::JsonShaped(&["wal", "rollback_window", "integrity"], WAL),
-    )
-    .after_recover(),
-    golden(
-        "dolos sync recover",
-        &["sync", "recover", "--dry-run", "--format", "json"],
-        0,
-        Output::Json,
-    )
-    .after_recover(),
-    golden(
-        "dolos sync dump",
-        &["sync", "dump", "--limit", "0", "--format", "json"],
-        0,
-        Output::Unkept("its records are the WAL's entries, which are outside the contract"),
-    ),
-    golden(
-        "dolos sync rollback",
-        &["sync", "rollback", "--help"],
-        0,
-        Output::Nothing,
-    ),
     golden("dolos data", &["data"], 2, Output::Nothing),
     golden(
         "dolos data stats",
@@ -257,6 +231,32 @@ pub const GOLDENS: &[Golden] = &[
         &["data", "dump", "blocks", "--limit", "0", "--format", "json"],
         0,
         Output::Json,
+    ),
+    golden(
+        "dolos data dump wal",
+        &["data", "dump", "wal", "--limit", "0", "--format", "json"],
+        0,
+        Output::Unkept("its records are the WAL's entries, which are outside the contract"),
+    ),
+    golden(
+        "dolos data status",
+        &["data", "status", "--format", "json"],
+        0,
+        Output::JsonShaped(&["wal", "rollback_window", "integrity"], WAL),
+    )
+    .after_recover(),
+    golden(
+        "dolos data recover",
+        &["data", "recover", "--dry-run", "--format", "json"],
+        0,
+        Output::Json,
+    )
+    .after_recover(),
+    golden(
+        "dolos data rollback",
+        &["data", "rollback", "--help"],
+        0,
+        Output::Nothing,
     ),
     golden(
         "dolos data check",
@@ -1245,9 +1245,9 @@ mod tests {
     fn the_inventory_rows_are_read_from_the_table() {
         let page = "## Before\n\n| `nope` | x |\n\n## Supported-surface inventory\n\n\
                     | command | out |\n| --- | --- |\n| `dolos` | none |\n\
-                    | `dolos sync status` | json |\n\n## After\n\n| `dolos later` | x |\n";
+                    | `dolos data status` | json |\n\n## After\n\n| `dolos later` | x |\n";
 
-        assert_eq!(inventory(page), vec!["dolos", "dolos sync status"]);
+        assert_eq!(inventory(page), vec!["dolos", "dolos data status"]);
     }
 
     #[test]

@@ -75,10 +75,6 @@ Exit codes mean the same for every command (see [exit codes](cli#exit-codes)): `
 | `dolos sync upstream` | none | `0`, `1`, `2` |
 | `dolos sync mithril` | none | `0`, `1`, `2` |
 | `dolos sync immutabledb` | none | `0`, `1`, `2` |
-| `dolos sync status` | `--format json`, a report | `0`, `1`, `2`, `3` |
-| `dolos sync recover` | `--format json`, a report | `0`, `1`, `2` |
-| `dolos sync dump` | `--format json`, JSON Lines | `0`, `1`, `2` |
-| `dolos sync rollback` | none | `0`, `1`, `2` |
 | `dolos data` | none | `0`, `2` |
 | `dolos data stats` | `--format json`, a report | `0`, `1`, `2` |
 | `dolos data inspect` | `--format json`, a report | `0`, `1`, `2` |
@@ -86,10 +82,14 @@ Exit codes mean the same for every command (see [exit codes](cli#exit-codes)): `
 | `dolos data dump state` | `--format json`, JSON Lines | `0`, `1`, `2` |
 | `dolos data dump logs` | `--format json`, JSON Lines | `0`, `1`, `2` |
 | `dolos data dump blocks` | `--format json`, JSON Lines | `0`, `1`, `2` |
+| `dolos data dump wal` | `--format json`, JSON Lines | `0`, `1`, `2` |
 | `dolos data check` | `--format json`, a report | `0`, `1`, `2`, `3` |
 | `dolos data housekeeping` | none | `0`, `1`, `2` |
 | `dolos data reset` | none | `0`, `1`, `2` |
 | `dolos data rebuild` | none | `0`, `1`, `2` |
+| `dolos data status` | `--format json`, a report | `0`, `1`, `2`, `3` |
+| `dolos data recover` | `--format json`, a report | `0`, `1`, `2` |
+| `dolos data rollback` | none | `0`, `1`, `2` |
 | `dolos cache` | none | `0`, `2` |
 | `dolos cache warm` | none | `0`, `1`, `2` |
 | `dolos cache clear` | none | `0`, `1`, `2` |

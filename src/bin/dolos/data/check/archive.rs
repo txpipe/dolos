@@ -1,4 +1,4 @@
-//! Archive block continuity — the same walk `sync status` does over the WAL,
+//! Archive block continuity — the same walk `data status` does over the WAL,
 //! but over the store that actually feeds queries.
 //!
 //! The rule itself is not restated here. [`dolos_cardano::consensus::
