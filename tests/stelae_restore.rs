@@ -346,19 +346,16 @@ fn bootstrap_without_config_section_refuses_naming_init() {
     assert_eq!(Contents::read(&populated), before);
 }
 
-/// With `[bootstrap]` present and no `[bootstrap.stelae]` (empty `[bootstrap]`
-/// or cache-only), bare `dolos bootstrap` touches no stores and exits 0 with a
-/// one-line summary.
+/// With `[bootstrap]` present and no `[bootstrap.stelae]`, an empty
+/// `[bootstrap]` touches no stores on either an empty or populated node, and a
+/// cache-only `[bootstrap]` does nothing on an empty store.
 #[test]
 fn bootstrap_without_stelae_section_does_nothing_and_exits_zero() {
     for bootstrap in [
         BootstrapConfig::default(),
         BootstrapConfig {
             stelae: None,
-            cache: Some(BootstrapCacheConfig {
-                once: vec!["totals".to_owned()],
-                every_start: vec![],
-            }),
+            cache: Some(BootstrapCacheConfig::default()),
         },
     ] {
         let empty = Node::new();
@@ -378,6 +375,20 @@ fn bootstrap_without_stelae_section_does_nothing_and_exits_zero() {
         assert_eq!(Contents::read(&populated), before);
         assert_eq!(wal_tip(&populated), None);
     }
+
+    let cache_only = BootstrapConfig {
+        stelae: None,
+        cache: Some(BootstrapCacheConfig {
+            once: vec!["totals".to_owned()],
+            every_start: vec![],
+        }),
+    };
+    let empty = Node::new();
+    empty.set_bootstrap(Some(&cache_only));
+
+    let stdout = assert_ok(&empty.bootstrap());
+    assert!(stdout.contains("bootstrap: nothing to do"), "{stdout}");
+    assert!(!empty.config.storage.path.exists());
 }
 
 // ---------------------------------------------------------------------------

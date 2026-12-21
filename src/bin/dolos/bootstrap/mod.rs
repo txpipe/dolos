@@ -11,6 +11,7 @@ use dolos_cardano::networks::KnownNetwork;
 use dolos_core::config::RootConfig;
 use dolos_core::{seed_wal_from_state, WalSeed};
 
+mod cache;
 mod immutable;
 mod immutabledb;
 #[cfg(feature = "mithril")]
@@ -89,64 +90,122 @@ fn dispatch(
     }
 }
 
-/// Converge storage to `[bootstrap]` from the stores' own state.
-fn converge(config: &RootConfig, creds: &CredentialArgs, fb: &Feedback) -> miette::Result<()> {
+fn inspect_for_bootstrap(
+    config: &RootConfig,
+    reset: &str,
+) -> miette::Result<dolos::storage::StorageState> {
     use dolos::prelude::Error;
     use dolos_core::{ArchiveError, StateError};
 
+    dolos::storage::inspect_storage(config).map_err(|e| match e {
+        Error::InUse { .. }
+        | Error::Message(_)
+        | Error::StateError(StateError::IncompatibleStore(_))
+        | Error::ArchiveError(ArchiveError::IncompatibleStore(_)) => e.into(),
+        other => miette::miette!(help = reset, "{other}"),
+    })
+}
+
+fn check_existing_wal(
+    config: &RootConfig,
+    wal: &WalState,
+    prefix: &str,
+    cursor: &dolos_core::ChainPoint,
+) -> miette::Result<String> {
+    match wal {
+        WalState::Empty => {
+            seed_wal(config)?;
+            Ok(format!("{prefix}, seeded WAL (node at {cursor})"))
+        }
+        WalState::Unreadable(r) => bail!(
+            help = "fix the WAL or run `dolos data reset --yes`",
+            "cannot read WAL at {}: {r}",
+            config.wal_path().unwrap_or_default().display()
+        ),
+        _ => Ok(format!("{prefix} (node at {cursor})")),
+    }
+}
+
+fn refuse_foreign_data(held: &[PathBuf], reset: &str) -> miette::Result<()> {
+    if !held.is_empty() {
+        let held = itertools::join(held.iter().map(|p| p.display()), ", ");
+        bail!(
+            help = reset,
+            "storage holds data ({held}) that is neither a node nor a resumable restore"
+        );
+    }
+    Ok(())
+}
+
+/// Converge storage to `[bootstrap]` from the stores' own state.
+fn converge(config: &RootConfig, creds: &CredentialArgs, fb: &Feedback) -> miette::Result<()> {
     let Some(bootstrap) = &config.bootstrap else {
         bail!(
             help = "run `dolos init` or add `[bootstrap]` to `dolos.toml`",
             "no `[bootstrap]` section in configuration"
         );
     };
-    let Some(stelae_cfg) = &bootstrap.stelae else {
-        println!("bootstrap: nothing to do (no `[bootstrap.stelae]` configured)");
+
+    let cache_cfg = bootstrap.cache.as_ref().filter(|c| !c.is_empty());
+    if bootstrap.stelae.is_none() && cache_cfg.is_none() {
+        println!(
+            "bootstrap: nothing to do (no `[bootstrap.stelae]` or `[bootstrap.cache]` configured)"
+        );
         return Ok(());
-    };
-    let reset = "clear storage with `dolos data reset --yes`, then run `dolos bootstrap`";
-    let storage = dolos::storage::inspect_storage(config).map_err(|e| match e {
-        Error::InUse { .. }
-        | Error::Message(_)
-        | Error::StateError(StateError::IncompatibleStore(_))
-        | Error::ArchiveError(ArchiveError::IncompatibleStore(_)) => e.into(),
-        other => miette::miette!(help = reset, "{other}"),
-    })?;
-    let network = KnownNetwork::by_name(&config.chain.network);
-    let resuming = stelae::unfinished(config, stelae_cfg, network, &storage)?;
-    if resuming.is_none() {
-        if let Some(cursor) = &storage.cursor {
-            match &storage.wal {
-                WalState::Empty => {
-                    seed_wal(config)?;
-                    println!("bootstrap: skipped restore, seeded WAL (node at {cursor})");
-                }
-                WalState::Unreadable(r) => bail!(
-                    help = "fix the WAL or run `dolos data reset --yes`",
-                    "cannot read WAL at {}: {r}",
-                    config.wal_path().unwrap_or_default().display()
-                ),
-                _ => println!("bootstrap: skipped restore (node at {cursor})"),
-            }
-            return Ok(());
-        }
-        if !storage.held.is_empty() {
-            let held = itertools::join(storage.held.iter().map(|p| p.display()), ", ");
-            bail!(
-                help = reset,
-                "storage holds data ({held}) that is neither a node nor a resumable restore"
-            );
-        }
     }
-    let verb = if resuming.is_some() {
-        "resumed snapshot restore"
-    } else {
-        "restored snapshot"
+
+    let reset = "clear storage with `dolos data reset --yes`, then run `dolos bootstrap`";
+    let network = KnownNetwork::by_name(&config.chain.network);
+
+    let store_summary = match &bootstrap.stelae {
+        Some(stelae_cfg) => {
+            let storage = inspect_for_bootstrap(config, reset)?;
+            let resuming = stelae::unfinished(config, stelae_cfg, network, &storage)?;
+            if resuming.is_none() {
+                if let Some(cursor) = &storage.cursor {
+                    check_existing_wal(config, &storage.wal, "skipped restore", cursor)?
+                } else {
+                    refuse_foreign_data(&storage.held, reset)?;
+                    let inputs = stelae::resolve(config, stelae_cfg, creds, network, None)?;
+                    let (seq, cursor) = stelae::run(config, stelae_cfg, inputs, fb)?;
+                    seed_wal(config)?;
+                    format!("restored snapshot (epoch-{seq}, cursor {cursor})")
+                }
+            } else {
+                let inputs = stelae::resolve(config, stelae_cfg, creds, network, resuming)?;
+                let (seq, cursor) = stelae::run(config, stelae_cfg, inputs, fb)?;
+                seed_wal(config)?;
+                format!("resumed snapshot restore (epoch-{seq}, cursor {cursor})")
+            }
+        }
+        None => {
+            crate::common::refuse_interrupted_restore(config)?;
+            let storage = inspect_for_bootstrap(config, reset)?;
+            if let Some(cursor) = &storage.cursor {
+                check_existing_wal(config, &storage.wal, "no restore", cursor)?
+            } else {
+                refuse_foreign_data(&storage.held, reset)?;
+                println!(
+                    "bootstrap: nothing to do (empty store, no `[bootstrap.stelae]` configured)"
+                );
+                return Ok(());
+            }
+        }
     };
-    let inputs = stelae::resolve(config, stelae_cfg, creds, network, resuming)?;
-    let (seq, cursor) = stelae::run(config, stelae_cfg, inputs, fb)?;
-    seed_wal(config)?;
-    println!("bootstrap: {verb} (epoch-{seq}, cursor {cursor})");
+
+    let cache_summary = match cache_cfg {
+        Some(cache_cfg) => Some(cache::run(config, bootstrap, cache_cfg, creds, network)?),
+        None => None,
+    };
+
+    match cache_summary
+        .as_ref()
+        .and_then(cache::CacheSummary::format_clauses)
+    {
+        Some(cache_part) => println!("bootstrap: {store_summary}; {cache_part}"),
+        None => println!("bootstrap: {store_summary}"),
+    }
+
     Ok(())
 }
 
@@ -179,7 +238,7 @@ fn setup_tracing(
     if verbose {
         crate::common::setup_tracing(config)
     } else {
-        crate::common::setup_tracing_error_only()?;
+        crate::common::setup_tracing_warnings()?;
         Ok(crate::common::TracingGuard::default())
     }
 }
