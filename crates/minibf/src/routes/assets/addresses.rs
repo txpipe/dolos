@@ -162,6 +162,12 @@ where
             })
             .sum();
 
+        // an output before Conway may name the asset with a quantity of
+        // zero: it holds none, and Blockfrost counts no such output
+        if amount == 0 {
+            continue;
+        }
+
         addresses
             .entry(
                 utxo.address()
@@ -309,6 +315,108 @@ mod tests {
             pallas::ledger::traverse::Era::Conway.into(),
             pallas::codec::minicbor::to_vec(&output).expect("encode output"),
         )
+    }
+
+    /// An Alonzo output to the enterprise address of key hash `[key; 28]`
+    /// that names the synthetic asset with a quantity of zero, which an
+    /// output before Conway may do.
+    fn zero_asset_output(key: u8) -> EraCbor {
+        use pallas::ledger::primitives::alonzo;
+
+        let cfg = SyntheticBlockConfig::default();
+        let address = ShelleyAddress::new(
+            Network::Testnet,
+            ShelleyPaymentPart::key_hash(Hash::from([key; 28])),
+            ShelleyDelegationPart::Null,
+        );
+        let multi = BTreeMap::from_iter([(
+            Hash::from(cfg.policy_id),
+            BTreeMap::from_iter([(Bytes::from(cfg.asset_name.into_bytes()), 0)]),
+        )]);
+        let output = alonzo::TransactionOutput {
+            address: address.to_vec().into(),
+            amount: alonzo::Value::Multiasset(MIN_UTXO_AMOUNT, multi),
+            datum_hash: None,
+        };
+
+        EraCbor(
+            pallas::ledger::traverse::Era::Alonzo.into(),
+            pallas::codec::minicbor::to_vec(&output).expect("encode output"),
+        )
+    }
+
+    /// An address whose only output names the asset with a quantity of zero
+    /// holds none of it and is not listed, as on Blockfrost, and such an
+    /// output adds nothing to an address that also holds the asset.
+    #[tokio::test]
+    async fn an_output_naming_the_asset_at_zero_makes_no_holder() {
+        fn bech32(key: u8) -> String {
+            ShelleyAddress::new(
+                Network::Testnet,
+                ShelleyPaymentPart::key_hash(Hash::from([key; 28])),
+                ShelleyDelegationPart::Null,
+            )
+            .to_bech32()
+            .expect("bech32 address")
+        }
+
+        let cfg = SyntheticBlockConfig {
+            block_count: 4,
+            txs_per_block: 3,
+            ..Default::default()
+        };
+
+        let app = TestApp::new_with_cfg_and_setup(cfg, |domain, _| {
+            let mut refs: Vec<_> = domain
+                .state()
+                .utxos_by_asset(&synthetic_asset())
+                .expect("asset refs")
+                .into_iter()
+                .collect();
+            refs.sort();
+
+            let current = domain.state().get_utxos(refs.clone()).expect("asset utxos");
+            let produced_utxo = refs
+                .iter()
+                .enumerate()
+                .map(|(i, txo_ref)| {
+                    let output = match i {
+                        0 => zero_asset_output(0xa0),
+                        1 => zero_asset_output(0xb0),
+                        2 => asset_output(0xb0, 7),
+                        _ => asset_output(0xc0, 1),
+                    };
+                    let position = current[txo_ref].position();
+                    (txo_ref.clone(), Arc::new(UtxoValue::new(output, position)))
+                })
+                .collect();
+
+            let writer = domain.state().start_writer().expect("state writer");
+            writer
+                .apply_utxoset(&UtxoSetDelta {
+                    produced_utxo,
+                    ..Default::default()
+                })
+                .expect("replace asset utxos");
+            writer.commit().expect("commit asset utxos");
+        });
+
+        let asset = hex::encode(synthetic_asset());
+        let (status, bytes) = app.get_bytes(&format!("/assets/{asset}/addresses")).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut holders: Vec<AssetAddressesInner> = serde_json::from_slice(&bytes).unwrap();
+        holders.sort_by(|a, b| a.address.cmp(&b.address));
+
+        let mut expected = vec![(bech32(0xb0), "7"), (bech32(0xc0), "9")];
+        expected.sort();
+
+        assert_eq!(
+            holders
+                .iter()
+                .map(|x| (x.address.clone(), x.quantity.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 
     /// Four blocks of three txs, each tx paying the asset at output 0, so the
