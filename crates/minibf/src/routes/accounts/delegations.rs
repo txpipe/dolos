@@ -98,6 +98,47 @@ mod tests {
     };
     use blockfrost_openapi::models::account_delegation_content_inner::AccountDelegationContentInner;
 
+    /// A phase-2-invalid tx delegates nothing, so it is not listed, and the
+    /// pages are cut after it is left out.
+    #[tokio::test]
+    async fn accounts_by_stake_delegations_skip_invalid_transactions() {
+        let (app, invalid) = crate::test_support::invalid_tx_app();
+        let stake_address = app.vectors().stake_address.as_str();
+
+        // every synthetic tx delegates the account once
+        let expected: Vec<String> = app
+            .vectors()
+            .blocks
+            .iter()
+            .flat_map(|block| block.tx_hashes.iter().cloned())
+            .filter(|x| *x != invalid)
+            .collect();
+        assert_eq!(expected.len(), 14);
+
+        for order in ["asc", "desc"] {
+            let mut listed = Vec::new();
+
+            for page in 1..=4 {
+                let path = format!(
+                    "/accounts/{stake_address}/delegations?order={order}&count=4&page={page}"
+                );
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::OK);
+
+                let items: Vec<AccountDelegationContentInner> =
+                    serde_json::from_slice(&bytes).expect("failed to parse delegations");
+                assert_eq!(items.len(), if page < 4 { 4 } else { 2 }, "{path}");
+                listed.extend(items.into_iter().map(|x| x.tx_hash));
+            }
+
+            let mut expected = expected.clone();
+            if order == "desc" {
+                expected.reverse();
+            }
+            assert_eq!(listed, expected, "order={order}");
+        }
+    }
+
     #[tokio::test]
     async fn accounts_by_stake_delegations_happy_path() {
         let app = TestApp::new();
