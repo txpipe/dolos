@@ -881,7 +881,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use dolos_core::EntityKey;
-    use pallas::codec::utils::{NonEmptySet, NonZeroInt, Set};
+    use pallas::codec::utils::{NonEmptySet, NonZeroInt, PositiveCoin, Set};
     use pallas::crypto::hash::Hash;
     use pallas::ledger::primitives::conway::{
         Anchor, Certificate, GovAction, GovActionId, ProposalProcedure, TransactionBody, Vote,
@@ -1239,6 +1239,55 @@ mod tests {
             })
             .collect();
         assert_eq!(registrations, vec![(SLOT, 2)]);
+    }
+
+    /// The ledger moves a Conway treasury donation under `IsValid = True`
+    /// only: a phase-2-invalid tx forfeits its collateral and nothing else,
+    /// so its donation must not reach the treasury.
+    #[test]
+    fn only_a_valid_tx_donates_to_the_treasury() {
+        const DONATION: u64 = 7_000_000;
+
+        let donating = |fee| TransactionBody {
+            donation: Some(PositiveCoin::try_from(DONATION).unwrap()),
+            ..bare_tx_body(fee)
+        };
+
+        let crawl = |txs| {
+            let (_, raw) = dolos_testing::blocks::make_conway_block_with_txs(SLOT, txs, None);
+            let mut work = WorkBlock::new(OwnedMultiEraBlock::decode(raw).unwrap());
+            let genesis = Arc::new(crate::load_test_genesis("preview"));
+            let pparams = test_pparams();
+            let utxos = HashMap::new();
+
+            DeltaBuilder::new(
+                genesis,
+                10,
+                &pparams,
+                EPOCH,
+                EPOCH_START,
+                &mut work,
+                &utxos,
+                DormancyContext::default(),
+                ScriptRegistryVisitor::default(),
+                CalidusFloors::default(),
+            )
+            .crawl()
+            .unwrap();
+
+            epoch_stats(&work.deltas)
+        };
+
+        let invalid = crawl(vec![(donating(1), false)]);
+        assert_eq!(invalid.treasury_donations, 0);
+        // the invalid tx is still counted
+        assert_eq!(invalid.tx_count, 1);
+
+        let both = crawl(vec![(donating(1), false), (donating(2), true)]);
+        assert_eq!(both.treasury_donations, DONATION);
+        assert_eq!(both.tx_count, 2);
+        // the valid tx pays its declared fee; the invalid one has no collateral
+        assert_eq!(both.block_fees, 2);
     }
 
     #[test]
