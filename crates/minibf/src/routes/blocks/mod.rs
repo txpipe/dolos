@@ -43,6 +43,11 @@ use crate::mapping::{blocks::BlockModelBuilder, has_uppercase_hex};
 
 type HashOrNumber = Either<Vec<u8>, u64>;
 
+/// The highest block number Blockfrost takes: it keeps one as a 32-bit
+/// signed integer. A number past it is out of range, and one up to it that
+/// no block has is a block not found, however far past the tip.
+const MAX_BLOCK_NUMBER: u64 = i32::MAX as u64;
+
 fn parse_hash_or_number(hash_or_number: &str) -> Result<HashOrNumber, Error> {
     if hash_or_number.is_empty() {
         return Err(Error::InvalidBlockHash);
@@ -50,8 +55,10 @@ fn parse_hash_or_number(hash_or_number: &str) -> Result<HashOrNumber, Error> {
 
     if hash_or_number.chars().all(|c| c.is_numeric() || c == '-') {
         let number = hash_or_number
-            .parse()
-            .map_err(|_| Error::InvalidBlockNumber)?;
+            .parse::<u64>()
+            .ok()
+            .filter(|number| *number <= MAX_BLOCK_NUMBER)
+            .ok_or(Error::InvalidBlockNumber)?;
 
         Ok(Either::Right(number))
     } else {
@@ -84,21 +91,9 @@ where
             .await
             .map_err(|_| Error::InvalidBlockHash)?
             .ok_or(StatusCode::NOT_FOUND)?),
-        Either::Right(number) => {
-            let (tip, _) = domain
-                .archive()
-                .get_tip()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-
-            if *number > tip {
-                return Err(Error::InvalidBlockNumber);
-            }
-
-            Ok(main_block_by_number(domain, *number)
-                .await?
-                .ok_or(StatusCode::NOT_FOUND)?)
-        }
+        Either::Right(number) => Ok(main_block_by_number(domain, *number)
+            .await?
+            .ok_or(StatusCode::NOT_FOUND)?),
     }
 }
 

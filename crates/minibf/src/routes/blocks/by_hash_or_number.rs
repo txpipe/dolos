@@ -114,6 +114,34 @@ mod tests {
         assert_status(&app, &path, StatusCode::NOT_FOUND).await;
     }
 
+    /// Hosted Blockfrost, on preprod on 2026-12-15: `/blocks/999999999`,
+    /// its sub-routes and `/blocks/2147483647` answer 404, and
+    /// `/blocks/2147483648`, `/blocks/99999999999999999999` and `/blocks/-1`
+    /// answer 400 "Missing, out of range or malformed block number.".
+    #[tokio::test]
+    async fn a_block_number_past_the_tip_is_a_block_not_found() {
+        let app = TestApp::new();
+
+        for number in ["999999999", "2147483647"] {
+            for suffix in ["", "/txs", "/txs/cbor", "/next", "/previous", "/addresses"] {
+                let path = format!("/blocks/{number}{suffix}");
+                let body = app.get_error_body(&path, StatusCode::NOT_FOUND).await;
+                assert_eq!(body, crate::test_support::not_found_body(), "{path}");
+            }
+        }
+
+        for number in ["2147483648", "99999999999999999999", "-1"] {
+            for suffix in ["", "/txs", "/next"] {
+                let path = format!("/blocks/{number}{suffix}");
+                let body = app.get_error_body(&path, StatusCode::BAD_REQUEST).await;
+                assert_eq!(
+                    body["message"], "Missing, out of range or malformed block number.",
+                    "{path}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn blocks_by_hash_or_number_internal_error() {
         let app = TestApp::new_with_fault(Some(TestFault::ArchiveStoreError));
