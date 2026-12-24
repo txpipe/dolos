@@ -2,12 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.6.6] - 2026-12-08
+## [1.6.7] - 2026-12-24
 
 ### 🐛 Bug Fixes
 
-- *(deps)* Update Pallas to 1.5.2 (ledger decoding fixes) (lts/v1) (#1755)
-- *(deps)* Update serde_json to 1.0.157 (lts/v1) (#1754)
+- *(lts/v1)* End the open era at the safe-zone horizon in /network/eras (#1732)
+
+## [1.6.6] - 2026-12-08
+
+### Release
+
+- V1.6.6
 
 ## [1.6.5] - 2026-12-04
 
