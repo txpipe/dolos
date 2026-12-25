@@ -13,10 +13,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: publish-npm
-  cancel-in-progress: false
-
 jobs:
   publish:
     name: Publish to npm
@@ -29,6 +25,10 @@ jobs:
         startsWith(github.event.workflow_run.head_branch, 'v') &&
         !contains(github.event.workflow_run.head_branch, '/')
       )
+    concurrency:
+      group: publish-npm
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     permissions:
       contents: read
