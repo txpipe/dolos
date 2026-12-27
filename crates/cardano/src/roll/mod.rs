@@ -1545,10 +1545,11 @@ mod tests {
                 account_deltas.as_slice(),
                 [
                     CardanoDelta::WithdrawalInc(w),
+                    CardanoDelta::StakeRegistration(_),
                     CardanoDelta::DirectDeposit(d),
                 ] if w.amount == 100_000 && d.amount == 250_000
             ),
-            "expected withdrawal before direct deposit, got {account_deltas:?}"
+            "expected withdrawal, registration, then direct deposit, got {account_deltas:?}"
         );
 
         let mut invalid_work =

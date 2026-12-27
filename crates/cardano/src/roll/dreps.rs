@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Deref as _, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use dolos_core::{ChainError, Genesis, TxOrder, TxoRef};
 use pallas::ledger::{
@@ -6,7 +6,7 @@ use pallas::ledger::{
         conway::{self, DRep, Voter},
         Epoch,
     },
-    traverse::{MultiEraBlock, MultiEraCert, MultiEraTx},
+    traverse::{MultiEraBlock, MultiEraCert, MultiEraCertKind, MultiEraTx},
 };
 
 use super::WorkDeltas;
@@ -19,13 +19,10 @@ use crate::{
 };
 
 fn cert_drep(cert: &MultiEraCert) -> Option<DRep> {
-    match &cert {
-        MultiEraCert::Conway(conway) => match conway.deref().deref() {
-            conway::Certificate::RegDRepCert(cert, _, _) => Some(stake_cred_to_drep(cert)),
-            conway::Certificate::UnRegDRepCert(cert, _) => Some(stake_cred_to_drep(cert)),
-            conway::Certificate::UpdateDRepCert(cert, _) => Some(stake_cred_to_drep(cert)),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::RegDRep(cred, _, _)
+        | MultiEraCertKind::UnRegDRep(cred, _)
+        | MultiEraCertKind::UpdateDRep(cred, _) => Some(stake_cred_to_drep(cred)),
         _ => None,
     }
 }
@@ -41,12 +38,10 @@ fn cert_observation(cert: &MultiEraCert) -> Option<DRep> {
 /// The anchor a DRep registration or update carries; db-sync serves the
 /// latest one as the DRep's metadata.
 fn cert_anchor(cert: &MultiEraCert) -> Option<conway::Anchor> {
-    match &cert {
-        MultiEraCert::Conway(conway) => match conway.deref().deref() {
-            conway::Certificate::RegDRepCert(_, _, anchor) => anchor.clone(),
-            conway::Certificate::UpdateDRepCert(_, anchor) => anchor.clone(),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::RegDRep(_, _, anchor) | MultiEraCertKind::UpdateDRep(_, anchor) => {
+            anchor.cloned()
+        }
         _ => None,
     }
 }
@@ -181,10 +176,6 @@ impl BlockVisitor for DRepStateVisitor {
         }
         self.reset_cert_index = !pallas_extras::is_sub_tx(tx);
 
-        let MultiEraTx::Conway(conway_tx) = tx else {
-            return Ok(());
-        };
-
         // The crawl still calls `visit_tx` for phase-2-invalid transactions
         // (fees and collateral are priced there), but nothing below is a fee:
         // votes, the dormancy release and the expiry refreshes are all CERTS
@@ -213,7 +204,7 @@ impl BlockVisitor for DRepStateVisitor {
             self.dormancy.batch_registrations = Vec::new();
         }
 
-        let Some(voting_procedures) = &conway_tx.transaction_body.voting_procedures else {
+        let Some(voting_procedures) = tx.voting_procedures() else {
             return Ok(());
         };
 
@@ -279,57 +270,51 @@ impl BlockVisitor for DRepStateVisitor {
             return Ok(());
         };
 
-        if let MultiEraCert::Conway(conway) = &cert {
-            match conway.deref().deref() {
-                conway::Certificate::RegDRepCert(_, deposit, _) => {
-                    let expiry = self.registration_expiry();
+        match cert.kind() {
+            Some(MultiEraCertKind::RegDRep(_, deposit, _)) => {
+                let expiry = self.registration_expiry();
 
-                    deltas.add_for_entity(DRepRegistration::new(
-                        drep.clone(),
-                        block.slot(),
-                        *order,
-                        *deposit,
-                        DRepExpiry::new(expiry, self.current_epoch),
-                    ));
+                deltas.add_for_entity(DRepRegistration::new(
+                    drep.clone(),
+                    block.slot(),
+                    *order,
+                    deposit,
+                    DRepExpiry::new(expiry, self.current_epoch),
+                ));
 
+                deltas.add_for_entity(DRepExpiryUpdate::new(
+                    drep.clone(),
+                    expiry,
+                    self.current_epoch,
+                    false,
+                ));
+
+                // While a dormant stretch is open, a registration creates
+                // a row the batch-start snapshot doesn't have — remember
+                // it so a release later in the batch still reaches it
+                // (Haskell folds over the live DRep map, which includes
+                // it).
+                if self.dormancy.dormant_epochs > 0 {
+                    self.dormancy
+                        .batch_registrations
+                        .push(DRepKey(drep.clone()));
+                }
+            }
+            Some(MultiEraCertKind::UnRegDRep(_, _)) => {
+                deltas.add_for_entity(DRepUnRegistration::new(drep.clone(), block.slot(), *order));
+            }
+            Some(MultiEraCertKind::UpdateDRep(_, _)) => {
+                if let Some(expiry) = self.refresh_expiry() {
                     deltas.add_for_entity(DRepExpiryUpdate::new(
                         drep.clone(),
                         expiry,
                         self.current_epoch,
                         false,
                     ));
-
-                    // While a dormant stretch is open, a registration creates
-                    // a row the batch-start snapshot doesn't have — remember
-                    // it so a release later in the batch still reaches it
-                    // (Haskell folds over the live DRep map, which includes
-                    // it).
-                    if self.dormancy.dormant_epochs > 0 {
-                        self.dormancy
-                            .batch_registrations
-                            .push(DRepKey(drep.clone()));
-                    }
                 }
-                conway::Certificate::UnRegDRepCert(_, _) => {
-                    deltas.add_for_entity(DRepUnRegistration::new(
-                        drep.clone(),
-                        block.slot(),
-                        *order,
-                    ));
-                }
-                conway::Certificate::UpdateDRepCert(_, _) => {
-                    if let Some(expiry) = self.refresh_expiry() {
-                        deltas.add_for_entity(DRepExpiryUpdate::new(
-                            drep.clone(),
-                            expiry,
-                            self.current_epoch,
-                            false,
-                        ));
-                    }
-                }
-                _ => (),
             }
-        };
+            _ => (),
+        }
 
         deltas.add_for_entity(DRepActivity::new(drep.clone(), block.slot()));
 
