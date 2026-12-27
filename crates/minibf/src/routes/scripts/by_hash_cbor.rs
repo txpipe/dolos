@@ -29,7 +29,11 @@ where
 
     let cbor = match script.language {
         ScriptLanguage::Native => None,
-        _ => Some(hex::encode(script.script)),
+        ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 | ScriptLanguage::PlutusV3 => {
+            Some(hex::encode(script.script))
+        }
+        // Consistent with `/scripts/{hash}`, leave PlutusV4 out.
+        ScriptLanguage::PlutusV4 => return Err(StatusCode::NOT_FOUND.into()),
     };
 
     Ok(Json(ScriptCbor { cbor }))
@@ -78,5 +82,16 @@ mod tests {
         let script_hash = app.vectors().script_hash.as_str();
         let path = format!("/scripts/{script_hash}/cbor");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn scripts_by_hash_cbor_omits_plutus_v4() {
+        let (app, v4_hash, _) = crate::routes::scripts::testing::dijkstra_scripts_app();
+        assert_status(
+            &app,
+            &format!("/scripts/{v4_hash}/cbor"),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
     }
 }

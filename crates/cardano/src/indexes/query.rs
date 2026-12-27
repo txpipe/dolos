@@ -1,11 +1,19 @@
 //!
 //! Cardano-specific async query helpers for `AsyncQueryFacade`.
 
+use std::ops::Deref as _;
+
 use pallas::{
     crypto::hash::Hash,
     ledger::{
-        primitives::conway::{DatumOption, PlutusData, ScriptRef},
-        traverse::{ComputeHash, MultiEraBlock, MultiEraTx, OriginalHash},
+        primitives::{
+            conway::{DatumOption, PlutusData, ScriptRef as ConwayScriptRef},
+            dijkstra::ScriptRef as DijkstraScriptRef,
+        },
+        traverse::{
+            ComputeHash, MultiEraBlock, MultiEraNativeScript, MultiEraScriptRef, MultiEraTx,
+            OriginalHash,
+        },
     },
 };
 
@@ -36,6 +44,7 @@ pub enum ScriptLanguage {
     PlutusV1,
     PlutusV2,
     PlutusV3,
+    PlutusV4,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,12 +678,8 @@ fn script_in_tx(tx: &MultiEraTx, script_hash: Hash<28>) -> Option<ScriptData> {
     let collateral_return = tx.collateral_return();
 
     for output in outputs.iter().chain(collateral_return.as_ref()) {
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-        )]
         let script = output
-            .script_ref()
+            .multi_era_script_ref()
             .and_then(|x| reference_script(x, script_hash));
 
         if let Some(script) = script {
@@ -686,16 +691,11 @@ fn script_in_tx(tx: &MultiEraTx, script_hash: Hash<28>) -> Option<ScriptData> {
         return None;
     }
 
-    #[allow(
-        deprecated,
-        reason = "Pallas 1.5 deprecates native_scripts; moving to multi_era_native_scripts is a separate change"
-    )]
-    let native_scripts = tx.native_scripts();
-    for script in native_scripts {
-        if script.original_hash() == script_hash {
+    for script in tx.multi_era_native_scripts() {
+        if script.hash() == script_hash {
             return Some(ScriptData {
                 language: ScriptLanguage::Native,
-                script: script.raw_cbor().to_vec(),
+                script: script.encode(),
             });
         }
     }
@@ -727,11 +727,20 @@ fn script_in_tx(tx: &MultiEraTx, script_hash: Hash<28>) -> Option<ScriptData> {
         }
     }
 
-    for script in pallas_extras::aux_native_scripts(tx) {
-        if pallas_extras::native_script_hash(&script) == script_hash {
+    for script in tx.plutus_v4_scripts() {
+        if script.compute_hash() == script_hash {
+            return Some(ScriptData {
+                language: ScriptLanguage::PlutusV4,
+                script: script.as_ref().to_vec(),
+            });
+        }
+    }
+
+    for script in tx.multi_era_aux_native_scripts_with_bytes() {
+        if script.hash() == script_hash {
             return Some(ScriptData {
                 language: ScriptLanguage::Native,
-                script: script.into_owned(),
+                script: script.encode(),
             });
         }
     }
@@ -745,35 +754,70 @@ fn script_in_tx(tx: &MultiEraTx, script_hash: Hash<28>) -> Option<ScriptData> {
         }
     }
 
+    for script in tx.aux_plutus_v2_scripts() {
+        if script.compute_hash() == script_hash {
+            return Some(ScriptData {
+                language: ScriptLanguage::PlutusV2,
+                script: script.as_ref().to_vec(),
+            });
+        }
+    }
+
+    for script in tx.aux_plutus_v3_scripts() {
+        if script.compute_hash() == script_hash {
+            return Some(ScriptData {
+                language: ScriptLanguage::PlutusV3,
+                script: script.as_ref().to_vec(),
+            });
+        }
+    }
+
+    for script in tx.aux_plutus_v4_scripts() {
+        if script.compute_hash() == script_hash {
+            return Some(ScriptData {
+                language: ScriptLanguage::PlutusV4,
+                script: script.as_ref().to_vec(),
+            });
+        }
+    }
+
     None
 }
 
 /// The reference script `script_ref` holds, if `script_hash` names it.
-fn reference_script(script_ref: ScriptRef, script_hash: Hash<28>) -> Option<ScriptData> {
-    let (hash, language, script) = match script_ref {
-        ScriptRef::NativeScript(x) => (
-            x.original_hash(),
-            ScriptLanguage::Native,
-            x.raw_cbor().to_vec(),
-        ),
-        ScriptRef::PlutusV1Script(x) => (
-            x.compute_hash(),
-            ScriptLanguage::PlutusV1,
-            x.as_ref().to_vec(),
-        ),
-        ScriptRef::PlutusV2Script(x) => (
-            x.compute_hash(),
-            ScriptLanguage::PlutusV2,
-            x.as_ref().to_vec(),
-        ),
-        ScriptRef::PlutusV3Script(x) => (
-            x.compute_hash(),
-            ScriptLanguage::PlutusV3,
-            x.as_ref().to_vec(),
-        ),
+fn reference_script(
+    script_ref: MultiEraScriptRef<'_>,
+    script_hash: Hash<28>,
+) -> Option<ScriptData> {
+    if script_ref.hash() != script_hash {
+        return None;
+    }
+
+    let (language, script) = match script_ref {
+        MultiEraScriptRef::Conway(cow) => match cow.deref() {
+            ConwayScriptRef::NativeScript(x) => (
+                ScriptLanguage::Native,
+                MultiEraNativeScript::from_alonzo_compatible(x).encode(),
+            ),
+            ConwayScriptRef::PlutusV1Script(x) => (ScriptLanguage::PlutusV1, x.as_ref().to_vec()),
+            ConwayScriptRef::PlutusV2Script(x) => (ScriptLanguage::PlutusV2, x.as_ref().to_vec()),
+            ConwayScriptRef::PlutusV3Script(x) => (ScriptLanguage::PlutusV3, x.as_ref().to_vec()),
+        },
+        MultiEraScriptRef::Dijkstra(cow) => match cow.deref() {
+            DijkstraScriptRef::NativeScript(x) => (
+                ScriptLanguage::Native,
+                MultiEraNativeScript::from_dijkstra(x).encode(),
+            ),
+            DijkstraScriptRef::PlutusV1Script(x) => (ScriptLanguage::PlutusV1, x.as_ref().to_vec()),
+            DijkstraScriptRef::PlutusV2Script(x) => (ScriptLanguage::PlutusV2, x.as_ref().to_vec()),
+            DijkstraScriptRef::PlutusV3Script(x) => (ScriptLanguage::PlutusV3, x.as_ref().to_vec()),
+            DijkstraScriptRef::PlutusV4Script(x) => (ScriptLanguage::PlutusV4, x.as_ref().to_vec()),
+        },
+        // `MultiEraScriptRef` is `#[non_exhaustive]`; no later era is defined yet.
+        _ => return None,
     };
 
-    (hash == script_hash).then_some(ScriptData { language, script })
+    Some(ScriptData { language, script })
 }
 
 /// The slot of the block that counted a script first, or `None` for a
@@ -958,7 +1002,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roll::scripts::tests::{every_place, tx_cbor};
+    use crate::pallas_extras;
+    use crate::roll::scripts::tests::{dijkstra_script_tx, every_place, tx_cbor};
 
     /// A tx that failed phase-2 validation lists only the reference scripts
     /// of its collateral return, so its witnesses and auxiliary scripts are
@@ -1006,5 +1051,29 @@ mod tests {
                 assert_eq!(pallas_extras::native_script_hash(&found.script), hash);
             }
         }
+    }
+
+    #[test]
+    fn dijkstra_scripts_are_resolved_with_language_and_raw_bytes() {
+        use pallas::ledger::traverse::Era;
+
+        let (cbor, ref_v4, wit_v4, wit_native, aux_native, aux_v4) = dijkstra_script_tx();
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+
+        for hash in [ref_v4, wit_v4, aux_v4] {
+            let found = script_in_tx(&tx, hash).expect("plutus v4 script not found");
+            assert_eq!(found.language, ScriptLanguage::PlutusV4);
+        }
+
+        let found_wit = script_in_tx(&tx, wit_native).expect("dijkstra witness native script");
+        assert_eq!(found_wit.language, ScriptLanguage::Native);
+        assert_eq!(
+            pallas_extras::native_script_hash(&found_wit.script),
+            wit_native
+        );
+
+        let found_aux = script_in_tx(&tx, aux_native).expect("dijkstra aux native script");
+        assert_eq!(found_aux.language, ScriptLanguage::Native);
+        assert_eq!(found_aux.script, vec![0x82, 0x04, 0x18, 0x09]);
     }
 }
