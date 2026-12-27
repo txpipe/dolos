@@ -18,7 +18,7 @@ use pallas::{
     crypto::hash::Hash,
     ledger::{
         primitives::Epoch,
-        traverse::{ComputeHash, MultiEraBlock, MultiEraOutput, MultiEraTx, OriginalHash},
+        traverse::{ComputeHash, MultiEraBlock, MultiEraOutput, MultiEraScriptRef, MultiEraTx},
     },
 };
 
@@ -31,14 +31,14 @@ use crate::{
     PParamsSet, StageFirstScript,
 };
 
-#[allow(
-    deprecated,
-    reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-)]
 fn reference_script(output: &MultiEraOutput) -> Option<Hash<28>> {
-    output
-        .script_ref()
-        .map(|script_ref| pallas_extras::script_ref_hash(&script_ref))
+    output.multi_era_script_ref().map(|script_ref| {
+        match script_ref {
+            MultiEraScriptRef::Conway(_) | MultiEraScriptRef::Dijkstra(_) => script_ref.hash(),
+            // `MultiEraScriptRef` is `#[non_exhaustive]`; no later era is defined yet.
+            _ => script_ref.hash(),
+        }
+    })
 }
 
 /// Hashes of the scripts `tx` carries, in the order cardano-db-sync first
@@ -47,11 +47,11 @@ fn reference_script(output: &MultiEraOutput) -> Option<Hash<28>> {
 /// 1. the outputs' reference scripts, in output order;
 /// 2. the collateral return's reference script, valid tx or not;
 /// 3. the witness scripts, native and Plutus merged, by hash;
-/// 4. the auxiliary-data scripts: native, then Plutus V1, each in list order.
+/// 4. the auxiliary-data scripts: native, then Plutus V1 through V4, each in
+///    list order.
 ///
 /// A tx that failed phase-2 validation contributes its collateral return
-/// alone. pallas drops the auxiliary Plutus V2 and V3 scripts, so those are
-/// missing here.
+/// alone.
 pub fn tx_script_hashes(tx: &MultiEraTx<'_>) -> Vec<Hash<28>> {
     let valid = tx.is_valid();
 
@@ -68,24 +68,23 @@ pub fn tx_script_hashes(tx: &MultiEraTx<'_>) -> Vec<Hash<28>> {
     }
 
     let mut witnesses = BTreeSet::new();
-    #[allow(
-        deprecated,
-        reason = "Pallas 1.5 deprecates native_scripts; moving to multi_era_native_scripts is a separate change"
-    )]
-    let native_scripts = tx.native_scripts();
-    witnesses.extend(native_scripts.iter().map(|x| x.original_hash()));
+    witnesses.extend(tx.multi_era_native_scripts().iter().map(|x| x.hash()));
     witnesses.extend(tx.plutus_v1_scripts().iter().map(|x| x.compute_hash()));
     witnesses.extend(tx.plutus_v2_scripts().iter().map(|x| x.compute_hash()));
     witnesses.extend(tx.plutus_v3_scripts().iter().map(|x| x.compute_hash()));
+    witnesses.extend(tx.plutus_v4_scripts().iter().map(|x| x.compute_hash()));
 
     hashes.extend(witnesses);
 
     hashes.extend(
-        pallas_extras::aux_native_scripts(tx)
+        tx.multi_era_aux_native_scripts_with_bytes()
             .iter()
-            .map(|x| pallas_extras::native_script_hash(x)),
+            .map(|x| x.hash()),
     );
     hashes.extend(tx.aux_plutus_v1_scripts().iter().map(|x| x.compute_hash()));
+    hashes.extend(tx.aux_plutus_v2_scripts().iter().map(|x| x.compute_hash()));
+    hashes.extend(tx.aux_plutus_v3_scripts().iter().map(|x| x.compute_hash()));
+    hashes.extend(tx.aux_plutus_v4_scripts().iter().map(|x| x.compute_hash()));
 
     hashes
 }
@@ -93,9 +92,34 @@ pub fn tx_script_hashes(tx: &MultiEraTx<'_>) -> Vec<Hash<28>> {
 /// The scripts `block` carries, each with where in the block it is seen, in
 /// first-seen order. A script carried twice is listed at each sighting.
 pub fn block_script_sightings(block: &MultiEraBlock<'_>) -> Vec<(Hash<28>, FirstScriptSet)> {
-    sightings(block.slot(), &block.txs())
+    let slot = block.slot();
+    let mut out = Vec::new();
+    let mut last_tx_index = None;
+    let mut order: u32 = 0;
+
+    for (tx_index, tx) in pallas_extras::block_ledger_txs(block) {
+        if last_tx_index != Some(tx_index) {
+            last_tx_index = Some(tx_index);
+            order = 0;
+        }
+
+        for hash in tx_script_hashes(&tx) {
+            out.push((
+                hash,
+                FirstScriptSet {
+                    slot,
+                    tx_index: tx_index as u32,
+                    order,
+                },
+            ));
+            order += 1;
+        }
+    }
+
+    out
 }
 
+#[cfg(test)]
 fn sightings(slot: u64, txs: &[MultiEraTx<'_>]) -> Vec<(Hash<28>, FirstScriptSet)> {
     txs.iter()
         .enumerate()
@@ -246,7 +270,7 @@ pub(crate) mod tests {
         StateStore, StateWriter as _,
     };
 
-    use crate::CardanoEntity;
+    use crate::{pallas_extras, CardanoEntity};
     use pallas::{
         codec::{
             minicbor,
@@ -908,5 +932,122 @@ pub(crate) mod tests {
         }
 
         assert_eq!(staged(&stores.state), before);
+    }
+
+    pub(crate) fn dijkstra_script_tx() -> (Vec<u8>, Hash<28>, Hash<28>, Hash<28>, Hash<28>, Hash<28>)
+    {
+        use pallas::{
+            codec::utils::MaybeIndefArray,
+            ledger::primitives::{dijkstra, StakeCredential},
+        };
+
+        let ref_plutus_v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x01]));
+        let wit_plutus_v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x02]));
+        let aux_plutus_v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x03]));
+        let wit_native = dijkstra::NativeScript::ScriptRequireGuard(StakeCredential::AddrKeyhash(
+            Hash::from([0x11; 28]),
+        ));
+        // non-canonical encoding of InvalidBefore(9): two-byte uint 0x18 0x09
+        let aux_native_raw: &[u8] = &[0x82, 0x04, 0x18, 0x09];
+
+        let output = dijkstra::TransactionOutput::PostAlonzo(KeepRaw::from(
+            dijkstra::PostAlonzoTransactionOutput {
+                address: Bytes::from(vec![0x60; 29]),
+                value: dijkstra::Value::Coin(1_500_000),
+                datum_option: None,
+                script_ref: Some(CborWrap(dijkstra::ScriptRef::PlutusV4Script(
+                    ref_plutus_v4.clone(),
+                ))),
+            },
+        ));
+
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: MaybeIndefArray::Def(vec![output]),
+            fee: 200_000,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            guards: None,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: dijkstra::NonEmptySet::from_vec(vec![KeepRaw::from(wit_native.clone())]),
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: None,
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: dijkstra::NonEmptySet::from_vec(vec![wit_plutus_v4.clone()]),
+        };
+
+        // #6.259({1: [aux_native_raw], 5: [aux_plutus_v4]})
+        let mut aux_raw = vec![0xd9, 0x01, 0x03, 0xa2, 0x01, 0x81];
+        aux_raw.extend_from_slice(aux_native_raw);
+        aux_raw.push(0x05);
+        aux_raw.push(0x81);
+        aux_raw.extend_from_slice(&minicbor::to_vec(&aux_plutus_v4).unwrap());
+
+        let body_cbor = minicbor::to_vec(&body).expect("encode dijkstra body");
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .expect("decode dijkstra body")
+            .to_owned();
+        let aux = minicbor::decode::<KeepRaw<'_, dijkstra::AuxiliaryData>>(&aux_raw)
+            .expect("decode dijkstra aux")
+            .to_owned();
+
+        let tx = dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Some(aux),
+            success: true,
+        };
+
+        (
+            minicbor::to_vec(tx).expect("encode dijkstra tx"),
+            ref_plutus_v4.compute_hash(),
+            wit_plutus_v4.compute_hash(),
+            wit_native.compute_hash(),
+            pallas_extras::native_script_hash(aux_native_raw),
+            aux_plutus_v4.compute_hash(),
+        )
+    }
+
+    #[test]
+    fn a_dijkstra_tx_lists_plutus_v4_and_dijkstra_native_scripts() {
+        use pallas::ledger::traverse::Era;
+
+        let (cbor, ref_v4, wit_v4, wit_native, aux_native, aux_v4) = dijkstra_script_tx();
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("decode dijkstra tx");
+
+        let mut witnesses = vec![wit_v4, wit_native];
+        witnesses.sort();
+
+        let mut expected = vec![ref_v4];
+        expected.extend(witnesses);
+        expected.push(aux_native);
+        expected.push(aux_v4);
+
+        assert_eq!(tx_script_hashes(&tx), expected);
     }
 }

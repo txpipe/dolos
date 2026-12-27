@@ -27,18 +27,27 @@ where
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
+    let r#type = match script.language {
+        ScriptLanguage::Native => ScriptType::Timelock,
+        ScriptLanguage::PlutusV1 => ScriptType::PlutusV1,
+        ScriptLanguage::PlutusV2 => ScriptType::PlutusV2,
+        ScriptLanguage::PlutusV3 => ScriptType::PlutusV3,
+        // Blockfrost has no script type for PlutusV4 yet; leave it out.
+        ScriptLanguage::PlutusV4 => return Err(StatusCode::NOT_FOUND.into()),
+    };
+
+    let serialised_size = match script.language {
+        ScriptLanguage::Native => None,
+        ScriptLanguage::PlutusV1
+        | ScriptLanguage::PlutusV2
+        | ScriptLanguage::PlutusV3
+        | ScriptLanguage::PlutusV4 => Some(script.script.len() as i32),
+    };
+
     Ok(Json(Script {
         script_hash,
-        r#type: match script.language {
-            ScriptLanguage::Native => ScriptType::Timelock,
-            ScriptLanguage::PlutusV1 => ScriptType::PlutusV1,
-            ScriptLanguage::PlutusV2 => ScriptType::PlutusV2,
-            ScriptLanguage::PlutusV3 => ScriptType::PlutusV3,
-        },
-        serialised_size: match script.language {
-            ScriptLanguage::Native => None,
-            _ => Some(script.script.len() as i32),
-        },
+        r#type,
+        serialised_size,
     }))
 }
 
@@ -183,5 +192,11 @@ mod tests {
         let script_hash = app.vectors().script_hash.as_str();
         let path = format!("/scripts/{script_hash}");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn scripts_by_hash_omits_plutus_v4() {
+        let (app, v4_hash, _) = crate::routes::scripts::testing::dijkstra_scripts_app();
+        assert_status(&app, &format!("/scripts/{v4_hash}"), StatusCode::NOT_FOUND).await;
     }
 }

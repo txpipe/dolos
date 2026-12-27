@@ -9,22 +9,16 @@ use pallas::{
     crypto::hash::Hash,
     ledger::{
         addresses::{Address, Network},
-        primitives::{
-            alonzo::{self, Certificate as AlonzoCert},
-            conway::{Certificate as ConwayCert, DatumOption, RedeemerTag},
-            Epoch, ExUnitPrices, StakeCredential,
-        },
+        primitives::{alonzo, conway::DatumOption, Epoch, ExUnitPrices, StakeCredential},
         traverse::{
-            ComputeHash, Era, MultiEraBlock, MultiEraCert, MultiEraInput, MultiEraOutput,
-            MultiEraRedeemer, MultiEraTx, OriginalHash,
+            ComputeHash, Era, MultiEraBlock, MultiEraCert, MultiEraCertKind, MultiEraInput,
+            MultiEraOutput, MultiEraPoolRegistration, MultiEraRedeemer, MultiEraRedeemerTag,
+            MultiEraTx, OriginalHash,
         },
     },
 };
 use serde::Serialize;
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Deref,
-};
+use std::collections::{HashMap, HashSet};
 
 use blockfrost_openapi::models::{
     tx_content::TxContent,
@@ -78,11 +72,7 @@ impl<'a> IntoModel<TxContentUtxoInputsInner> for UtxoInputModelBuilder<'a> {
         };
 
         if let Some(o) = self.as_output {
-            #[allow(
-                deprecated,
-                reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-            )]
-            let script_ref = o.script_ref();
+            let script_ref = o.multi_era_script_ref();
 
             out = TxContentUtxoInputsInner {
                 address: o.address().into_model()?,
@@ -478,10 +468,11 @@ impl<'a> TxModelBuilder<'a> {
     pub fn load_dep(&mut self, key: TxHash, cbor: &'a EraCbor) -> Result<(), StatusCode> {
         let era = try_into_or_500!(cbor.0);
 
-        let tx = MultiEraTx::decode_for_era(era, &cbor.1)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        self.deps.insert(key, tx);
+        if let Some(tx) = dolos_core::async_query::decode_tx_for_hash(era, &cbor.1, &key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            self.deps.insert(key, tx);
+        }
 
         Ok(())
     }
@@ -588,43 +579,6 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
     }
 }
 
-macro_rules! match_certs {
-    ($tx:expr, "alonzo", $cert:ident) => {
-        $tx.certs()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, x)| x.as_alonzo().map(|x| (index, x)))
-            .filter(|(_, x)| matches!(x, AlonzoCert::$cert { .. }))
-    };
-
-    ($tx:expr, "conway", $cert:ident) => {
-        $tx.certs()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, x)| x.as_conway().map(|x| (index, x)))
-            .filter(|(_, x)| matches!(x, ConwayCert::$cert { .. }))
-    };
-}
-
-macro_rules! count_certs {
-    ($tx:expr, "alonzo", $cert:ident) => {{
-        let alonzo = match_certs!($tx, "alonzo", $cert).count();
-        alonzo
-    }};
-
-    ($tx:expr, "conway", $cert:ident) => {{
-        let conway = match_certs!($tx, "conway", $cert).count();
-        conway
-    }};
-
-    ($tx:expr, $cert:ident) => {{
-        let alonzo = match_certs!($tx, "alonzo", $cert).count();
-        let conway = match_certs!($tx, "conway", $cert).count();
-
-        alonzo + conway
-    }};
-}
-
 impl IntoModel<TxContent> for TxModelBuilder<'_> {
     type SortKey = ();
 
@@ -637,12 +591,28 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
         let chain = self.chain_or_500()?;
 
         let block_time = chain.slot_time(block.slot());
-        let treasury_donation = tx
-            .as_conway()
-            .and_then(|x| x.transaction_body.donation.as_ref())
-            .map(u64::from)
-            .unwrap_or_default()
-            .to_string();
+        let treasury_donation = tx.donation().unwrap_or_default().to_string();
+        let certs = tx.certs();
+        let (
+            mut mir_cert_count,
+            mut delegation_count,
+            mut stake_cert_count,
+            mut pool_update_count,
+            mut pool_retire_count,
+        ) = (0, 0, 0, 0, 0);
+
+        for cert in &certs {
+            if stake_cert(cert).is_some() {
+                stake_cert_count += 1;
+            }
+            match cert.kind() {
+                Some(MultiEraCertKind::MoveInstantaneousRewards(_)) => mir_cert_count += 1,
+                Some(MultiEraCertKind::StakeDelegation(..)) => delegation_count += 1,
+                Some(MultiEraCertKind::PoolRegistration(_)) => pool_update_count += 1,
+                Some(MultiEraCertKind::PoolRetirement(..)) => pool_retire_count += 1,
+                _ => {}
+            }
+        }
 
         let tx = TxContent {
             hash: tx.hash().to_string(),
@@ -673,11 +643,11 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
             valid_contract: tx.is_valid(),
             block_time: try_into_or_500!(block_time),
             withdrawal_count: tx.withdrawals().collect::<Vec<_>>().len() as i32,
-            mir_cert_count: count_certs!(tx, "alonzo", MoveInstantaneousRewardsCert) as i32,
-            delegation_count: count_certs!(tx, StakeDelegation) as i32,
-            stake_cert_count: tx.certs().iter().filter_map(stake_cert).count() as i32,
-            pool_update_count: count_certs!(tx, PoolRegistration) as i32,
-            pool_retire_count: count_certs!(tx, PoolRetirement) as i32,
+            mir_cert_count,
+            delegation_count,
+            stake_cert_count,
+            pool_update_count,
+            pool_retire_count,
             asset_mint_or_burn_count: tx.mints().iter().flat_map(|x| x.assets()).count() as i32,
             deposit: self.deposit.unwrap_or_default().to_string(),
             treasury_donation,
@@ -828,14 +798,18 @@ impl IntoModel<Vec<TxContentMetadataCborInner>> for TxModelBuilder<'_> {
 }
 
 /// The Blockfrost purpose of a tx-content redeemer.
-pub fn tx_redeemer_purpose(tag: RedeemerTag) -> Purpose {
+pub fn tx_redeemer_purpose(tag: MultiEraRedeemerTag) -> Option<Purpose> {
     match tag {
-        RedeemerTag::Spend => Purpose::Spend,
-        RedeemerTag::Mint => Purpose::Mint,
-        RedeemerTag::Cert => Purpose::Cert,
-        RedeemerTag::Reward => Purpose::Reward,
-        RedeemerTag::Vote => Purpose::Vote,
-        RedeemerTag::Propose => Purpose::Propose,
+        MultiEraRedeemerTag::Spend => Some(Purpose::Spend),
+        MultiEraRedeemerTag::Mint => Some(Purpose::Mint),
+        MultiEraRedeemerTag::Cert => Some(Purpose::Cert),
+        MultiEraRedeemerTag::Reward => Some(Purpose::Reward),
+        MultiEraRedeemerTag::Vote => Some(Purpose::Vote),
+        MultiEraRedeemerTag::Propose => Some(Purpose::Propose),
+        // Blockfrost has no purpose value for Dijkstra's Guarding tag; leave it out.
+        MultiEraRedeemerTag::Guarding => None,
+        // `MultiEraRedeemerTag` is `#[non_exhaustive]`; leave unknown future tags out.
+        _ => None,
     }
 }
 
@@ -874,19 +848,17 @@ impl TxModelBuilder<'_> {
         &self,
         redeemer: &MultiEraRedeemer<'_>,
         prices: &ExUnitPrices,
-    ) -> Result<TxContentRedeemersInner, StatusCode> {
+    ) -> Result<Option<TxContentRedeemersInner>, StatusCode> {
+        let Some(purpose) = tx_redeemer_purpose(redeemer.multi_era_tag()) else {
+            return Ok(None);
+        };
+
         let units = redeemer.ex_units();
 
         let fee = redeemer_fee(&units, prices)?;
 
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-        )]
-        let tag = redeemer.tag();
-
         let out = TxContentRedeemersInner {
-            purpose: tx_redeemer_purpose(tag),
+            purpose,
             tx_index: redeemer.index() as i32,
             // TODO: we should change this in Pallas to ensure that we have a KeepRaw wrapping the
             // redeemer data
@@ -904,7 +876,7 @@ impl TxModelBuilder<'_> {
             datum_hash: redeemer.data().compute_hash().to_string(),
         };
 
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
@@ -928,11 +900,15 @@ impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-        let items = redeemers
-            .into_iter()
-            .map(|x| self.build_redeemer_inner(&x, &prices))
-            .try_collect()
-            .map_err(|_: StatusCode| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut items = Vec::with_capacity(redeemers.len());
+        for redeemer in redeemers {
+            if let Some(item) = self
+                .build_redeemer_inner(&redeemer, &prices)
+                .map_err(|_: StatusCode| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                items.push(item);
+            }
+        }
 
         Ok(items)
     }
@@ -1031,36 +1007,24 @@ impl IntoModel<Vec<TxContentDelegationsInner>> for TxModelBuilder<'_> {
             .map(|(a, _)| (a + 1) as i32)
             .unwrap_or_default();
 
-        let items =
-            certs
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, cert)| match cert {
-                    MultiEraCert::AlonzoCompatible(cert) => {
-                        match &**cert {
-                            AlonzoCert::StakeDelegation(cred, pool) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            _ => None,
-                        }
-                    }
-                    MultiEraCert::Conway(cert) => {
-                        match &**cert {
-                            ConwayCert::StakeDelegation(cred, pool) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            ConwayCert::StakeRegDeleg(cred, pool, _) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            ConwayCert::StakeVoteRegDeleg(cred, pool, _, _) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                })
-                .try_collect()?;
+        let items = certs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| match cert.kind() {
+                Some(
+                    MultiEraCertKind::StakeDelegation(cred, pool)
+                    | MultiEraCertKind::StakeRegDeleg(cred, pool, _)
+                    | MultiEraCertKind::StakeVoteRegDeleg(cred, pool, _, _),
+                ) => Some(build_delegation_inner(
+                    index,
+                    cred,
+                    pool,
+                    network,
+                    active_epoch,
+                )),
+                _ => None,
+            })
+            .try_collect()?;
 
         Ok(items)
     }
@@ -1068,13 +1032,9 @@ impl IntoModel<Vec<TxContentDelegationsInner>> for TxModelBuilder<'_> {
 
 fn build_mir_inners(
     index: usize,
-    mir: &alonzo::Certificate,
+    mir: &alonzo::MoveInstantaneousReward,
     network: Network,
 ) -> Result<Vec<TxContentMirsInner>, StatusCode> {
-    let AlonzoCert::MoveInstantaneousRewardsCert(mir) = mir else {
-        return Ok(vec![]);
-    };
-
     let pot = match mir.source {
         alonzo::InstantaneousRewardSource::Reserves => Pot::Reserve,
         alonzo::InstantaneousRewardSource::Treasury => Pot::Treasury,
@@ -1114,8 +1074,16 @@ impl IntoModel<Vec<TxContentMirsInner>> for TxModelBuilder<'_> {
 
         let network = self.network.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let items = match_certs!(tx, "alonzo", MoveInstantaneousRewardsCert)
-            .map(|(index, cert)| build_mir_inners(index, cert, network))
+        let items = tx
+            .certs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| match cert.kind() {
+                Some(MultiEraCertKind::MoveInstantaneousRewards(mir)) => {
+                    Some(build_mir_inners(index, mir, network))
+                }
+                _ => None,
+            })
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .flatten()
@@ -1131,35 +1099,21 @@ impl IntoModel<Vec<TxContentPoolRetiresInner>> for TxModelBuilder<'_> {
     fn into_model(self) -> Result<Vec<TxContentPoolRetiresInner>, StatusCode> {
         let tx = self.tx()?;
 
-        let alonzo = match_certs!(tx, "alonzo", PoolRetirement)
-            .filter_map(|(index, cert)| {
-                let AlonzoCert::PoolRetirement(pool, epoch) = cert else {
-                    return None;
-                };
-
-                Some(TxContentPoolRetiresInner {
-                    pool_id: bech32_pool(pool.as_slice()).ok()?,
-                    cert_index: index as i32,
-                    retiring_epoch: *epoch as i32,
-                })
+        let items = tx
+            .certs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| match cert.kind() {
+                Some(MultiEraCertKind::PoolRetirement(pool, epoch)) => {
+                    Some(TxContentPoolRetiresInner {
+                        pool_id: bech32_pool(pool.as_slice()).ok()?,
+                        cert_index: index as i32,
+                        retiring_epoch: epoch as i32,
+                    })
+                }
+                _ => None,
             })
-            .collect::<Vec<_>>();
-
-        let conway = match_certs!(tx, "conway", PoolRetirement)
-            .filter_map(|(index, cert)| {
-                let ConwayCert::PoolRetirement(pool, epoch) = cert else {
-                    return None;
-                };
-
-                Some(TxContentPoolRetiresInner {
-                    pool_id: bech32_pool(pool.as_slice()).ok()?,
-                    cert_index: index as i32,
-                    retiring_epoch: *epoch as i32,
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let items = alonzo.into_iter().chain(conway).collect();
+            .collect();
 
         Ok(items)
     }
@@ -1183,86 +1137,6 @@ struct PoolUpdateModelBuilder {
 }
 
 impl PoolUpdateModelBuilder {
-    fn new_from_alonzo(
-        cert: AlonzoCert,
-        cert_index: usize,
-        network: Network,
-        current_epoch: i32,
-        is_registration: bool,
-    ) -> Option<Self> {
-        let AlonzoCert::PoolRegistration {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners,
-            relays,
-            pool_metadata,
-        } = cert
-        else {
-            return None;
-        };
-
-        Some(Self {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners,
-            relays,
-            pool_metadata,
-            cert_index,
-            network,
-            current_epoch,
-            offchain_pool_metadata: None,
-            is_registration,
-        })
-    }
-
-    fn new_from_conway(
-        cert: ConwayCert,
-        cert_index: usize,
-        network: Network,
-        current_epoch: i32,
-        is_registration: bool,
-    ) -> Option<Self> {
-        let ConwayCert::PoolRegistration {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners,
-            relays,
-            pool_metadata,
-        } = cert
-        else {
-            return None;
-        };
-
-        Some(Self {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners: pool_owners.to_vec(),
-            relays,
-            pool_metadata,
-            cert_index,
-            network,
-            current_epoch,
-            offchain_pool_metadata: None,
-            is_registration,
-        })
-    }
-
     fn new(
         cert: MultiEraCert,
         cert_index: usize,
@@ -1270,23 +1144,39 @@ impl PoolUpdateModelBuilder {
         current_epoch: i32,
         is_registration: bool,
     ) -> Option<Self> {
-        match cert {
-            MultiEraCert::AlonzoCompatible(cow) => Self::new_from_alonzo(
-                (**cow).clone(),
-                cert_index,
-                network,
-                current_epoch,
-                is_registration,
-            ),
-            MultiEraCert::Conway(cow) => Self::new_from_conway(
-                (**cow).clone(),
-                cert_index,
-                network,
-                current_epoch,
-                is_registration,
-            ),
-            _ => None,
-        }
+        // Dijkstra's optional `bls_key` has no field in Blockfrost's pool cert model.
+        let Some(MultiEraCertKind::PoolRegistration(MultiEraPoolRegistration {
+            operator,
+            vrf_keyhash,
+            pledge,
+            cost,
+            margin,
+            reward_account,
+            pool_owners,
+            relays,
+            pool_metadata,
+            ..
+        })) = cert.kind()
+        else {
+            return None;
+        };
+
+        Some(Self {
+            operator: *operator,
+            vrf_keyhash: *vrf_keyhash,
+            pledge,
+            cost,
+            margin: margin.clone(),
+            reward_account: reward_account.clone(),
+            pool_owners: pool_owners.to_vec(),
+            relays: relays.to_vec(),
+            pool_metadata: pool_metadata.cloned(),
+            cert_index,
+            network,
+            current_epoch,
+            offchain_pool_metadata: None,
+            is_registration,
+        })
     }
 
     fn with_offchain(&mut self, offchain_pool_metadata: Option<PoolOffchainMetadata>) {
@@ -1416,21 +1306,14 @@ impl StakeCertModelBuilder {
 /// in any era's shape, and whether it registers. These are the certificates
 /// `/txs/{hash}/stakes` lists and `stake_cert_count` counts.
 fn stake_cert(cert: &MultiEraCert) -> Option<(StakeCredential, bool)> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::StakeRegistration(cred) => Some((cred.clone(), true)),
-            AlonzoCert::StakeDeregistration(cred) => Some((cred.clone(), false)),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::StakeRegistration(cred) => Some((cred.clone(), true)),
-            ConwayCert::StakeDeregistration(cred) => Some((cred.clone(), false)),
-            ConwayCert::Reg(cred, _) => Some((cred.clone(), true)),
-            ConwayCert::StakeRegDeleg(cred, _, _) => Some((cred.clone(), true)),
-            ConwayCert::StakeVoteRegDeleg(cred, _, _, _) => Some((cred.clone(), true)),
-            ConwayCert::UnReg(cred, _) => Some((cred.clone(), false)),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::StakeRegistration(cred)
+        | MultiEraCertKind::Reg(cred, _)
+        | MultiEraCertKind::StakeRegDeleg(cred, _, _)
+        | MultiEraCertKind::StakeVoteRegDeleg(cred, _, _, _) => Some((cred.clone(), true)),
+        MultiEraCertKind::StakeDeregistration(cred) | MultiEraCertKind::UnReg(cred, _) => {
+            Some((cred.clone(), false))
+        }
         _ => None,
     }
 }
@@ -1766,5 +1649,196 @@ pub(crate) mod tx_cbor_tests {
 
         assert_eq!(cbor[0], 0x84);
         assert_eq!(cbor, tx.encode());
+    }
+
+    #[test]
+    fn tx_redeemer_purpose_maps_conway_and_omits_guarding() {
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Spend),
+            Some(Purpose::Spend)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Mint),
+            Some(Purpose::Mint)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Cert),
+            Some(Purpose::Cert)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Reward),
+            Some(Purpose::Reward)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Vote),
+            Some(Purpose::Vote)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Propose),
+            Some(Purpose::Propose)
+        );
+        assert_eq!(tx_redeemer_purpose(MultiEraRedeemerTag::Guarding), None);
+    }
+
+    #[test]
+    fn utxo_input_model_preserves_conway_reference_script_hash() {
+        use pallas::{
+            codec::utils::CborWrap,
+            ledger::primitives::{
+                alonzo::TransactionInput,
+                conway::{PostAlonzoTransactionOutput, ScriptRef, Value},
+                PlutusScript,
+            },
+        };
+
+        let script = PlutusScript::<2>(Bytes::from(vec![0x4d, 0x01, 0x00]));
+        let output_cbor = minicbor::to_vec(PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(ScriptRef::PlutusV2Script(script.clone()))),
+        })
+        .unwrap();
+        let output = MultiEraOutput::decode(Era::Conway, &output_cbor).unwrap();
+
+        let input_struct = TransactionInput {
+            transaction_id: Hash::from([0x11; 32]),
+            index: 0,
+        };
+        let input =
+            MultiEraInput::AlonzoCompatible(Box::new(std::borrow::Cow::Borrowed(&input_struct)));
+
+        let model: TxContentUtxoInputsInner = UtxoInputModelBuilder {
+            input,
+            as_output: Some(output),
+            is_reference: true,
+            is_collateral: false,
+        }
+        .into_model()
+        .unwrap();
+
+        assert_eq!(
+            model.reference_script_hash.as_deref(),
+            Some(script.compute_hash().to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn tx_redeemers_model_omits_dijkstra_guarding_redeemer() {
+        use dolos_cardano::model::PParamValue;
+        use pallas::{
+            codec::utils::{Int, KeepRaw, MaybeIndefArray, NonZeroInt},
+            ledger::primitives::{
+                alonzo::RationalNumber, dijkstra, BigInt, ExUnitPrices, ExUnits, PlutusData,
+            },
+        };
+        use std::collections::BTreeMap;
+
+        let script = Hash::from([0xCCu8; 28]);
+        let mint = BTreeMap::from_iter([(
+            script,
+            BTreeMap::from_iter([(
+                Bytes::from(b"TOK".to_vec()),
+                NonZeroInt::try_from(1).unwrap(),
+            )]),
+        )]);
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: Some(mint),
+            script_data_hash: None,
+            collateral: None,
+            guards: Some(dijkstra::Guards::Credentials(
+                dijkstra::NonEmptySet::from_vec(vec![StakeCredential::ScriptHash(script)]).unwrap(),
+            )),
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let redeemer_val = |mem, steps| dijkstra::RedeemersValue {
+            data: PlutusData::BigInt(BigInt::Int(Int::from(0))),
+            ex_units: ExUnits { mem, steps },
+        };
+        let redeemers = BTreeMap::from_iter([
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Mint,
+                    index: 0,
+                },
+                redeemer_val(100, 1000),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Guarding,
+                    index: 0,
+                },
+                redeemer_val(200, 2000),
+            ),
+        ]);
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(dijkstra::Redeemers(redeemers))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let body_cbor = minicbor::to_vec(&body).unwrap();
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .unwrap()
+            .to_owned();
+        let tx_cbor = minicbor::to_vec(dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        })
+        .unwrap();
+
+        let (_, block_cbor) =
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(100, 1, None, &[&tx_cbor]);
+
+        let mut pparams = PParamsSet::default();
+        pparams.set(PParamValue::ExecutionCosts(ExUnitPrices {
+            mem_price: RationalNumber {
+                numerator: 1,
+                denominator: 100,
+            },
+            step_price: RationalNumber {
+                numerator: 1,
+                denominator: 1000,
+            },
+        }));
+
+        let items: Vec<TxContentRedeemersInner> = TxModelBuilder::new(&block_cbor, 0)
+            .unwrap()
+            .with_pparams(pparams)
+            .into_model()
+            .unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].purpose, Purpose::Mint);
+        assert_eq!(items[0].script_hash, script.to_string());
     }
 }

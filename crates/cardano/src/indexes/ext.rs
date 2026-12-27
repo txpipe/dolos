@@ -4,15 +4,13 @@
 //! lookups to any `StateStore`, and `CardanoArchiveIndexExt`, which adds the
 //! history lookups to any `ArchiveStore`.
 
-use std::ops::Deref as _;
-
 use dolos_core::{keys, ArchiveError, ArchiveStore, BlockSlot, StateError, StateStore, UtxoSet};
 use pallas::ledger::{
     primitives::{
-        conway::{Anchor, Certificate as ConwayCert, DRep},
+        conway::{Anchor, DRep},
         Epoch, StakeCredential,
     },
-    traverse::{MultiEraBlock, MultiEraCert},
+    traverse::{MultiEraBlock, MultiEraCert, MultiEraCertKind},
 };
 
 use super::dimensions::{archive, utxo};
@@ -42,22 +40,30 @@ pub enum DRepCert {
 /// chain order.
 pub fn pool_certs_in(block: &MultiEraBlock, operator: &PoolHash) -> Vec<(CertPosition, PoolCert)> {
     let mut out = Vec::new();
+    let mut last_tx_index = None;
+    let mut cert_index = 0;
 
-    for (tx_index, tx) in block.txs().iter().enumerate() {
+    for (tx_index, tx) in pallas_extras::block_ledger_txs(block) {
+        if last_tx_index != Some(tx_index) {
+            last_tx_index = Some(tx_index);
+            cert_index = 0;
+        }
+
         if !tx.is_valid() {
             continue;
         }
 
-        for (cert_index, cert) in tx.certs().iter().enumerate() {
+        for cert in tx.certs() {
             let at = (block.slot(), tx_index, cert_index);
+            cert_index += 1;
 
-            if let Some(reg) = pallas_extras::cert_as_pool_registration(cert) {
+            if let Some(reg) = pallas_extras::cert_as_pool_registration(&cert) {
                 if reg.operator == *operator {
                     out.push((at, PoolCert::Registration));
                 }
             }
 
-            if let Some(retire) = pallas_extras::cert_as_pool_retirement(cert) {
+            if let Some(retire) = pallas_extras::cert_as_pool_retirement(&cert) {
                 if retire.operator == *operator {
                     out.push((at, PoolCert::Retirement(retire.epoch)));
                 }
@@ -72,19 +78,29 @@ pub fn pool_certs_in(block: &MultiEraBlock, operator: &PoolHash) -> Vec<(CertPos
 /// `drep` in the valid transactions of `block`, in chain order.
 pub fn drep_certs_in(block: &MultiEraBlock, drep: &DRep) -> Vec<(CertPosition, DRepCert)> {
     let mut out = Vec::new();
+    let mut last_tx_index = None;
+    let mut cert_index = 0;
 
-    for (tx_index, tx) in block.txs().iter().enumerate() {
+    for (tx_index, tx) in pallas_extras::block_ledger_txs(block) {
+        if last_tx_index != Some(tx_index) {
+            last_tx_index = Some(tx_index);
+            cert_index = 0;
+        }
+
         if !tx.is_valid() {
             continue;
         }
 
-        for (cert_index, cert) in tx.certs().iter().enumerate() {
-            let Some((subject, kind)) = drep_cert_of(cert) else {
+        for cert in tx.certs() {
+            let at = (block.slot(), tx_index, cert_index);
+            cert_index += 1;
+
+            let Some((subject, kind)) = drep_cert_of(&cert) else {
                 continue;
             };
 
             if subject == *drep {
-                out.push(((block.slot(), tx_index, cert_index), kind));
+                out.push((at, kind));
             }
         }
     }
@@ -92,22 +108,18 @@ pub fn drep_certs_in(block: &MultiEraBlock, drep: &DRep) -> Vec<(CertPosition, D
     out
 }
 
-/// Subject and kind of a Conway DRep lifecycle certificate.
+/// Subject and kind of a DRep lifecycle certificate.
 pub(crate) fn drep_cert_of(cert: &MultiEraCert) -> Option<(DRep, DRepCert)> {
-    let MultiEraCert::Conway(conway) = cert else {
-        return None;
-    };
-
-    match conway.deref().deref() {
-        ConwayCert::RegDRepCert(cred, _, anchor) => Some((
+    match cert.kind()? {
+        MultiEraCertKind::RegDRep(cred, _, anchor) => Some((
             pallas_extras::stake_cred_to_drep(cred),
-            DRepCert::Registration(anchor.clone()),
+            DRepCert::Registration(anchor.cloned()),
         )),
-        ConwayCert::UpdateDRepCert(cred, anchor) => Some((
+        MultiEraCertKind::UpdateDRep(cred, anchor) => Some((
             pallas_extras::stake_cred_to_drep(cred),
-            DRepCert::Update(anchor.clone()),
+            DRepCert::Update(anchor.cloned()),
         )),
-        ConwayCert::UnRegDRepCert(cred, _) => Some((
+        MultiEraCertKind::UnRegDRep(cred, _) => Some((
             pallas_extras::stake_cred_to_drep(cred),
             DRepCert::Deregistration,
         )),

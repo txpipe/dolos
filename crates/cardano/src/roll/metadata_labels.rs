@@ -5,14 +5,14 @@
 //! count. This table has one row for each transaction and label. It has no
 //! rows for phase-2-invalid transactions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dolos_core::{ChainError, TxoRef};
 use pallas::ledger::traverse::{MultiEraBlock, MultiEraTx};
 
 use super::{BlockVisitor, WorkDeltas};
 use crate::owned::OwnedMultiEraOutput;
-use crate::MetadataLabelTxInc;
+use crate::{pallas_extras, MetadataLabelTxInc};
 
 /// This visitor counts the valid transactions of a block for each metadata
 /// label. When the roll calls `flush`, the visitor makes one
@@ -20,6 +20,9 @@ use crate::MetadataLabelTxInc;
 #[derive(Default)]
 pub struct MetadataLabelVisitor {
     counts: BTreeMap<u64, u64>,
+    // Labels carried by the current top-level transaction and its
+    // sub-transactions, flushed into `counts` once the parent completes.
+    tx_labels: BTreeSet<u64>,
 }
 
 impl BlockVisitor for MetadataLabelVisitor {
@@ -34,13 +37,15 @@ impl BlockVisitor for MetadataLabelVisitor {
             return Ok(());
         }
 
-        // The metadata is a map. As a result, a transaction cannot contain a
-        // label more than one time.
         let metadata = tx.metadata();
 
         if let Some(metadata) = metadata.as_alonzo() {
-            for label in metadata.keys() {
-                *self.counts.entry(*label).or_default() += 1;
+            self.tx_labels.extend(metadata.keys().copied());
+        }
+
+        if !pallas_extras::is_sub_tx(tx) {
+            for label in std::mem::take(&mut self.tx_labels) {
+                *self.counts.entry(label).or_default() += 1;
             }
         }
 
@@ -48,6 +53,10 @@ impl BlockVisitor for MetadataLabelVisitor {
     }
 
     fn flush(&mut self, deltas: &mut WorkDeltas) -> Result<(), ChainError> {
+        for label in std::mem::take(&mut self.tx_labels) {
+            *self.counts.entry(label).or_default() += 1;
+        }
+
         for (label, count) in std::mem::take(&mut self.counts) {
             deltas.add_for_entity(MetadataLabelTxInc::new(label, count));
         }

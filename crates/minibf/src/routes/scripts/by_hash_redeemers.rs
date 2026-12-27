@@ -16,8 +16,8 @@ use futures_util::StreamExt;
 use pallas::{
     crypto::hash::Hash,
     ledger::{
-        primitives::{conway::RedeemerTag, Epoch, ExUnitPrices},
-        traverse::{ComputeHash, MultiEraBlock, MultiEraTx},
+        primitives::{Epoch, ExUnitPrices},
+        traverse::{ComputeHash, MultiEraBlock, MultiEraRedeemerTag, MultiEraTx},
     },
 };
 use reqwest::StatusCode;
@@ -154,14 +154,10 @@ where
         }
 
         // only txs with spend redeemers need input resolution
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-        )]
         let spending = with_redeemers.iter().copied().filter(|tx| {
             tx.redeemers()
                 .iter()
-                .any(|redeemer| matches!(redeemer.tag(), RedeemerTag::Spend))
+                .any(|redeemer| matches!(redeemer.multi_era_tag(), MultiEraRedeemerTag::Spend))
         });
 
         let mut resolver = deps.prepare(domain, spending).await?;
@@ -195,11 +191,10 @@ where
                     continue;
                 }
 
-                #[allow(
-                    deprecated,
-                    reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-                )]
-                let purpose = script_redeemer_purpose(redeemer.tag());
+                let Some(purpose) = script_redeemer_purpose(redeemer.multi_era_tag()) else {
+                    // Blockfrost has no purpose value for Dijkstra's Guarding tag; leave it out.
+                    continue;
+                };
 
                 let prices = prices_for_epoch(domain, &chain, epoch, &mut prices_by_epoch)?;
                 let units = redeemer.ex_units();

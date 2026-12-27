@@ -108,24 +108,22 @@ fn current_epoch<S: StateStore>(state: &S) -> Result<Epoch, StateError> {
 }
 
 /// Once a rollback has undone every delta, strip the lifetime rewards from
-/// each account row at the current epoch with no `mark` snapshot. The
-/// remainder already counts them.
+/// each restored pruned account row at the current epoch. The remainder
+/// already counts them.
 ///
-/// Rewards are paid only at EWRAP, and ESTART then rotates every row it keeps
-/// to the opening epoch, which gives the row a `mark`. A row at the current
-/// epoch without one was created since the boundary, by a block or by
-/// [`restore_for_undo`], and earned nothing. Any rewards the undos give it are
-/// from the life ESTART pruned:
-/// - the undo restored the pruned row, and set its value from before the
-///   boundary;
-/// - an earlier rollback restored and stripped the row, committed the state and
-///   died before the WAL was truncated. Catch-up replayed the logged deltas
-///   onto the stripped row, and their undos set its value from before the
-///   boundary again.
+/// A row that ESTART pruned was dead (`!is_registered()`, zero withdrawable
+/// balance so `rewards_sum == withdrawals_sum`) and did not deregister in the
+/// closing epoch; only UTxO deltas (`ControlledAmountInc`/`Dec`) can reach it
+/// during a rollback across the boundary, so the row `restore_for_undo`
+/// builds keeps `registered_at == None`, `deregistered_at == None`, no `mark`
+/// snapshot, and `rewards_sum == withdrawals_sum`.
 ///
-/// Every other row keeps what the undos leave, as on `main`. Of the stake
-/// value, a block's undo sets only the live one, so each row keeps the
-/// snapshots and epoch the store held:
+/// Checking those conditions also keeps accounts created in the current epoch
+/// that received Dijkstra direct deposits (which are registered, or carry a
+/// current-epoch `deregistered_at` once deregistered) untouched by a same-epoch
+/// rollback.
+///
+/// Every other row keeps what the undos leave:
 /// - A rotated row was in state through the boundary, so ESTART did not prune
 ///   it. That holds even when a crashed rollback's catch-up replayed it without
 ///   the boundary's payment and the undos give that payment back.
@@ -137,9 +135,9 @@ fn current_epoch<S: StateStore>(state: &S) -> Result<Epoch, StateError> {
 ///
 /// Both sums lose the same amount, so the balance the ledger reads stays.
 ///
-/// The epoch is read only once a row with no `mark` and with rewards is found.
-/// A fresh node's first rollback, to the origin, comes before genesis has
-/// written any state, and has nothing to strip.
+/// The epoch is read only once a candidate restored row is found. A fresh
+/// node's first rollback, to the origin, comes before genesis has written any
+/// state, and has nothing to strip.
 pub fn settle_undo<S: StateStore>(
     state: &S,
     entities: &mut EntityMap<CardanoEntity>,
@@ -157,7 +155,7 @@ fn strip_restored_lives(
             Some(CardanoEntity::AccountState(row)) => Some(row),
             _ => None,
         })
-        .filter(|row| row.stake.mark().is_none() && rewards(row) > 0)
+        .filter(|row| is_restored_pruned_life(row))
         .peekable();
 
     if unrotated.peek().is_none() {
@@ -180,6 +178,18 @@ fn strip_restored_lives(
     }
 
     Ok(())
+}
+
+fn is_restored_pruned_life(row: &AccountState) -> bool {
+    let Some(live) = row.stake.live() else {
+        return false;
+    };
+
+    row.stake.mark().is_none()
+        && row.registered_at.is_none()
+        && row.deregistered_at.is_none()
+        && live.rewards_sum > 0
+        && live.rewards_sum == live.withdrawals_sum
 }
 
 fn rewards(row: &AccountState) -> u64 {
@@ -337,6 +347,33 @@ mod tests {
         let expected = encoded(&entities);
 
         assert!(settle_undo(&state, &mut entities).is_err());
+        assert_eq!(encoded(&entities), expected);
+    }
+
+    /// An account created in the current epoch can receive Dijkstra direct
+    /// deposits before any epoch rotation. A same-epoch rollback must keep
+    /// those rewards, whether the account is still registered or deregistered
+    /// in the same epoch after withdrawing them.
+    #[test]
+    fn a_settle_keeps_unrotated_rows_with_direct_deposits() {
+        let mut registered = row(0x11, 7, (500_000, 0), Kind::Restored);
+        registered.registered_at = Some(100);
+
+        let mut registered_withdrawn = row(0x12, 7, (500_000, 500_000), Kind::Restored);
+        registered_withdrawn.registered_at = Some(100);
+
+        let mut deregistered = row(0x13, 0, (500_000, 500_000), Kind::Restored);
+        deregistered.deregistered_at = Some(120);
+
+        let mut entities = EntityMap::default();
+        for kept in [registered, registered_withdrawn, deregistered] {
+            entities.insert(key(&kept), Some(kept.into()));
+        }
+
+        let expected = encoded(&entities);
+
+        strip_restored_lives(|| Ok(EPOCH), &mut entities).unwrap();
+
         assert_eq!(encoded(&entities), expected);
     }
 }

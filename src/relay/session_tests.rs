@@ -198,3 +198,83 @@ async fn a_first_intersect_on_no_known_point_is_answered_not_found() {
     assert_eq!(found, None);
     assert_eq!(tip, to_point(&chain[1].0));
 }
+
+#[tokio::test]
+async fn a_dijkstra_block_header_relays_and_decodes_to_the_same_hash() {
+    use std::sync::Arc;
+
+    use pallas::ledger::traverse::{Era, MultiEraHeader};
+
+    let raw = Arc::new(
+        hex::decode(include_str!("../../crates/cardano/test_data/dijkstra6.block").trim()).unwrap(),
+    );
+    let block = MultiEraBlock::decode(&raw).unwrap();
+    assert_eq!(block.era(), Era::Dijkstra);
+    let expected_hash = block.header().hash();
+    let expected_slot = block.slot();
+    let expected_number = block.number();
+    let expected_cbor = block.header().cbor().to_vec();
+    let dijkstra_point = ChainPoint::Specific(expected_slot, expected_hash);
+
+    let domain = ToyDomain::new(None, None);
+    let (conway_point, conway_block) = make_conway_block(100);
+    let chain = vec![(conway_point.clone(), conway_block), (dijkstra_point, raw)];
+    write_wal(&domain, &chain);
+
+    let (mut client, _server) = connect(domain).await;
+
+    intersect(&mut client, &conway_point).await;
+    expect_rollback(&mut client, &conway_point).await;
+
+    match within(client.chainsync().request_next()).await.unwrap() {
+        NextResponse::RollForward(got, _) => {
+            assert_eq!(got.variant, 7);
+            assert_eq!(got.byron_prefix, None);
+            assert_eq!(got.cbor, expected_cbor);
+
+            let decoded =
+                MultiEraHeader::decode(got.variant, got.byron_prefix.map(|(t, _)| t), &got.cbor)
+                    .unwrap();
+            assert_eq!(decoded.era(), Era::Dijkstra);
+            assert_eq!(decoded.hash(), expected_hash);
+            assert_eq!(decoded.slot(), expected_slot);
+            assert_eq!(decoded.number(), expected_number);
+        }
+        NextResponse::RollBackward(point, _) => {
+            panic!("expected a roll forward, got a rollback to {point:?}")
+        }
+        NextResponse::Await => panic!("expected a roll forward, got an await"),
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_block_era_ends_the_session_without_panicking() {
+    use std::sync::Arc;
+
+    let domain = ToyDomain::new(None, None);
+    let (conway_point, conway_block) = make_conway_block(100);
+    let (unknown_point, unknown_raw) = make_conway_block(110);
+    let mut bad_bytes = unknown_raw.to_vec();
+    // `make_conway_block` wraps an empty Conway block with tag 6 (Babbage);
+    // either way, tag 9 is not a valid block wrapper era.
+    assert_eq!(bad_bytes[1], 6);
+    bad_bytes[1] = 9;
+    assert!(MultiEraBlock::decode(&bad_bytes).is_err());
+
+    let chain = vec![
+        (conway_point.clone(), conway_block),
+        (unknown_point, Arc::new(bad_bytes)),
+    ];
+    write_wal(&domain, &chain);
+
+    let (mut client, server) = connect(domain).await;
+
+    intersect(&mut client, &conway_point).await;
+    expect_rollback(&mut client, &conway_point).await;
+
+    let next = within(client.chainsync().request_next()).await;
+    assert!(next.is_err(), "expected session error, got {next:?}");
+
+    let server_result = within(server).await.unwrap();
+    assert!(server_result.is_ok(), "server returned {server_result:?}");
+}

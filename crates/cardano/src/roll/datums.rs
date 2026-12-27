@@ -65,10 +65,12 @@ impl BlockVisitor for DatumVisitor {
     ) -> Result<(), ChainError> {
         self.emit_decrements(deltas);
 
-        // Clear and collect witness datums for this transaction
+        // Clear and collect witness datums for this transaction. A Dijkstra
+        // sub-transaction can also reference witness datums carried by its
+        // enclosing top-level transaction.
         self.witness_datums.clear();
 
-        for datum in tx.plutus_data() {
+        for datum in tx.top_level_plutus_data().iter().chain(tx.plutus_data()) {
             let datum_hash = datum.original_hash();
             let datum_bytes = datum.raw_cbor().to_vec();
             self.witness_datums.insert(datum_hash, datum_bytes);

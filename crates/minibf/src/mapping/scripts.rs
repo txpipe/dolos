@@ -6,7 +6,10 @@ use blockfrost_openapi::models::script_redeemers_inner::Purpose as ScriptRedeeme
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
-use pallas::ledger::primitives::{conway::RedeemerTag, ExUnitPrices, ExUnits, PlutusData};
+use pallas::ledger::{
+    primitives::{ExUnitPrices, ExUnits, PlutusData},
+    traverse::MultiEraRedeemerTag,
+};
 use std::collections::HashMap;
 
 use super::IntoModel;
@@ -18,14 +21,18 @@ pub use dolos_cardano::pallas_extras::redeemer_script_hash;
 
 /// The Blockfrost purpose of a script redeemer. Same mapping as
 /// [`super::txs::tx_redeemer_purpose`], distinct generated enum.
-pub fn script_redeemer_purpose(tag: RedeemerTag) -> ScriptRedeemerPurpose {
+pub fn script_redeemer_purpose(tag: MultiEraRedeemerTag) -> Option<ScriptRedeemerPurpose> {
     match tag {
-        RedeemerTag::Spend => ScriptRedeemerPurpose::Spend,
-        RedeemerTag::Mint => ScriptRedeemerPurpose::Mint,
-        RedeemerTag::Cert => ScriptRedeemerPurpose::Cert,
-        RedeemerTag::Reward => ScriptRedeemerPurpose::Reward,
-        RedeemerTag::Vote => ScriptRedeemerPurpose::Vote,
-        RedeemerTag::Propose => ScriptRedeemerPurpose::Propose,
+        MultiEraRedeemerTag::Spend => Some(ScriptRedeemerPurpose::Spend),
+        MultiEraRedeemerTag::Mint => Some(ScriptRedeemerPurpose::Mint),
+        MultiEraRedeemerTag::Cert => Some(ScriptRedeemerPurpose::Cert),
+        MultiEraRedeemerTag::Reward => Some(ScriptRedeemerPurpose::Reward),
+        MultiEraRedeemerTag::Vote => Some(ScriptRedeemerPurpose::Vote),
+        MultiEraRedeemerTag::Propose => Some(ScriptRedeemerPurpose::Propose),
+        // Blockfrost has no purpose value for Dijkstra's Guarding tag; leave it out.
+        MultiEraRedeemerTag::Guarding => None,
+        // `MultiEraRedeemerTag` is `#[non_exhaustive]`; leave unknown future tags out.
+        _ => None,
     }
 }
 
@@ -253,5 +260,34 @@ mod tests {
         // past `u64` only a float holds it
         let past_u64 = json(PlutusInt::BigUInt(bytes(vec![1, 0, 0, 0, 0, 0, 0, 0, 0])));
         assert_eq!(past_u64, r#"{"int":1.8446744073709552e+19}"#);
+    }
+
+    #[test]
+    fn script_redeemer_purpose_maps_conway_and_omits_guarding() {
+        assert_eq!(
+            script_redeemer_purpose(MultiEraRedeemerTag::Spend),
+            Some(ScriptRedeemerPurpose::Spend)
+        );
+        assert_eq!(
+            script_redeemer_purpose(MultiEraRedeemerTag::Mint),
+            Some(ScriptRedeemerPurpose::Mint)
+        );
+        assert_eq!(
+            script_redeemer_purpose(MultiEraRedeemerTag::Cert),
+            Some(ScriptRedeemerPurpose::Cert)
+        );
+        assert_eq!(
+            script_redeemer_purpose(MultiEraRedeemerTag::Reward),
+            Some(ScriptRedeemerPurpose::Reward)
+        );
+        assert_eq!(
+            script_redeemer_purpose(MultiEraRedeemerTag::Vote),
+            Some(ScriptRedeemerPurpose::Vote)
+        );
+        assert_eq!(
+            script_redeemer_purpose(MultiEraRedeemerTag::Propose),
+            Some(ScriptRedeemerPurpose::Propose)
+        );
+        assert_eq!(script_redeemer_purpose(MultiEraRedeemerTag::Guarding), None);
     }
 }

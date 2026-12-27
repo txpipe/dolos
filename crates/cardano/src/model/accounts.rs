@@ -945,6 +945,47 @@ impl dolos_core::EntityDelta for WithdrawalInc {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectDeposit {
+    pub(crate) cred: StakeCredential,
+    pub(crate) amount: u64,
+
+    // undo
+    pub(crate) prev_stake_live: Option<Stake>,
+}
+
+impl DirectDeposit {
+    pub fn new(cred: StakeCredential, amount: u64) -> Self {
+        Self {
+            cred,
+            amount,
+            prev_stake_live: None,
+        }
+    }
+}
+
+impl dolos_core::EntityDelta for DirectDeposit {
+    type Entity = AccountState;
+
+    fn key(&self) -> NsKey {
+        NsKey::of::<AccountState>(&AccountKey::from(&self.cred))
+    }
+
+    fn apply(&mut self, entity: &mut Option<Self::Entity>) {
+        let entity = entity.as_mut().expect("existing account");
+
+        let stake = entity.stake.unwrap_live_mut();
+        self.prev_stake_live = Some(stake.clone());
+        stake.rewards_sum = add!(stake.rewards_sum, self.amount);
+    }
+
+    fn undo(&self, entity: &mut Option<Self::Entity>) {
+        let entity = entity.as_mut().expect("existing account");
+        let stake = entity.stake.unwrap_live_mut();
+        *stake = self.prev_stake_live.clone().expect("apply captured stake");
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolDelegatorRetire {
     pub(crate) delegator: AccountKey,
     pub(crate) epoch: Epoch,
@@ -1355,6 +1396,7 @@ pub(super) mod prop_tests {
                 any_proposal_deposit_refund(),
             )),
             replay_case((any_account_state().prop_map(Some), any_assign_rewards())),
+            replay_case((any_account_state().prop_map(Some), any_direct_deposit())),
             replay_case((any_account_state(), any_account_transition()).prop_map(
                 |(entity, mut delta)| {
                     delta.next_epoch =
@@ -1452,6 +1494,15 @@ pub(super) mod prop_tests {
             amount in root::any_lovelace(),
         ) -> WithdrawalInc {
             WithdrawalInc::new(cred, amount)
+        }
+    }
+
+    prop_compose! {
+        fn any_direct_deposit()(
+            cred in root::any_stake_credential(),
+            amount in root::any_lovelace(),
+        ) -> DirectDeposit {
+            DirectDeposit::new(cred, amount)
         }
     }
 
@@ -1576,6 +1627,14 @@ pub(super) mod prop_tests {
         fn withdrawal_inc_roundtrip(
             entity in any_account_state(),
             delta in any_withdrawal_inc(),
+        ) {
+            assert_delta_roundtrip(Some(entity), delta);
+        }
+
+        #[test]
+        fn direct_deposit_roundtrip(
+            entity in any_account_state(),
+            delta in any_direct_deposit(),
         ) {
             assert_delta_roundtrip(Some(entity), delta);
         }
@@ -1706,6 +1765,14 @@ pub(super) mod prop_tests {
         fn withdrawal_inc_serde_roundtrip(
             entity in any_account_state(),
             delta in any_withdrawal_inc(),
+        ) {
+            assert_delta_serde_roundtrip(Some(entity), delta);
+        }
+
+        #[test]
+        fn direct_deposit_serde_roundtrip(
+            entity in any_account_state(),
+            delta in any_direct_deposit(),
         ) {
             assert_delta_serde_roundtrip(Some(entity), delta);
         }

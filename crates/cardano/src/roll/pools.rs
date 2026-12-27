@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::ops::Deref;
 
 use dolos_core::{
     keys, ArchiveStore, BlockSlot, ChainError, Entity as _, Genesis, KeyRange, StateStore, TxOrder,
@@ -20,13 +19,15 @@ use crate::{
 
 /// The pools a block registers, from its valid transactions.
 pub fn block_pool_registrations(block: &MultiEraBlock) -> Vec<PoolHash> {
-    block
-        .txs()
-        .iter()
-        .filter(|tx| tx.is_valid())
-        .flat_map(|tx| tx.certs())
-        .filter_map(|cert| pallas_extras::cert_as_pool_registration(&cert))
-        .map(|cert| cert.operator)
+    pallas_extras::block_ledger_txs(block)
+        .filter(|(_, tx)| tx.is_valid())
+        .flat_map(|(_, tx)| {
+            tx.certs()
+                .into_iter()
+                .filter_map(|cert| pallas_extras::cert_as_pool_registration(&cert))
+                .map(|cert| cert.operator)
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -246,27 +247,9 @@ impl BlockVisitor for PoolStateVisitor {
             }
         }
 
-        match cert {
-            MultiEraCert::AlonzoCompatible(cow) => {
-                if let pallas::ledger::primitives::alonzo::Certificate::PoolRetirement(
-                    operator,
-                    epoch,
-                ) = cow.deref().deref()
-                {
-                    deltas.add_for_entity(PoolDeRegistration::new(*operator, *epoch));
-                }
-            }
-            MultiEraCert::Conway(cow) => {
-                if let pallas::ledger::primitives::conway::Certificate::PoolRetirement(
-                    operator,
-                    epoch,
-                ) = cow.deref().deref()
-                {
-                    deltas.add_for_entity(PoolDeRegistration::new(*operator, *epoch));
-                }
-            }
-            _ => {}
-        };
+        if let Some(cert) = pallas_extras::cert_as_pool_retirement(cert) {
+            deltas.add_for_entity(PoolDeRegistration::new(cert.operator, cert.epoch));
+        }
 
         Ok(())
     }

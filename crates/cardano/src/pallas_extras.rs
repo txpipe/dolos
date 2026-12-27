@@ -1,8 +1,4 @@
-use std::borrow::Cow;
-use std::ops::Deref as _;
-
-use dolos_core::BlockSlot;
-use pallas::codec::{minicbor, utils::Nullable};
+use dolos_core::{BlockSlot, TxOrder};
 use pallas::crypto::hash::{Hash, Hasher};
 use pallas::ledger::addresses::{
     Address, Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart, StakeAddress,
@@ -10,16 +6,14 @@ use pallas::ledger::addresses::{
 };
 use pallas::ledger::primitives::alonzo::MoveInstantaneousReward;
 use pallas::ledger::primitives::conway::{
-    CostModels, DRep, DRepVotingThresholds, GovAction, PoolVotingThresholds, RedeemerTag,
-    ScriptRef, Voter,
+    CostModels, DRep, DRepVotingThresholds, PoolVotingThresholds, Voter,
 };
-use pallas::ledger::primitives::{
-    alonzo::Certificate as AlonzoCert, conway::Certificate as ConwayCert, PoolMetadata,
-    RationalNumber, Relay, StakeCredential,
-};
+use pallas::ledger::primitives::dijkstra;
 use pallas::ledger::primitives::{Epoch, ExUnitPrices, ExUnits, Nonce, NonceVariant};
+use pallas::ledger::primitives::{PoolMetadata, RationalNumber, Relay, StakeCredential};
 use pallas::ledger::traverse::{
-    ComputeHash, MultiEraCert, MultiEraInput, MultiEraRedeemer, MultiEraTx, OriginalHash,
+    MultiEraBlock, MultiEraCert, MultiEraCertKind, MultiEraGovActionKind, MultiEraInput,
+    MultiEraRedeemer, MultiEraRedeemerTag, MultiEraTx,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,56 +33,23 @@ pub struct MultiEraPoolRegistration {
     pub pool_metadata: Option<PoolMetadata>,
 }
 
+/// Extract pool registration parameters across eras.
+///
+/// Dijkstra pool registrations may carry a `bls_key`, which is not stored in
+/// Dolos's pool state and is omitted here.
 pub fn cert_as_pool_registration(cert: &MultiEraCert) -> Option<MultiEraPoolRegistration> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::PoolRegistration {
-                operator,
-                vrf_keyhash,
-                pledge,
-                cost,
-                margin,
-                reward_account,
-                pool_owners,
-                relays,
-                pool_metadata,
-            } => Some(MultiEraPoolRegistration {
-                operator: *operator,
-                vrf_keyhash: *vrf_keyhash,
-                pledge: *pledge,
-                cost: *cost,
-                margin: margin.clone(),
-                reward_account: reward_account.to_vec(),
-                pool_owners: pool_owners.clone(),
-                relays: relays.clone(),
-                pool_metadata: pool_metadata.clone(),
-            }),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::PoolRegistration {
-                operator,
-                vrf_keyhash,
-                pledge,
-                cost,
-                margin,
-                reward_account,
-                pool_owners,
-                relays,
-                pool_metadata,
-            } => Some(MultiEraPoolRegistration {
-                operator: *operator,
-                vrf_keyhash: *vrf_keyhash,
-                pledge: *pledge,
-                cost: *cost,
-                margin: margin.clone(),
-                reward_account: reward_account.to_vec(),
-                pool_owners: Vec::from_iter(pool_owners.iter().cloned()),
-                relays: relays.clone(),
-                pool_metadata: pool_metadata.clone(),
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::PoolRegistration(reg) => Some(MultiEraPoolRegistration {
+            operator: *reg.operator,
+            vrf_keyhash: *reg.vrf_keyhash,
+            pledge: reg.pledge,
+            cost: reg.cost,
+            margin: reg.margin.clone(),
+            reward_account: reg.reward_account.to_vec(),
+            pool_owners: reg.pool_owners.to_vec(),
+            relays: reg.relays.to_vec(),
+            pool_metadata: reg.pool_metadata.cloned(),
+        }),
         _ => None,
     }
 }
@@ -100,21 +61,11 @@ pub struct MultiEraPoolRetirement {
 }
 
 pub fn cert_as_pool_retirement(cert: &MultiEraCert) -> Option<MultiEraPoolRetirement> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::PoolRetirement(operator, epoch) => Some(MultiEraPoolRetirement {
-                operator: *operator,
-                epoch: *epoch,
-            }),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::PoolRetirement(operator, epoch) => Some(MultiEraPoolRetirement {
-                operator: *operator,
-                epoch: *epoch,
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::PoolRetirement(operator, epoch) => Some(MultiEraPoolRetirement {
+            operator: *operator,
+            epoch,
+        }),
         _ => None,
     }
 }
@@ -125,26 +76,14 @@ pub struct MultiEraVoteDelegation {
 }
 
 pub fn cert_as_vote_delegation(cert: &MultiEraCert) -> Option<MultiEraVoteDelegation> {
-    match cert {
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::VoteDeleg(delegator, drep) => Some(MultiEraVoteDelegation {
-                delegator: delegator.clone(),
-                drep: drep.clone(),
-            }),
-            ConwayCert::VoteRegDeleg(delegator, drep, _) => Some(MultiEraVoteDelegation {
-                delegator: delegator.clone(),
-                drep: drep.clone(),
-            }),
-            ConwayCert::StakeVoteRegDeleg(delegator, _, drep, _) => Some(MultiEraVoteDelegation {
-                delegator: delegator.clone(),
-                drep: drep.clone(),
-            }),
-            ConwayCert::StakeVoteDeleg(delegator, _, drep) => Some(MultiEraVoteDelegation {
-                delegator: delegator.clone(),
-                drep: drep.clone(),
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::VoteDeleg(delegator, drep)
+        | MultiEraCertKind::VoteRegDeleg(delegator, drep, _)
+        | MultiEraCertKind::StakeVoteRegDeleg(delegator, _, drep, _)
+        | MultiEraCertKind::StakeVoteDeleg(delegator, _, drep) => Some(MultiEraVoteDelegation {
+            delegator: delegator.clone(),
+            drep: drep.clone(),
+        }),
         _ => None,
     }
 }
@@ -155,14 +94,11 @@ pub struct MultiEraDRepRegistration {
 }
 
 pub fn cert_as_drep_registration(cert: &MultiEraCert) -> Option<MultiEraDRepRegistration> {
-    match cert {
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::RegDRepCert(cred, deposit, _) => Some(MultiEraDRepRegistration {
-                cred: cred.clone(),
-                deposit: *deposit,
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::RegDRep(cred, deposit, _) => Some(MultiEraDRepRegistration {
+            cred: cred.clone(),
+            deposit,
+        }),
         _ => None,
     }
 }
@@ -170,25 +106,19 @@ pub fn cert_as_drep_registration(cert: &MultiEraCert) -> Option<MultiEraDRepRegi
 pub type MultiEraDRepUnRegistration = MultiEraDRepRegistration;
 
 pub fn cert_as_drep_unregistration(cert: &MultiEraCert) -> Option<MultiEraDRepUnRegistration> {
-    match cert {
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::UnRegDRepCert(cred, deposit) => Some(MultiEraDRepRegistration {
-                cred: cred.clone(),
-                deposit: *deposit,
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::UnRegDRep(cred, deposit) => Some(MultiEraDRepRegistration {
+            cred: cred.clone(),
+            deposit,
+        }),
         _ => None,
     }
 }
 
 /// Returns the credential of a DRep update certificate.
 pub fn cert_as_drep_update(cert: &MultiEraCert) -> Option<StakeCredential> {
-    match cert {
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::UpdateDRepCert(cred, _) => Some(cred.clone()),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::UpdateDRep(cred, _) => Some(cred.clone()),
         _ => None,
     }
 }
@@ -199,14 +129,11 @@ pub struct MultiEraCommitteeAuth {
 }
 
 pub fn cert_as_committee_auth(cert: &MultiEraCert) -> Option<MultiEraCommitteeAuth> {
-    match cert {
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::AuthCommitteeHot(cold, hot) => Some(MultiEraCommitteeAuth {
-                cold: cold.clone(),
-                hot: hot.clone(),
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::AuthCommitteeHot(cold, hot) => Some(MultiEraCommitteeAuth {
+            cold: cold.clone(),
+            hot: hot.clone(),
+        }),
         _ => None,
     }
 }
@@ -217,14 +144,11 @@ pub struct MultiEraCommitteeResign {
 }
 
 pub fn cert_as_committee_resign(cert: &MultiEraCert) -> Option<MultiEraCommitteeResign> {
-    match cert {
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::ResignCommitteeCold(cold, anchor) => Some(MultiEraCommitteeResign {
-                cold: cold.clone(),
-                anchor: anchor.clone(),
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::ResignCommitteeCold(cold, anchor) => Some(MultiEraCommitteeResign {
+            cold: cold.clone(),
+            anchor: anchor.cloned(),
+        }),
         _ => None,
     }
 }
@@ -236,76 +160,41 @@ pub struct MultiEraStakeDelegation {
 }
 
 pub fn cert_as_stake_delegation(cert: &MultiEraCert) -> Option<MultiEraStakeDelegation> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::StakeDelegation(delegator, pool) => Some(MultiEraStakeDelegation {
-                delegator: delegator.clone(),
-                pool: *pool,
-            }),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::StakeDelegation(delegator, pool) => Some(MultiEraStakeDelegation {
-                delegator: delegator.clone(),
-                pool: *pool,
-            }),
-            ConwayCert::StakeRegDeleg(delegator, pool, _) => Some(MultiEraStakeDelegation {
-                delegator: delegator.clone(),
-                pool: *pool,
-            }),
-            ConwayCert::StakeVoteRegDeleg(delegator, pool, _, _) => Some(MultiEraStakeDelegation {
-                delegator: delegator.clone(),
-                pool: *pool,
-            }),
-            ConwayCert::StakeVoteDeleg(delegator, pool, _) => Some(MultiEraStakeDelegation {
-                delegator: delegator.clone(),
-                pool: *pool,
-            }),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::StakeDelegation(delegator, pool)
+        | MultiEraCertKind::StakeRegDeleg(delegator, pool, _)
+        | MultiEraCertKind::StakeVoteRegDeleg(delegator, pool, _, _)
+        | MultiEraCertKind::StakeVoteDeleg(delegator, pool, _) => Some(MultiEraStakeDelegation {
+            delegator: delegator.clone(),
+            pool: *pool,
+        }),
         _ => None,
     }
 }
 
 pub fn cert_as_stake_registration(cert: &MultiEraCert) -> Option<StakeCredential> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::StakeRegistration(credential) => Some(credential.clone()),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::StakeRegistration(credential) => Some(credential.clone()),
-            ConwayCert::Reg(cred, _) => Some(cred.clone()),
-            ConwayCert::StakeRegDeleg(cred, _, _) => Some(cred.clone()),
-            ConwayCert::VoteRegDeleg(cred, _, _) => Some(cred.clone()),
-            ConwayCert::StakeVoteRegDeleg(cred, _, _, _) => Some(cred.clone()),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::StakeRegistration(cred)
+        | MultiEraCertKind::Reg(cred, _)
+        | MultiEraCertKind::StakeRegDeleg(cred, _, _)
+        | MultiEraCertKind::VoteRegDeleg(cred, _, _)
+        | MultiEraCertKind::StakeVoteRegDeleg(cred, _, _, _) => Some(cred.clone()),
         _ => None,
     }
 }
 
 pub fn cert_as_stake_deregistration(cert: &MultiEraCert) -> Option<StakeCredential> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::StakeDeregistration(credential) => Some(credential.clone()),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::StakeDeregistration(credential) => Some(credential.clone()),
-            ConwayCert::UnReg(cred, _) => Some(cred.clone()),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::StakeDeregistration(cred) | MultiEraCertKind::UnReg(cred, _) => {
+            Some(cred.clone())
+        }
         _ => None,
     }
 }
 
 pub fn cert_as_mir_certificate(cert: &MultiEraCert) -> Option<MoveInstantaneousReward> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::MoveInstantaneousRewardsCert(mir) => Some(mir.clone()),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::MoveInstantaneousRewards(mir) => Some(mir.clone()),
         _ => None,
     }
 }
@@ -378,31 +267,26 @@ pub fn address_as_stake_cred(address: &Address) -> Option<(StakeCredential, IsPo
 /// the certificate. A cert-purpose redeemer points at that script. Pool
 /// certificates carry only key hashes.
 pub fn cert_script_hash(cert: &MultiEraCert) -> Option<Hash<28>> {
-    let credential = match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::StakeRegistration(cred)
-            | AlonzoCert::StakeDeregistration(cred)
-            | AlonzoCert::StakeDelegation(cred, _) => Some(cred),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::StakeRegistration(cred)
-            | ConwayCert::StakeDeregistration(cred)
-            | ConwayCert::StakeDelegation(cred, _)
-            | ConwayCert::Reg(cred, _)
-            | ConwayCert::UnReg(cred, _)
-            | ConwayCert::VoteDeleg(cred, _)
-            | ConwayCert::StakeVoteDeleg(cred, _, _)
-            | ConwayCert::StakeRegDeleg(cred, _, _)
-            | ConwayCert::VoteRegDeleg(cred, _, _)
-            | ConwayCert::StakeVoteRegDeleg(cred, _, _, _)
-            | ConwayCert::AuthCommitteeHot(cred, _)
-            | ConwayCert::ResignCommitteeCold(cred, _)
-            | ConwayCert::RegDRepCert(cred, _, _)
-            | ConwayCert::UnRegDRepCert(cred, _)
-            | ConwayCert::UpdateDRepCert(cred, _) => Some(cred),
-            _ => None,
-        },
+    let credential = match cert.kind()? {
+        MultiEraCertKind::StakeRegistration(cred)
+        | MultiEraCertKind::StakeDeregistration(cred)
+        | MultiEraCertKind::StakeDelegation(cred, _)
+        | MultiEraCertKind::Reg(cred, _)
+        | MultiEraCertKind::UnReg(cred, _)
+        | MultiEraCertKind::VoteDeleg(cred, _)
+        | MultiEraCertKind::StakeVoteDeleg(cred, _, _)
+        | MultiEraCertKind::StakeRegDeleg(cred, _, _)
+        | MultiEraCertKind::VoteRegDeleg(cred, _, _)
+        | MultiEraCertKind::StakeVoteRegDeleg(cred, _, _, _)
+        | MultiEraCertKind::AuthCommitteeHot(cred, _)
+        | MultiEraCertKind::ResignCommitteeCold(cred, _)
+        | MultiEraCertKind::RegDRep(cred, _, _)
+        | MultiEraCertKind::UnRegDRep(cred, _)
+        | MultiEraCertKind::UpdateDRep(cred, _) => Some(cred),
+        MultiEraCertKind::PoolRegistration(_)
+        | MultiEraCertKind::PoolRetirement(_, _)
+        | MultiEraCertKind::GenesisKeyDelegation(_, _, _)
+        | MultiEraCertKind::MoveInstantaneousRewards(_) => None,
         _ => None,
     }?;
 
@@ -421,8 +305,7 @@ pub fn cert_script_hash(cert: &MultiEraCert) -> Option<Hash<28>> {
 /// decoded `BTreeMap` already iterates like the ledger. Do not sort by the
 /// cbor encoding: its tag order puts key credentials first.
 fn vote_script_hash(tx: &MultiEraTx<'_>, index: usize) -> Option<Hash<28>> {
-    let body = &tx.as_conway()?.transaction_body;
-    let procedures = body.voting_procedures.as_ref()?;
+    let procedures = tx.voting_procedures()?;
 
     match procedures.keys().nth(index)? {
         Voter::ConstitutionalCommitteeScript(hash) | Voter::DRepScript(hash) => Some(*hash),
@@ -433,14 +316,28 @@ fn vote_script_hash(tx: &MultiEraTx<'_>, index: usize) -> Option<Hash<28>> {
 /// The guardrails script of the proposal at the given redeemer index, if the
 /// proposed action names one.
 fn propose_script_hash(tx: &MultiEraTx<'_>, index: usize) -> Option<Hash<28>> {
-    let body = &tx.as_conway()?.transaction_body;
-    let proposals = body.proposal_procedures.as_ref()?;
+    let proposals = tx.gov_proposals();
     let proposal = proposals.get(index)?;
 
-    match &proposal.gov_action {
-        GovAction::ParameterChange(_, _, policy) => *policy,
-        GovAction::TreasuryWithdrawals(_, policy) => *policy,
+    match proposal.gov_action().kind() {
+        MultiEraGovActionKind::ParameterChange(_, _, policy) => policy.copied(),
+        MultiEraGovActionKind::TreasuryWithdrawals(_, policy) => policy.copied(),
         _ => None,
+    }
+}
+
+/// The script guard at the given redeemer index, if the transaction's Dijkstra
+/// guards list a script credential at that position.
+///
+/// The ledger stores guards as an `OSet` in body order and indexes guarding
+/// redeemers into that sequence, returning nothing for key credentials.
+fn guarding_script_hash(tx: &MultiEraTx<'_>, index: usize) -> Option<Hash<28>> {
+    match tx.required_signers().as_dijkstra()? {
+        dijkstra::Guards::Credentials(creds) => match creds.get(index)? {
+            StakeCredential::ScriptHash(hash) => Some(*hash),
+            StakeCredential::AddrKeyhash(_) => None,
+        },
+        dijkstra::Guards::AddrKeyhashes(_) => None,
     }
 }
 
@@ -460,14 +357,9 @@ where
     F: FnMut(&MultiEraInput<'_>) -> Result<Option<Address>, E>,
 {
     let index = redeemer.index() as usize;
-    #[allow(
-        deprecated,
-        reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-    )]
-    let tag = redeemer.tag();
 
-    match tag {
-        RedeemerTag::Spend => {
+    match redeemer.multi_era_tag() {
+        MultiEraRedeemerTag::Spend => {
             let inputs = tx.inputs_sorted_set();
             let Some(input) = inputs.get(index) else {
                 return Ok(None);
@@ -485,12 +377,12 @@ where
                 _ => Ok(None),
             }
         }
-        RedeemerTag::Mint => {
+        MultiEraRedeemerTag::Mint => {
             let mints = tx.mints_sorted_set();
             Ok(mints.get(index).map(|x| x.policy()).cloned())
         }
-        RedeemerTag::Cert => Ok(tx.certs().get(index).and_then(cert_script_hash)),
-        RedeemerTag::Reward => {
+        MultiEraRedeemerTag::Cert => Ok(tx.certs().get(index).and_then(cert_script_hash)),
+        MultiEraRedeemerTag::Reward => {
             let withdrawals = tx.withdrawals_sorted_set();
             let Some((account, _)) = withdrawals.get(index) else {
                 return Ok(None);
@@ -504,8 +396,11 @@ where
                 _ => Ok(None),
             }
         }
-        RedeemerTag::Vote => Ok(vote_script_hash(tx, index)),
-        RedeemerTag::Propose => Ok(propose_script_hash(tx, index)),
+        MultiEraRedeemerTag::Vote => Ok(vote_script_hash(tx, index)),
+        MultiEraRedeemerTag::Propose => Ok(propose_script_hash(tx, index)),
+        MultiEraRedeemerTag::Guarding => Ok(guarding_script_hash(tx, index)),
+        // Future redeemer tags from a newer Pallas release are gated at block entry.
+        _ => Ok(None),
     }
 }
 
@@ -603,131 +498,6 @@ pub fn default_cost_models() -> CostModels {
     }
 }
 
-/// Compute the on-chain script hash of a reference script.
-///
-/// Each language hashes its own tagged serialization, so the match must stay
-/// per-variant instead of hashing the raw bytes once.
-pub fn script_ref_hash(script_ref: &ScriptRef) -> Hash<28> {
-    match script_ref {
-        ScriptRef::NativeScript(x) => x.original_hash(),
-        ScriptRef::PlutusV1Script(x) => x.compute_hash(),
-        ScriptRef::PlutusV2Script(x) => x.compute_hash(),
-        ScriptRef::PlutusV3Script(x) => x.compute_hash(),
-    }
-}
-
-/// The auxiliary data of `tx` as written, if it carries any.
-fn aux_data_cbor<'a>(tx: &'a MultiEraTx<'_>) -> Option<&'a [u8]> {
-    let aux = if let Some(x) = tx.as_conway() {
-        &x.auxiliary_data
-    } else if let Some(x) = tx.as_babbage() {
-        &x.auxiliary_data
-    } else if let Some(x) = tx.as_alonzo() {
-        &x.auxiliary_data
-    } else {
-        return None;
-    };
-
-    match aux {
-        Nullable::Some(x) => Some(x.raw_cbor()),
-        _ => None,
-    }
-}
-
-/// Each item of the CBOR array `decoder` stands at, as written in `raw`.
-fn array_items<'a>(
-    decoder: &mut minicbor::Decoder<'a>,
-    raw: &'a [u8],
-) -> Result<Vec<&'a [u8]>, minicbor::decode::Error> {
-    let len = decoder.array()?;
-    let mut items = Vec::new();
-
-    let mut next = |decoder: &mut minicbor::Decoder<'a>| {
-        let start = decoder.position();
-        decoder.skip()?;
-        items.push(&raw[start..decoder.position()]);
-        Ok::<_, minicbor::decode::Error>(())
-    };
-
-    match len {
-        Some(len) => {
-            for _ in 0..len {
-                next(decoder)?;
-            }
-        }
-        None => {
-            while decoder.datatype()? != minicbor::data::Type::Break {
-                next(decoder)?;
-            }
-
-            decoder.set_position(decoder.position() + 1);
-        }
-    }
-
-    Ok(items)
-}
-
-/// The native scripts of a raw auxiliary data, each as written: none in the
-/// Shelley map, the second item of the Allegra array, and key 1 of the
-/// tagged Alonzo map.
-fn native_scripts_as_written(raw: &[u8]) -> Result<Vec<&[u8]>, minicbor::decode::Error> {
-    use minicbor::data::Type;
-
-    let mut decoder = minicbor::Decoder::new(raw);
-
-    match decoder.datatype()? {
-        Type::Array | Type::ArrayIndef => {
-            decoder.array()?;
-            decoder.skip()?;
-            array_items(&mut decoder, raw)
-        }
-        Type::Tag => {
-            decoder.tag()?;
-            let len = decoder.map()?;
-            let mut read = 0;
-
-            loop {
-                match len {
-                    Some(len) if read == len => return Ok(vec![]),
-                    None if decoder.datatype()? == Type::Break => return Ok(vec![]),
-                    _ => read += 1,
-                }
-
-                if decoder.u64()? == 1 {
-                    return array_items(&mut decoder, raw);
-                }
-
-                decoder.skip()?;
-            }
-        }
-        _ => Ok(vec![]),
-    }
-}
-
-/// The native scripts `tx` carries in its auxiliary data, each as written.
-///
-/// A native script hashes over its bytes as written, and pallas decodes the
-/// auxiliary ones without keeping theirs, so they are read off the auxiliary
-/// data's own bytes. Those are what pallas decoded, so reading them does not
-/// fail; were it to, the re-encoded scripts stand in.
-pub fn aux_native_scripts<'a>(tx: &'a MultiEraTx<'_>) -> Vec<Cow<'a, [u8]>> {
-    let written = aux_data_cbor(tx).map(native_scripts_as_written);
-
-    match written {
-        None => vec![],
-        Some(Ok(scripts)) => scripts.into_iter().map(Cow::Borrowed).collect(),
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates aux_native_scripts; moving to multi_era_aux_native_scripts is a separate change"
-        )]
-        Some(Err(_)) => tx
-            .aux_native_scripts()
-            .iter()
-            .map(|x| Cow::Owned(minicbor::to_vec(x).expect("encoding a native script cannot fail")))
-            .collect(),
-    }
-}
-
 /// The hash of a native script given as written.
 pub fn native_script_hash(cbor: &[u8]) -> Hash<28> {
     Hasher::<224>::hash_tagged(cbor, 0)
@@ -815,14 +585,83 @@ pub fn cred_matches_hash(cred: &StakeCredential, hash: &str) -> bool {
     }
 }
 
-pub fn tx_treasury_donation(tx: &MultiEraTx) -> Option<Lovelace> {
-    match tx {
-        MultiEraTx::Conway(x) => x.transaction_body.donation.map(|x| x.into()),
-        MultiEraTx::AlonzoCompatible(..) => None,
-        MultiEraTx::Babbage(..) => None,
-        MultiEraTx::Byron(..) => None,
-        _ => panic!("unexpected tx era"),
+/// Whether `tx` is a Dijkstra sub-transaction rather than a top-level
+/// transaction.
+pub fn is_sub_tx(tx: &MultiEraTx<'_>) -> bool {
+    tx.as_dijkstra_sub().is_some()
+}
+
+enum BlockLedgerTxs<'a> {
+    Plain(std::iter::Enumerate<std::vec::IntoIter<MultiEraTx<'a>>>),
+    Expanded(std::vec::IntoIter<(TxOrder, MultiEraTx<'a>)>),
+}
+
+impl<'a> Iterator for BlockLedgerTxs<'a> {
+    type Item = (TxOrder, MultiEraTx<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Plain(iter) => iter.next(),
+            Self::Expanded(iter) => iter.next(),
+        }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Plain(iter) => iter.size_hint(),
+            Self::Expanded(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for BlockLedgerTxs<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Plain(iter) => iter.next_back(),
+            Self::Expanded(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for BlockLedgerTxs<'_> {}
+
+/// Every ledger transaction a block applies, in execution order: for each
+/// top-level transaction, its sub-transactions in body order followed by the
+/// top-level transaction itself, each paired with the top-level transaction's
+/// index in the block.
+///
+/// Eras before Dijkstra carry no sub-transactions, so they yield
+/// `block.txs()` unchanged with each transaction's index.
+pub fn block_ledger_txs<'a>(
+    block: &'a MultiEraBlock<'_>,
+) -> impl DoubleEndedIterator<Item = (TxOrder, MultiEraTx<'a>)> + ExactSizeIterator {
+    let txs = block.txs();
+
+    if !matches!(block, MultiEraBlock::Dijkstra(_)) {
+        return BlockLedgerTxs::Plain(txs.into_iter().enumerate());
+    }
+
+    let mut out = Vec::with_capacity(txs.len());
+
+    for (order, tx) in txs.into_iter().enumerate() {
+        let has_subs = tx
+            .as_dijkstra()
+            .is_some_and(|d| d.transaction_body.sub_transactions.is_some());
+
+        if has_subs {
+            for sub in tx.clone().into_sub_transactions() {
+                out.push((order, sub));
+            }
+        }
+
+        out.push((order, tx));
+    }
+
+    BlockLedgerTxs::Expanded(out.into_iter())
+}
+
+pub fn tx_treasury_donation(tx: &MultiEraTx) -> Option<Lovelace> {
+    tx.donation()
 }
 
 #[cfg(test)]
@@ -856,6 +695,7 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
 
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
 
     use pallas::{
@@ -864,8 +704,9 @@ mod tests {
         ledger::{
             primitives::{
                 conway::{
-                    Anchor, GovActionId, ProposalProcedure, Redeemer, Redeemers, TransactionBody,
-                    TransactionInput, Tx, Vote, VotingProcedure, WitnessSet,
+                    Anchor, Certificate as ConwayCert, GovAction, GovActionId, ProposalProcedure,
+                    Redeemer, RedeemerTag, Redeemers, TransactionBody, TransactionInput, Tx, Vote,
+                    VotingProcedure, WitnessSet,
                 },
                 BigInt, PlutusData,
             },
@@ -1084,12 +925,12 @@ mod tests {
             })
             .expect("resolution failed");
 
-            #[allow(
-                deprecated,
-                reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-            )]
-            let tag = redeemer.tag();
-            assert_eq!(resolved, Some(script), "purpose {:?}", tag);
+            assert_eq!(
+                resolved,
+                Some(script),
+                "purpose {:?}",
+                redeemer.multi_era_tag()
+            );
         }
     }
 
@@ -1099,13 +940,9 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Conway, &bytes).expect("decodable tx");
 
         let redeemers = tx.redeemers();
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-        )]
         let spend = redeemers
             .iter()
-            .find(|x| matches!(x.tag(), RedeemerTag::Spend))
+            .find(|x| matches!(x.multi_era_tag(), MultiEraRedeemerTag::Spend))
             .expect("spend redeemer");
 
         let resolved = redeemer_script_hash(&tx, spend, &mut |_| {
@@ -1121,6 +958,116 @@ mod tests {
             redeemer_script_hash(&tx, spend, &mut |_| Ok::<_, ()>(None)).expect("resolution");
 
         assert_eq!(resolved, None, "an unresolvable input names no script");
+    }
+
+    fn dijkstra_tx_with_guards(guards: dijkstra::Guards, indices: &[u32]) -> Vec<u8> {
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: pallas::codec::utils::MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            guards: Some(guards),
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let redeemers_map = BTreeMap::from_iter(indices.iter().map(|&index| {
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Guarding,
+                    index,
+                },
+                dijkstra::RedeemersValue {
+                    data: PlutusData::BigInt(BigInt::Int(Int::from(0))),
+                    ex_units: ExUnits {
+                        mem: 10,
+                        steps: 100,
+                    },
+                },
+            )
+        }));
+
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(dijkstra::Redeemers(redeemers_map))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let body_cbor = minicbor::to_vec(&body).expect("encode dijkstra body");
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .expect("decode dijkstra body")
+            .to_owned();
+
+        let tx = dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        };
+
+        minicbor::to_vec(tx).expect("encode dijkstra tx")
+    }
+
+    #[test]
+    fn redeemer_script_hash_resolves_dijkstra_guarding() {
+        let key = Hash::from([0x11u8; 28]);
+        let script = Hash::from(SCRIPT_HASH);
+
+        let cred_guards = dijkstra::Guards::Credentials(
+            dijkstra::NonEmptySet::from_vec(vec![
+                StakeCredential::AddrKeyhash(key),
+                StakeCredential::ScriptHash(script),
+            ])
+            .expect("non-empty credentials"),
+        );
+        let bytes = dijkstra_tx_with_guards(cred_guards, &[0, 1, 2]);
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decode dijkstra tx");
+        let redeemers = tx.redeemers();
+        assert_eq!(redeemers.len(), 3);
+
+        let resolve = |r: &MultiEraRedeemer<'_>| {
+            redeemer_script_hash(&tx, r, &mut |_| Ok::<_, ()>(None)).expect("resolution")
+        };
+
+        assert_eq!(
+            resolve(&redeemers[0]),
+            None,
+            "key credential guard names no script"
+        );
+        assert_eq!(resolve(&redeemers[1]), Some(script));
+        assert_eq!(resolve(&redeemers[2]), None, "out-of-range guard index");
+
+        let key_guards = dijkstra::Guards::AddrKeyhashes(
+            dijkstra::NonEmptySet::from_vec(vec![key]).expect("non-empty keys"),
+        );
+        let bytes = dijkstra_tx_with_guards(key_guards, &[0]);
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decode dijkstra tx");
+        let redeemers = tx.redeemers();
+        assert_eq!(resolve(&redeemers[0]), None);
     }
 
     #[test]
@@ -1224,5 +1171,340 @@ mod tests {
         assert_eq!(vote_script_hash(&tx, 3), None);
         assert_eq!(vote_script_hash(&tx, 4), None);
         assert_eq!(vote_script_hash(&tx, 5), None);
+    }
+
+    fn dijkstra_tx_with_redeemers(
+        guards: Option<dijkstra::Guards>,
+        extra_redeemers: &[(dijkstra::RedeemerTag, u32)],
+        donation: Option<u64>,
+    ) -> Vec<u8> {
+        use pallas::codec::utils::MaybeIndefArray;
+
+        let script = Hash::<28>::from(SCRIPT_HASH);
+
+        let input = TransactionInput {
+            transaction_id: Hash::from([9u8; 32]),
+            index: 0,
+        };
+
+        let asset_name = Bytes::from(b"UNIT".to_vec());
+        let mint_amount = NonZeroInt::try_from(-1).expect("non-zero mint");
+        let mint =
+            BTreeMap::from_iter([(script, BTreeMap::from_iter([(asset_name, mint_amount)]))]);
+
+        let cert = dijkstra::Certificate::UnReg(StakeCredential::ScriptHash(script), 2_000_000);
+
+        let reward_account = StakeAddress::new(Network::Testnet, StakePayload::Script(script));
+        let withdrawals = BTreeMap::from_iter([(Bytes::from(reward_account.to_vec()), 0)]);
+
+        let ballot = BTreeMap::from_iter([(
+            GovActionId {
+                transaction_id: Hash::from([7u8; 32]),
+                action_index: 0,
+            },
+            VotingProcedure {
+                vote: Vote::Yes,
+                anchor: None,
+            },
+        )]);
+        let voting_procedures = BTreeMap::from_iter([(Voter::DRepScript(script), ballot)]);
+
+        let proposal = dijkstra::ProposalProcedure {
+            deposit: 0,
+            reward_account: Bytes::from(reward_account.to_vec()),
+            gov_action: dijkstra::GovAction::TreasuryWithdrawals(BTreeMap::new(), Some(script)),
+            anchor: Anchor {
+                url: "https://example.com".to_string(),
+                content_hash: Hash::from([8u8; 32]),
+            },
+        };
+
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![input]),
+            outputs: MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: Some(
+                dijkstra::NonEmptySet::try_from(vec![cert]).expect("non-empty certs"),
+            ),
+            withdrawals: Some(withdrawals),
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: Some(mint),
+            script_data_hash: None,
+            collateral: None,
+            guards,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: Some(voting_procedures),
+            proposal_procedures: Some(
+                dijkstra::NonEmptySet::try_from(vec![proposal]).expect("non-empty proposals"),
+            ),
+            treasury_value: None,
+            donation: donation.map(|n| {
+                pallas::ledger::primitives::PositiveCoin::try_from(n).expect("positive donation")
+            }),
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let val = dijkstra::RedeemersValue {
+            data: PlutusData::BigInt(BigInt::Int(Int::from(0))),
+            ex_units: ExUnits {
+                mem: 10,
+                steps: 100,
+            },
+        };
+
+        let mut map = BTreeMap::from_iter([
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Spend,
+                    index: 0,
+                },
+                val.clone(),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Mint,
+                    index: 0,
+                },
+                val.clone(),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Cert,
+                    index: 0,
+                },
+                val.clone(),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Reward,
+                    index: 0,
+                },
+                val.clone(),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Vote,
+                    index: 0,
+                },
+                val.clone(),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Propose,
+                    index: 0,
+                },
+                val.clone(),
+            ),
+        ]);
+
+        for &(tag, index) in extra_redeemers {
+            map.insert(dijkstra::RedeemersKey { tag, index }, val.clone());
+        }
+
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(dijkstra::Redeemers(map))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let tx = dijkstra::BlockTransaction {
+            transaction_body: KeepRaw::from(body),
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        };
+
+        minicbor::to_vec(tx).expect("failed to encode dijkstra tx")
+    }
+
+    #[test]
+    fn dijkstra_redeemer_script_hash_resolves_all_purposes_including_guarding() {
+        let script = Hash::<28>::from(SCRIPT_HASH);
+        let key = Hash::<28>::from([0x11; 28]);
+        let guards = dijkstra::Guards::Credentials(
+            dijkstra::NonEmptySet::try_from(vec![
+                StakeCredential::AddrKeyhash(key),
+                StakeCredential::ScriptHash(script),
+            ])
+            .unwrap(),
+        );
+
+        let bytes = dijkstra_tx_with_redeemers(
+            Some(guards),
+            &[
+                (dijkstra::RedeemerTag::Guarding, 0),
+                (dijkstra::RedeemerTag::Guarding, 1),
+                (dijkstra::RedeemerTag::Guarding, 2),
+            ],
+            None,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decodable dijkstra tx");
+        let redeemers = tx.redeemers();
+        assert_eq!(redeemers.len(), 9);
+
+        for redeemer in &redeemers {
+            let resolved = redeemer_script_hash(&tx, redeemer, &mut |input| {
+                assert_eq!(input.hash().as_slice(), [9u8; 32].as_slice());
+                Ok::<_, ()>(Some(shelley_address(ShelleyPaymentPart::Script(script))))
+            })
+            .expect("resolution failed");
+
+            let expected = match (redeemer.multi_era_tag(), redeemer.index()) {
+                (MultiEraRedeemerTag::Guarding, 0) | (MultiEraRedeemerTag::Guarding, 2) => None,
+                _ => Some(script),
+            };
+            assert_eq!(
+                resolved,
+                expected,
+                "purpose {:?} index {}",
+                redeemer.multi_era_tag(),
+                redeemer.index()
+            );
+        }
+
+        // AddrKeyhashes guards carry no script credentials, so guarding returns None.
+        let key_only_guards =
+            dijkstra::Guards::AddrKeyhashes(dijkstra::NonEmptySet::try_from(vec![key]).unwrap());
+        let bytes = dijkstra_tx_with_redeemers(
+            Some(key_only_guards),
+            &[(dijkstra::RedeemerTag::Guarding, 0)],
+            None,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decodable dijkstra tx");
+        let guarding = tx
+            .redeemers()
+            .into_iter()
+            .find(|r| matches!(r.multi_era_tag(), MultiEraRedeemerTag::Guarding))
+            .expect("guarding redeemer");
+        assert_eq!(
+            redeemer_script_hash(&tx, &guarding, &mut |_| Ok::<_, ()>(None)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn dijkstra_tx_treasury_donation_reads_donation_without_panicking_in_other_eras() {
+        let with_donation = dijkstra_tx_with_redeemers(None, &[], Some(4_200_000));
+        let tx =
+            MultiEraTx::decode_for_era(Era::Dijkstra, &with_donation).expect("decodable dijkstra");
+        assert_eq!(tx_treasury_donation(&tx), Some(4_200_000));
+
+        let without_donation = dijkstra_tx_with_redeemers(None, &[], None);
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &without_donation)
+            .expect("decodable dijkstra");
+        assert_eq!(tx_treasury_donation(&tx), None);
+
+        let conway_bytes = tx_with_redeemers();
+        let conway_tx =
+            MultiEraTx::decode_for_era(Era::Conway, &conway_bytes).expect("decodable conway");
+        assert_eq!(tx_treasury_donation(&conway_tx), None);
+
+        // Pre-Conway transaction returns None rather than panicking.
+        let alonzo_body = pallas::ledger::primitives::alonzo::TransactionBody {
+            inputs: vec![],
+            outputs: vec![],
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            update: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            required_signers: None,
+            network_id: None,
+        };
+        let alonzo_tx = pallas::ledger::primitives::alonzo::Tx {
+            transaction_body: KeepRaw::from(alonzo_body),
+            transaction_witness_set: KeepRaw::from(
+                pallas::ledger::primitives::alonzo::WitnessSet {
+                    vkeywitness: None,
+                    native_script: None,
+                    bootstrap_witness: None,
+                    plutus_script: None,
+                    plutus_data: None,
+                    redeemer: None,
+                },
+            ),
+            success: true,
+            auxiliary_data: Nullable::Null,
+        };
+        let alonzo_bytes = minicbor::to_vec(&alonzo_tx).expect("encode alonzo tx");
+        let alonzo_tx = MultiEraTx::decode_for_era(Era::Alonzo, &alonzo_bytes).unwrap();
+        assert_eq!(tx_treasury_donation(&alonzo_tx), None);
+    }
+
+    #[test]
+    fn dijkstra_pool_registration_omits_bls_key_and_matches_conway() {
+        let operator = Hash::from([0x11; 28]);
+        let vrf_keyhash = Hash::from([0x22; 32]);
+        let owner = Hash::from([0x33; 28]);
+        let margin = RationalNumber {
+            numerator: 1,
+            denominator: 20,
+        };
+        let reward_account = Bytes::from(REWARD_ACCOUNT.to_vec());
+        let metadata = Some(PoolMetadata {
+            url: "https://pool.example".to_string(),
+            hash: Bytes::from(vec![0x44; 32]),
+        });
+
+        let conway = MultiEraCert::Conway(Box::new(Cow::Owned(ConwayCert::PoolRegistration {
+            operator,
+            vrf_keyhash,
+            pledge: 500_000_000,
+            cost: 340_000_000,
+            margin: margin.clone(),
+            reward_account: reward_account.clone(),
+            pool_owners: Set::from(vec![owner]),
+            relays: vec![],
+            pool_metadata: metadata.clone(),
+        })));
+
+        let expected = cert_as_pool_registration(&conway).expect("conway pool registration");
+
+        let bls_variants = [
+            None,
+            Some(Nullable::Null),
+            Some(Nullable::Some(dijkstra::BlsKey {
+                bls_pubkey: Bytes::from(vec![0x55; 192]),
+                bls_possession_proof: Bytes::from(vec![0x66; 96]),
+            })),
+        ];
+
+        for bls_key in bls_variants {
+            let cert = MultiEraCert::Dijkstra(Box::new(Cow::Owned(
+                dijkstra::Certificate::PoolRegistration {
+                    operator,
+                    vrf_keyhash,
+                    bls_key,
+                    pledge: 500_000_000,
+                    cost: 340_000_000,
+                    margin: margin.clone(),
+                    reward_account: reward_account.clone(),
+                    pool_owners: dijkstra::Set::from(vec![owner]),
+                    relays: vec![],
+                    pool_metadata: metadata.clone(),
+                },
+            )));
+            assert_eq!(cert_as_pool_registration(&cert), Some(expected.clone()));
+        }
     }
 }

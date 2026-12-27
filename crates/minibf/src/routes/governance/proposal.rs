@@ -6,10 +6,9 @@ use axum::{
 use blockfrost_openapi::models::proposal::Proposal;
 use dolos_cardano::model::{ProposalKey, ProposalState};
 use dolos_core::{ArchiveStore as _, Domain};
-use pallas::{
-    crypto::hash::Hash,
-    ledger::{primitives::conway::GovAction, traverse::MultiEraTx},
-};
+use std::borrow::Cow;
+
+use pallas::{crypto::hash::Hash, ledger::traverse::MultiEraGovAction};
 
 use crate::{
     error::Error,
@@ -22,14 +21,14 @@ use crate::{
 
 use super::{is_gov_action, parse_cert_index, read_proposal_row};
 
-/// Recover the submitted `GovAction` from the archived proposal tx. Returns
-/// `None` when the tx is absent (pruned archive), pre-Conway, or carries no
-/// procedure at the index.
+/// Recover the submitted `MultiEraGovAction` from the archived proposal tx.
+/// Returns `None` when the tx is absent (pruned archive), pre-Conway, or
+/// carries no procedure at the index.
 async fn load_gov_action<D>(
     domain: &Facade<D>,
     tx: Hash<32>,
     idx: u32,
-) -> Result<Option<GovAction>, StatusCode>
+) -> Result<Option<MultiEraGovAction<'static>>, StatusCode>
 where
     D: Domain + Clone + Send + Sync + 'static,
 {
@@ -41,22 +40,26 @@ where
         return Ok(None);
     };
 
-    let Ok(decoded) = MultiEraTx::decode_for_era(era, &cbor.1) else {
+    let Ok(Some(decoded)) = dolos_core::async_query::decode_tx_for_hash(era, &cbor.1, &tx) else {
         return Ok(None);
     };
 
-    let MultiEraTx::Conway(conway_tx) = decoded else {
+    let proposals = decoded.gov_proposals();
+    let Some(proposal) = proposals.get(idx as usize) else {
         return Ok(None);
     };
 
-    let action = conway_tx
-        .transaction_body
-        .proposal_procedures
-        .as_ref()
-        .and_then(|procedures| procedures.get(idx as usize))
-        .map(|procedure| procedure.gov_action.clone());
+    let owned = match proposal.gov_action() {
+        MultiEraGovAction::Conway(action) => {
+            MultiEraGovAction::Conway(Box::new(Cow::Owned((**action).clone())))
+        }
+        MultiEraGovAction::Dijkstra(action) => {
+            MultiEraGovAction::Dijkstra(Box::new(Cow::Owned((**action).clone())))
+        }
+        _ => return Ok(None),
+    };
 
-    Ok(action)
+    Ok(Some(owned))
 }
 
 async fn read_proposal<D>(

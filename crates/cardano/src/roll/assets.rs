@@ -34,7 +34,7 @@ use crate::{
 pub fn block_minted_assets(block: &MultiEraBlock<'_>) -> Vec<(Hash<28>, AssetKey)> {
     let mut out = Vec::new();
 
-    for tx in block.txs() {
+    for (_, tx) in crate::pallas_extras::block_ledger_txs(block) {
         if !tx.is_valid() {
             continue;
         }
