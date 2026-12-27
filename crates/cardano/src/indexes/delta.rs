@@ -438,7 +438,7 @@ impl CardanoIndexDeltaBuilder {
             self.add_block_issuer(vkey);
         }
 
-        for tx in block.txs() {
+        for (_, tx) in pallas_extras::block_ledger_txs(block) {
             self.add_tx_hash(tx.hash().to_vec());
 
             for (label, _) in tx.metadata().collect::<Vec<_>>() {

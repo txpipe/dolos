@@ -26,6 +26,7 @@ use super::{BlockVisitor, WorkDeltas};
 use crate::{
     indexes::entities,
     model::{FirstScriptKey, FirstScriptSet, ScriptKey},
+    pallas_extras,
     periods::{GroupKey, Ungrouped},
     PParamsSet, StageFirstScript,
 };
@@ -91,9 +92,34 @@ pub fn tx_script_hashes(tx: &MultiEraTx<'_>) -> Vec<Hash<28>> {
 /// The scripts `block` carries, each with where in the block it is seen, in
 /// first-seen order. A script carried twice is listed at each sighting.
 pub fn block_script_sightings(block: &MultiEraBlock<'_>) -> Vec<(Hash<28>, FirstScriptSet)> {
-    sightings(block.slot(), &block.txs())
+    let slot = block.slot();
+    let mut out = Vec::new();
+    let mut last_tx_index = None;
+    let mut order: u32 = 0;
+
+    for (tx_index, tx) in pallas_extras::block_ledger_txs(block) {
+        if last_tx_index != Some(tx_index) {
+            last_tx_index = Some(tx_index);
+            order = 0;
+        }
+
+        for hash in tx_script_hashes(&tx) {
+            out.push((
+                hash,
+                FirstScriptSet {
+                    slot,
+                    tx_index: tx_index as u32,
+                    order,
+                },
+            ));
+            order += 1;
+        }
+    }
+
+    out
 }
 
+#[cfg(test)]
 fn sightings(slot: u64, txs: &[MultiEraTx<'_>]) -> Vec<(Hash<28>, FirstScriptSet)> {
     txs.iter()
         .enumerate()

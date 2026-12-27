@@ -24,6 +24,7 @@ use dolos_core::{
 
 use crate::indexes::{dimensions::archive, entities};
 use crate::model::{DatumKey, DatumState, FirstScriptKey, FirstScriptSet, ScriptKey};
+use crate::pallas_extras;
 use crate::periods::{GroupKey, Ungrouped};
 
 use futures_core::Stream;
@@ -535,7 +536,7 @@ where
             0,
             end_slot,
             |block| {
-                for tx in block.txs() {
+                for (_, tx) in pallas_extras::block_ledger_txs(block) {
                     // Check witnesses
                     if let Some(plutus_data) = tx.find_plutus_data(&datum_hash) {
                         return Some(plutus_data.clone().unwrap());
@@ -623,7 +624,7 @@ where
             |block| {
                 // the spent_txo tag follows `consumes()`, so a failed tx
                 // spends its collateral, not its ordinary inputs
-                for tx in block.txs().iter() {
+                for (_, tx) in pallas_extras::block_ledger_txs(block) {
                     for input in tx.consumes() {
                         let bytes: Vec<u8> = TxoRef::from(&input).into();
                         if bytes.as_slice() == spent.as_slice() {
@@ -663,10 +664,7 @@ where
 
 /// The script `script_hash` names, if `block` carries it.
 fn script_in_block(block: &MultiEraBlock, script_hash: Hash<28>) -> Option<ScriptData> {
-    block
-        .txs()
-        .iter()
-        .find_map(|tx| script_in_tx(tx, script_hash))
+    pallas_extras::block_ledger_txs(block).find_map(|(_, tx)| script_in_tx(&tx, script_hash))
 }
 
 /// The script `script_hash` names, if `tx` carries it where `/scripts` counts
