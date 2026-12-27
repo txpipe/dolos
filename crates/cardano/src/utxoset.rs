@@ -1,5 +1,5 @@
 use dolos_core::*;
-use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput};
+use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput, MultiEraTx};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -239,30 +239,37 @@ pub fn resolve_utxos<D: Domain>(domain: &D, refs: &[TxoRef]) -> Option<HashMap<T
     Some(resolved)
 }
 
-/// Add the `wanted` outputs of `block`'s transactions to `resolved`.
+/// Add the `wanted` outputs of `block`'s ledger transactions to `resolved`.
 fn collect_outputs(
     block: &MultiEraBlock,
     mut wanted: HashMap<TxHash, Vec<TxoIdx>>,
     resolved: &mut HashMap<TxoRef, EraCbor>,
 ) {
+    let era = block.era().into();
     for (_, tx) in pallas_extras::block_ledger_txs(block) {
         if wanted.is_empty() {
             return;
         }
 
-        let tx_hash = tx.hash();
-        let Some(indexes) = wanted.remove(&tx_hash) else {
-            continue;
-        };
+        collect_tx_outputs(era, &tx, &mut wanted, resolved);
+    }
+}
 
-        let outputs = tx.outputs();
-        for index in indexes {
-            if let Some(output) = outputs.get(index as usize) {
-                resolved.insert(
-                    TxoRef(tx_hash, index),
-                    EraCbor(block.era().into(), output.encode()),
-                );
-            }
+fn collect_tx_outputs(
+    era: u16,
+    tx: &MultiEraTx,
+    wanted: &mut HashMap<TxHash, Vec<TxoIdx>>,
+    resolved: &mut HashMap<TxoRef, EraCbor>,
+) {
+    let tx_hash = tx.hash();
+    let Some(indexes) = wanted.remove(&tx_hash) else {
+        return;
+    };
+
+    let outputs = tx.outputs();
+    for index in indexes {
+        if let Some(output) = outputs.get(index as usize) {
+            resolved.insert(TxoRef(tx_hash, index), EraCbor(era, output.encode()));
         }
     }
 }
@@ -536,5 +543,67 @@ mod tests {
         for (consumed, _) in apply.consumed_utxo.iter() {
             assert!(undo.recovered_stxi.contains_key(consumed));
         }
+    }
+
+    #[test]
+    fn collect_outputs_resolves_dijkstra_sub_transaction_output() {
+        use pallas::codec::utils::{KeepRaw, MaybeIndefArray, Nullable};
+        use pallas::ledger::primitives::dijkstra;
+
+        let raw_tx = hex::decode(include_str!("../test_data/dijkstra-subtx.tx").trim()).unwrap();
+        let tx: dijkstra::BlockTransaction<'_> = pallas::codec::minicbor::decode(&raw_tx).unwrap();
+        let header = dijkstra::Header {
+            header_body: KeepRaw::from(dijkstra::HeaderBody {
+                block_number: 1,
+                slot: 853_600,
+                prev_hash: None,
+                issuer_vkey: vec![0x10].into(),
+                vrf_vkey: vec![0x12].into(),
+                vrf_result: pallas::ledger::primitives::babbage::VrfCert(
+                    vec![0x14].into(),
+                    vec![0x15].into(),
+                ),
+                block_body_size: 0,
+                block_body_hash: Hash::from([0u8; 32]),
+                operational_cert: dijkstra::OperationalCert {
+                    operational_cert_hot_vkey: vec![0x16].into(),
+                    operational_cert_sequence_number: 1,
+                    operational_cert_kes_period: 0,
+                    operational_cert_sigma: vec![0x17].into(),
+                },
+                header_version_info: dijkstra::HeaderVersionInfo {
+                    highest_supported_major_version: 12,
+                    self_reported_software_tag: 0,
+                },
+                block_body_contains_leios_cert: false,
+                eb_references_announcement: Nullable::Null,
+            }),
+            body_signature: vec![0x18].into(),
+        };
+        let block = dijkstra::Block {
+            header: KeepRaw::from(header),
+            block_body: dijkstra::BlockBody {
+                transactions: MaybeIndefArray::Def(vec![tx]),
+                leios_certificate: Nullable::Null,
+                peras_certificate: Nullable::Null,
+            },
+        };
+        let raw_block = pallas::codec::minicbor::to_vec((8u16, block)).unwrap();
+        let decoded = MultiEraBlock::decode(&raw_block).unwrap();
+        let txs = decoded.txs();
+        let sub_tx = txs[0].sub_transactions()[0].clone();
+        let sub_hash = sub_tx.hash();
+        let expected_output = sub_tx.outputs()[0].encode();
+
+        let wanted = HashMap::from([(sub_hash, vec![0])]);
+        let mut resolved = HashMap::new();
+        collect_outputs(&decoded, wanted, &mut resolved);
+
+        let found = resolved.get(&TxoRef(sub_hash, 0)).expect("sub-tx output");
+        assert_eq!(
+            found.era(),
+            u16::from(pallas::ledger::traverse::Era::Dijkstra)
+        );
+        assert_eq!(found.cbor(), expected_output.as_slice());
     }
 }

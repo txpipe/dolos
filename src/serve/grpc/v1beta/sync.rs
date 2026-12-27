@@ -546,4 +546,55 @@ mod tests {
 
         assert_eq!(response.code(), tonic::Code::InvalidArgument);
     }
+
+    #[tokio::test]
+    async fn fetch_block_serves_dijkstra_fixture() {
+        use dolos_core::indexes::ArchiveIndexDelta;
+        use dolos_core::ArchiveWriter as _;
+
+        let raw = std::sync::Arc::new(
+            hex::decode(
+                include_str!("../../../../crates/cardano/test_data/dijkstra6.block").trim(),
+            )
+            .unwrap(),
+        );
+        let block = MultiEraBlock::decode(&raw).unwrap();
+        let point = ChainPoint::Specific(block.slot(), block.hash());
+
+        let domain = ToyDomain::new(None, None);
+        let writer = domain.archive().start_writer().unwrap();
+        writer.apply(&point, &raw).unwrap();
+        writer
+            .apply_index(&[ArchiveIndexDelta {
+                slot: block.slot(),
+                block_hash: block.hash().to_vec(),
+                block_number: Some(block.number()),
+                tx_hashes: block.txs().iter().map(|tx| tx.hash().to_vec()).collect(),
+                tags: vec![],
+            }])
+            .unwrap();
+        writer.commit().unwrap();
+
+        let service = SyncServiceImpl::new(domain, CancelTokenImpl::default());
+        let response = service
+            .fetch_block(Request::new(u5c::sync::FetchBlockRequest {
+                r#ref: vec![BlockRef {
+                    slot: block.slot(),
+                    hash: block.hash().to_vec().into(),
+                    height: block.number(),
+                    timestamp: 0,
+                }],
+                field_mask: None,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(response.block.len(), 1);
+        let Some(u5c::sync::any_chain_block::Chain::Cardano(mapped)) = &response.block[0].chain
+        else {
+            panic!("expected mapped cardano block");
+        };
+        assert_eq!(mapped.body.as_ref().unwrap().tx.len(), 4);
+    }
 }
