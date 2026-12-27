@@ -264,7 +264,11 @@ impl super::WorkContext {
         // collect it now if `commit_finalize` is called directly.
         let era_transition = match self.era_transition.take() {
             Some(transition) => Some(transition),
-            None => self.collect_era_transition(state)?,
+            None => {
+                // Direct callers may not have built the transition delta.
+                forks::migrate_scheduled_pparams(&self.ended_state().pparams, &self.genesis)?;
+                self.collect_era_transition(state)?
+            }
         };
 
         let writer = state.start_writer()?;

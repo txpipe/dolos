@@ -701,6 +701,51 @@ fn custom_dijkstra_genesis_preserves_concrete_nullables_distinct_costs_and_exact
     );
 }
 
+fn direct_finalize_error(from: usize, to: u64, missing_dijkstra: bool) -> ChainError {
+    let domain = seed_domain(Arc::new(preview_at(from)));
+    schedule_hard_fork(&domain, to);
+    let mut epoch = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+    epoch.estart_progress = Some(dolos_cardano::ShardProgress {
+        committed: 1,
+        total: 1,
+    });
+    let writer = domain.state().start_writer().unwrap();
+    writer.write_entity_typed(&(), &epoch).unwrap();
+    writer.commit().unwrap();
+
+    let mut genesis = (*domain.genesis()).clone();
+    if missing_dijkstra {
+        genesis.dijkstra = None;
+    }
+    let before = snapshot_store(&domain);
+    let mut context =
+        WorkContext::new_empty::<ToyDomain>(domain.state(), Arc::new(genesis)).unwrap();
+    let slot = context
+        .chain_summary
+        .epoch_start(context.starting_epoch_no());
+    let error = context
+        .commit_finalize::<ToyDomain>(domain.state(), domain.archive(), slot)
+        .unwrap_err();
+    assert_eq!(snapshot_store(&domain), before);
+    error
+}
+
+#[test]
+fn direct_finalize_rejects_unknown_protocol_without_writes() {
+    assert!(matches!(
+        direct_finalize_error(12, 13, false),
+        ChainError::UnsupportedProtocolTransition { from: 12, to: 13 }
+    ));
+}
+
+#[test]
+fn direct_finalize_rejects_missing_dijkstra_genesis_without_writes() {
+    assert!(matches!(
+        direct_finalize_error(11, 12, true),
+        ChainError::MissingDijkstraGenesis { from: 11, to: 12 }
+    ));
+}
+
 #[test]
 fn transition_12_to_13_stops_with_typed_error_and_leaves_store_unchanged() {
     let domain = seed_domain(Arc::new(preview_at(12)));
