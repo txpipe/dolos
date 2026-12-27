@@ -392,6 +392,15 @@ impl PParamValue {
             Self::RefInputsCostPerDatumByte(_) => PParamKind::RefInputsCostPerDatumByte,
         }
     }
+
+    /// Minimum persistent store internal format required to decode this value.
+    pub fn required_store_format(&self) -> u32 {
+        if self.kind() >= PParamKind::CostModelsPlutusV4 {
+            dolos_core::compat::STORE_FORMAT_DIJKSTRA_PPARAMS
+        } else {
+            1
+        }
+    }
 }
 
 /// The protocol parameters set so far, one value per kind.
@@ -497,6 +506,16 @@ impl PParamsSet {
         self.values.is_empty()
     }
 
+    /// Minimum persistent store internal format required to decode every value
+    /// in this set.
+    pub fn required_store_format(&self) -> u32 {
+        self.values
+            .iter()
+            .map(PParamValue::required_store_format)
+            .max()
+            .unwrap_or(1)
+    }
+
     pub fn get(&self, kind: PParamKind) -> Option<&PParamValue> {
         self.values.iter().find(|value| value.kind() == kind)
     }
@@ -574,11 +593,17 @@ impl PParamsSet {
     }
 
     pub fn cost_models_for_script_languages(&self) -> CostModels {
+        let mut unknown = self.cost_models_unknown_or_default();
+
+        if let Some(v4) = self.cost_models_plutus_v4() {
+            unknown.insert(3, v4);
+        }
+
         CostModels {
             plutus_v1: self.cost_models_plutus_v1(),
             plutus_v2: self.cost_models_plutus_v2(),
             plutus_v3: self.cost_models_plutus_v3(),
-            unknown: self.cost_models_unknown_or_default(),
+            unknown,
         }
     }
 
@@ -786,5 +811,32 @@ mod tests {
         set.merge(nulled);
         assert_eq!(set.max_pledge_leverage(), Some(None));
         assert_eq!(set.peras_bootstrap_round(), Some(None));
+    }
+
+    #[test]
+    fn cost_models_aggregate_includes_plutus_v4_at_language_3_and_preserves_others() {
+        let mut other_unknown = BTreeMap::new();
+        other_unknown.insert(4, vec![99, 100]);
+
+        let set = PParamsSet::default()
+            .with(V::CostModelsPlutusV1(vec![1, 2]))
+            .with(V::CostModelsPlutusV2(vec![3, 4]))
+            .with(V::CostModelsPlutusV3(vec![5, 6]))
+            .with(V::CostModelsUnknown(other_unknown))
+            .with(V::CostModelsPlutusV4(vec![7, -8, 9]));
+
+        let aggregate = set.cost_models_for_script_languages();
+        assert_eq!(aggregate.plutus_v1, Some(vec![1, 2]));
+        assert_eq!(aggregate.plutus_v2, Some(vec![3, 4]));
+        assert_eq!(aggregate.plutus_v3, Some(vec![5, 6]));
+        assert_eq!(aggregate.unknown.get(&3), Some(&vec![7, -8, 9]));
+        assert_eq!(aggregate.unknown.get(&4), Some(&vec![99, 100]));
+
+        // Without CostModelsPlutusV4, language 3 is not synthesized.
+        let without_v4 = PParamsSet::default().with(V::CostModelsPlutusV3(vec![5, 6]));
+        assert!(!without_v4
+            .cost_models_for_script_languages()
+            .unknown
+            .contains_key(&3));
     }
 }

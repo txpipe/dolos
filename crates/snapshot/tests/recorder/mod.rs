@@ -221,6 +221,10 @@ impl<W: ArchiveWriter> ArchiveWriter for RecordedArchiveWriter<W> {
         self.inner.write_entity(kind, key, slot)
     }
 
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        self.inner.require_format(format)
+    }
+
     fn commit(self) -> Result<(), ArchiveError> {
         self.journal.gate().map_err(ArchiveError::InternalError)?;
         self.inner.commit()?;
@@ -478,6 +482,10 @@ impl<W: StateWriter> StateWriter for RecordedStateWriter<W> {
 
     fn undo_utxo_tags(&self, delta: &UtxoIndexDelta) -> Result<(), StateError> {
         self.inner.undo_utxo_tags(delta)
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        self.inner.require_format(format)
     }
 
     fn commit(self) -> Result<(), StateError> {

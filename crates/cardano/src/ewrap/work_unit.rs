@@ -122,6 +122,12 @@ where
         // Errors propagate: state-read failure must not silently fall
         // back to a fresh boundary's defaults.
         let epoch = load_epoch::<D>(domain.state())?;
+
+        // Validate any protocol transition already scheduled or about to be
+        // enacted by ratification before EWRAP commits any shard or archive
+        // change.
+        BoundaryWork::validate_protocol_transition::<D>(domain.state(), self.genesis.clone())?;
+
         let progress = epoch.ewrap_progress.as_ref();
         self.total_shards = progress.map(|p| p.total).unwrap_or(ACCOUNT_SHARDS);
         self.start_shard = progress.map(|p| p.committed).unwrap_or(0);

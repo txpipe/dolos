@@ -26,7 +26,7 @@ Under the configured `storage.path`, a running node maintains three on-disk stor
 
 ## Store identity
 
-Each on-disk state and archive store records, when it is created, the compatibility identifier of the contract the binary that created it writes: the current entry of the `compatibility` values the release reads (`v2-beta.6` for this release; `v2-beta.1` stores also open). Beside it, in the same write, the store records its internal format: a number for the layout it was written in, the newest one the binary writes. A binary reads every internal format up to its own. The state store keeps both under the keys `identity` and `format` in its `state-cursor` keyspace; the archive keeps them in the `archive-meta` keyspace of its index database.
+Each on-disk state and archive store records, when it is created, the compatibility identifier of the contract the binary that created it writes: the current entry of the `compatibility` values the release reads (`v2-beta.6` for this release; `v2-beta.1` stores also open). Beside it, in the same write, the store records its internal format: the minimum internal format needed to read the store (for a new store, the newest one the binary writes; an older-format store raises its recorded format in the same commit whenever a write introduces values an older format cannot decode). A binary reads every internal format up to its own. The state store keeps both under the keys `identity` and `format` in its `state-cursor` keyspace; the archive keeps them in the `archive-meta` keyspace of its index database.
 
 Every command that opens a state or archive store checks them before anything else:
 

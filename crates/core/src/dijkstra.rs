@@ -6,10 +6,16 @@
 use std::{num::NonZeroU32, path::Path};
 
 use pallas::ledger::primitives::{Coin, ExUnits, RationalNumber, UnitInterval};
-use serde::{
-    de::{self, MapAccess, Visitor},
-    Deserialize, Deserializer,
-};
+use serde::{de, Deserialize, Deserializer};
+use serde_json::value::RawValue;
+
+/// Initial parameter count for PlutusV4 in a Dijkstra genesis file
+/// (`costModelInitParamCount PlutusV4` in `Cardano.Ledger.Plutus.CostModels`).
+pub const PLUTUS_V4_COST_MODEL_LEN: usize = 369;
+
+/// Maximum decimal exponent allowed by
+/// `Cardano.Ledger.BaseTypes.maxDecimalsWord64`.
+const MAX_DECIMALS_WORD64: i32 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +32,7 @@ pub struct DijkstraGenesis {
     pub max_pledge_leverage: Option<RationalNumber>,
     #[serde(deserialize_with = "deserialize_unit_interval")]
     pub min_pool_margin: UnitInterval,
+    #[serde(deserialize_with = "deserialize_plutus_v4_cost_model")]
     pub plutus_v4_cost_model: Vec<i64>,
     pub leios_announcement_period_length: u32,
     pub leios_vote_period_length: u32,
@@ -79,6 +86,19 @@ fn deserialize_ex_units<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Ex
     })
 }
 
+fn deserialize_plutus_v4_cost_model<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<i64>, D::Error> {
+    let values = Vec::<i64>::deserialize(deserializer)?;
+    if values.len() != PLUTUS_V4_COST_MODEL_LEN {
+        return Err(de::Error::custom(format!(
+            "plutusV4CostModel must have exactly {PLUTUS_V4_COST_MODEL_LEN} entries, got {}",
+            values.len()
+        )));
+    }
+    Ok(values)
+}
+
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
@@ -109,8 +129,11 @@ fn reduce_rational(numerator: u128, denominator: u128) -> Result<RationalNumber,
     })
 }
 
-/// Parse a non-negative decimal or scientific string (e.g. `"1.2"`, `"0.05"`,
-/// `"1e-3"`) into an exact reduced [`RationalNumber`].
+/// Parse a non-negative decimal or scientific JSON number lexeme (e.g. `"1.2"`,
+/// `"0.99999999999999999"`, `"1e-19"`) into an exact reduced
+/// [`RationalNumber`].
+///
+/// Mirrors `fromScientificBoundedRatioWord64` in `Cardano.Ledger.BaseTypes`.
 fn parse_non_negative_decimal(s: &str) -> Result<RationalNumber, String> {
     if s.starts_with('-') {
         return Err(format!("negative rational value: {s}"));
@@ -127,31 +150,58 @@ fn parse_non_negative_decimal(s: &str) -> Result<RationalNumber, String> {
     };
 
     let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mantissa, ""),
+        Some((i, f)) => {
+            if i.is_empty() || f.is_empty() {
+                return Err(format!("invalid decimal rational: {s}"));
+            }
+            (i, f)
+        }
+        None => {
+            if mantissa.is_empty() {
+                return Err(format!("invalid decimal rational: {s}"));
+            }
+            (mantissa, "")
+        }
     };
 
-    let digits = format!("{int_part}{frac_part}");
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(format!("invalid decimal rational: {s}"));
     }
 
-    let coeff: u128 = digits
-        .parse()
-        .map_err(|_| format!("decimal rational mantissa out of range: {s}"))?;
-    if coeff == 0 {
+    let digits = format!("{int_part}{frac_part}");
+    let trimmed_leading = digits.trim_start_matches('0');
+    if trimmed_leading.is_empty() {
         return Ok(RationalNumber {
             numerator: 0,
             denominator: 1,
         });
     }
 
+    // Normalize trailing zeros as `Data.Scientific.normalize` does before
+    // checking `maxDecimalsWord64` and parsing the mantissa.
+    let significant = trimmed_leading.trim_end_matches('0');
+    let trailing_zeros = i32::try_from(trimmed_leading.len() - significant.len())
+        .map_err(|_| format!("decimal rational has too many digits: {s}"))?;
+
+    let frac_len = i32::try_from(frac_part.len())
+        .map_err(|_| format!("decimal rational has too many digits: {s}"))?;
     let total_exp = exp10
-        .checked_sub(
-            i32::try_from(frac_part.len())
-                .map_err(|_| format!("decimal rational has too many digits: {s}"))?,
-        )
+        .checked_sub(frac_len)
+        .and_then(|e| e.checked_add(trailing_zeros))
         .ok_or_else(|| format!("decimal rational exponent out of range: {s}"))?;
+
+    if total_exp < -MAX_DECIMALS_WORD64 {
+        return Err(format!("decimal rational too precise: {s}"));
+    }
+    if total_exp > MAX_DECIMALS_WORD64 {
+        return Err(format!("decimal rational too large: {s}"));
+    }
+
+    let coeff: u128 = significant
+        .parse()
+        .map_err(|_| format!("decimal rational mantissa out of range: {s}"))?;
 
     if total_exp >= 0 {
         let scale = 10u128
@@ -162,9 +212,8 @@ fn parse_non_negative_decimal(s: &str) -> Result<RationalNumber, String> {
             .ok_or_else(|| format!("decimal rational too large: {s}"))?;
         reduce_rational(num, 1)
     } else {
-        let neg_exp = total_exp.unsigned_abs();
         let den = 10u128
-            .checked_pow(neg_exp)
+            .checked_pow(total_exp.unsigned_abs())
             .ok_or_else(|| format!("decimal rational too precise: {s}"))?;
         reduce_rational(coeff, den)
     }
@@ -173,63 +222,32 @@ fn parse_non_negative_decimal(s: &str) -> Result<RationalNumber, String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFraction {
-    numerator: u64,
-    denominator: u64,
+    numerator: u128,
+    denominator: u128,
 }
 
 struct NonNegativeRational(RationalNumber);
 
 impl<'de> Deserialize<'de> for NonNegativeRational {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RationalVisitor;
+        // Capture the original JSON token verbatim so decimal numbers do not
+        // pass through `f64` rounding.
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let token = raw.get().trim();
 
-        impl<'de> Visitor<'de> for RationalVisitor {
-            type Value = RationalNumber;
+        let value = if token.starts_with('{') {
+            let frac: RawFraction = serde_json::from_str(token).map_err(de::Error::custom)?;
+            reduce_rational(frac.numerator, frac.denominator).map_err(de::Error::custom)?
+        } else if token.starts_with('-') || token.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            parse_non_negative_decimal(token).map_err(de::Error::custom)?
+        } else {
+            return Err(de::Error::custom(
+                "expected a non-negative JSON number or {numerator, denominator} object",
+            ));
+        };
 
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a non-negative JSON number or {numerator, denominator} object")
-            }
-
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(RationalNumber {
-                    numerator: v,
-                    denominator: 1,
-                })
-            }
-
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                if v < 0 {
-                    return Err(E::custom(format!("negative rational value: {v}")));
-                }
-                Ok(RationalNumber {
-                    numerator: v as u64,
-                    denominator: 1,
-                })
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                if !v.is_finite() || v < 0.0 {
-                    return Err(E::custom(format!("invalid rational value: {v}")));
-                }
-                if v == 0.0 {
-                    return Ok(RationalNumber {
-                        numerator: 0,
-                        denominator: 1,
-                    });
-                }
-                parse_non_negative_decimal(&v.to_string()).map_err(E::custom)
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                let raw = RawFraction::deserialize(de::value::MapAccessDeserializer::new(map))?;
-                reduce_rational(raw.numerator.into(), raw.denominator.into())
-                    .map_err(de::Error::custom)
-            }
-        }
-
-        deserializer
-            .deserialize_any(RationalVisitor)
-            .map(NonNegativeRational)
+        Ok(NonNegativeRational(value))
     }
 }
 
@@ -266,6 +284,12 @@ fn deserialize_unit_interval<'de, D: Deserializer<'de>>(
 mod tests {
     use super::*;
 
+    fn sample_cost_model() -> Vec<i64> {
+        (0..PLUTUS_V4_COST_MODEL_LEN as i64)
+            .map(|i| if i % 7 == 0 { -i } else { i * 100 + 1 })
+            .collect()
+    }
+
     fn sample_json() -> serde_json::Value {
         serde_json::json!({
             "maxRefScriptSizePerBlock": 1048576,
@@ -276,7 +300,7 @@ mod tests {
             "refInputsCostPerDatumByte": 0,
             "maxPledgeLeverage": null,
             "minPoolMargin": 0,
-            "plutusV4CostModel": [100788, -900, 420],
+            "plutusV4CostModel": sample_cost_model(),
             "leiosAnnouncementPeriodLength": 1000,
             "leiosVotePeriodLength": 4000,
             "leiosDiffusionPeriodLength": 7000,
@@ -296,6 +320,20 @@ mod tests {
             "perasBootstrapRound": null,
             "perasQuorumThresholdSafetyMargin": 0.05
         })
+    }
+
+    fn raw_json_with(replacements: &[(&str, &str)]) -> String {
+        let mut s = serde_json::to_string(&sample_json()).unwrap();
+        for (field, raw_value) in replacements {
+            // Splice the raw numeric token directly into the serialized JSON so
+            // it never passes through `serde_json::Value` / `f64`.
+            let needle = format!("\"{field}\":");
+            let start = s.find(&needle).unwrap() + needle.len();
+            let rest = &s[start..];
+            let end_offset = rest.find([',', '}']).unwrap();
+            s.replace_range(start..start + end_offset, raw_value);
+        }
+        s
     }
 
     #[test]
@@ -411,5 +449,98 @@ mod tests {
         let mut zero_den = sample_json();
         zero_den["perasHealingFactor"] = serde_json::json!({"numerator": 1, "denominator": 0});
         assert!(serde_json::from_value::<DijkstraGenesis>(zero_den).is_err());
+
+        let mut string_rat = sample_json();
+        string_rat["minPoolMargin"] = serde_json::json!("0.5");
+        assert!(serde_json::from_value::<DijkstraGenesis>(string_rat).is_err());
+    }
+
+    #[test]
+    fn preserves_exact_decimal_and_scientific_rationals_beyond_f64_precision() {
+        let raw = raw_json_with(&[
+            ("minPoolMargin", "0.99999999999999999"),
+            ("leiosQuorumStakeThreshold", "0.9999999999999999999"),
+            ("perasQuorumThresholdSafetyMargin", "1e-19"),
+            ("refScriptCostMultiplier", "1.234567890123456789e1"),
+            ("perasHealingFactor", "0.500000000000000000000000"),
+            ("maxPledgeLeverage", "18446744073709551615"),
+        ]);
+
+        let g = DijkstraGenesis::from_slice(raw.as_bytes()).unwrap();
+        assert_eq!(
+            g.min_pool_margin,
+            RationalNumber {
+                numerator: 99_999_999_999_999_999,
+                denominator: 100_000_000_000_000_000,
+            }
+        );
+        assert_eq!(
+            g.leios_quorum_stake_threshold,
+            RationalNumber {
+                numerator: 9_999_999_999_999_999_999,
+                denominator: 10_000_000_000_000_000_000,
+            }
+        );
+        assert_eq!(
+            g.peras_quorum_threshold_safety_margin,
+            RationalNumber {
+                numerator: 1,
+                denominator: 10_000_000_000_000_000_000,
+            }
+        );
+        assert_eq!(
+            g.ref_script_cost_multiplier,
+            RationalNumber {
+                numerator: 1_234_567_890_123_456_789,
+                denominator: 100_000_000_000_000_000,
+            }
+        );
+        assert_eq!(
+            g.peras_healing_factor,
+            RationalNumber {
+                numerator: 1,
+                denominator: 2,
+            }
+        );
+        assert_eq!(
+            g.max_pledge_leverage,
+            Some(RationalNumber {
+                numerator: u64::MAX,
+                denominator: 1,
+            })
+        );
+
+        // Over-precision, overflow, and unit-interval violations beyond f64 precision
+        // fail.
+        for (field, bad) in [
+            ("minPoolMargin", "1.00000000000000001"),
+            ("perasQuorumThresholdSafetyMargin", "1e-20"),
+            ("maxPledgeLeverage", "18446744073709551616"),
+            ("refScriptCostMultiplier", "1e20"),
+        ] {
+            let bad_json = raw_json_with(&[(field, bad)]);
+            assert!(
+                DijkstraGenesis::from_slice(bad_json.as_bytes()).is_err(),
+                "expected error for {field}={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_plutus_v4_cost_model_length() {
+        for bad_len in [
+            0,
+            3,
+            PLUTUS_V4_COST_MODEL_LEN - 1,
+            PLUTUS_V4_COST_MODEL_LEN + 1,
+        ] {
+            let mut json = sample_json();
+            json["plutusV4CostModel"] = serde_json::json!(vec![1i64; bad_len]);
+            let err = serde_json::from_value::<DijkstraGenesis>(json).unwrap_err();
+            assert!(
+                err.to_string().contains("369"),
+                "unexpected error for len {bad_len}: {err}"
+            );
+        }
     }
 }

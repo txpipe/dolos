@@ -46,6 +46,7 @@ struct Moved {
     state: NsKey,
     log: LogKey,
     value: EntityValue,
+    required_format: u32,
 }
 
 /// The rows one boundary moves, gathered by its visitors and written by its
@@ -58,12 +59,15 @@ pub struct FinalRows {
 impl FinalRows {
     /// Move `row`, the state row under `key`, to its log at `slot`.
     pub fn push<E: FinalRow>(&mut self, slot: BlockSlot, key: &<E as StateEntity>::Key, row: &E) {
-        let (_, value) = E::encode_entity(&row.final_row());
+        let final_row = row.final_row();
+        let required_format = final_row.required_store_format();
+        let (_, value) = E::encode_entity(&final_row);
 
         self.rows.push(Moved {
             state: NsKey::of::<E>(key),
             log: LogKey::of(slot, key),
             value,
+            required_format,
         });
     }
 
@@ -88,6 +92,9 @@ impl FinalRows {
         archive: &impl ArchiveWriter,
     ) -> Result<(), ChainError> {
         for row in &self.rows {
+            if row.required_format > 1 {
+                archive.require_format(row.required_format)?;
+            }
             archive.write_log(row.state.ns(), &row.log, &row.value)?;
             state.delete_entity(row.state.ns(), row.state.key())?;
         }

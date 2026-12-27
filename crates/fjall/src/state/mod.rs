@@ -302,18 +302,28 @@ impl StateStore {
     }
 }
 
+struct StateBatch {
+    batch: OwnedWriteBatch,
+    /// Minimum format raised during this batch, if any. When set, the batch
+    /// commits with `PersistMode::SyncAll` so the format bump and the data
+    /// that requires it land together durably.
+    min_format: Option<u32>,
+}
+
 /// Writer for batched state operations.
 pub struct StateWriter {
-    batch: Mutex<OwnedWriteBatch>,
+    batch: Mutex<StateBatch>,
     store: StateStore,
 }
 
 impl CoreStateWriter for StateWriter {
     fn set_cursor(&self, cursor: ChainPoint) -> Result<(), StateError> {
-        let mut batch = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
 
         let cursor_bytes = bincode::serialize(&cursor).map_err(|e| Error::Codec(e.to_string()))?;
-        batch.insert(&self.store.cursor, CURSOR_KEY, cursor_bytes);
+        guard
+            .batch
+            .insert(&self.store.cursor, CURSOR_KEY, cursor_bytes);
 
         Ok(())
     }
@@ -324,57 +334,78 @@ impl CoreStateWriter for StateWriter {
         key: &EntityKey,
         value: &EntityValue,
     ) -> Result<(), StateError> {
-        let mut batch = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
 
-        entities::write_entity(&mut batch, &self.store.entities, ns, key, value);
+        entities::write_entity(&mut guard.batch, &self.store.entities, ns, key, value);
 
         Ok(())
     }
 
     fn delete_entity(&self, ns: Namespace, key: &EntityKey) -> Result<(), StateError> {
-        let mut batch = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
 
-        entities::delete_entity(&mut batch, &self.store.entities, ns, key);
+        entities::delete_entity(&mut guard.batch, &self.store.entities, ns, key);
 
         Ok(())
     }
 
     fn apply_utxoset(&self, delta: &UtxoSetDelta) -> Result<(), StateError> {
-        let mut batch = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
 
         // Apply UTxO changes
-        utxos::apply_delta(&mut batch, &self.store.utxos, delta)?;
+        utxos::apply_delta(&mut guard.batch, &self.store.utxos, delta)?;
 
         Ok(())
     }
 
     fn apply_utxo_tags(&self, delta: &UtxoIndexDelta) -> Result<(), StateError> {
-        let mut batch = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
 
-        tags::apply(&mut batch, &self.store.tags, delta)?;
+        tags::apply(&mut guard.batch, &self.store.tags, delta)?;
 
         Ok(())
     }
 
     fn undo_utxo_tags(&self, delta: &UtxoIndexDelta) -> Result<(), StateError> {
-        let mut batch = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
 
-        tags::undo(&mut batch, &self.store.tags, delta)?;
+        tags::undo(&mut guard.batch, &self.store.tags, delta)?;
+
+        Ok(())
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        let mut guard = self.batch.lock().map_err(|_| Error::LockPoisoned)?;
+        let Some(persisted) = self.store.format()? else {
+            return Ok(());
+        };
+        let current = guard.min_format.unwrap_or(persisted);
+        if format > current {
+            guard
+                .batch
+                .insert(&self.store.cursor, FORMAT_KEY, format.to_be_bytes());
+            guard.min_format = Some(format);
+        }
 
         Ok(())
     }
 
     fn commit(self) -> Result<(), StateError> {
-        let batch = self
-            .batch
-            .into_inner()
-            .map_err(|_| Error::LockPoisoned)?
-            .durability(Some(PersistMode::Buffer));
+        let StateBatch { batch, min_format } =
+            self.batch.into_inner().map_err(|_| Error::LockPoisoned)?;
 
-        batch.commit().map_err(Error::Fjall)?;
+        let mode = if min_format.is_some() {
+            PersistMode::SyncAll
+        } else {
+            PersistMode::Buffer
+        };
+        batch
+            .durability(Some(mode))
+            .commit()
+            .map_err(Error::Fjall)?;
 
         // Flush journal if configured to prevent accumulation
-        if self.store.preset.state().database.flush_on_commit {
+        if min_format.is_none() && self.store.preset.state().database.flush_on_commit {
             self.store
                 .db
                 .persist(PersistMode::Buffer)
@@ -422,7 +453,10 @@ impl CoreStateStore for StateStore {
 
         let batch = self.db.batch();
         Ok(StateWriter {
-            batch: Mutex::new(batch),
+            batch: Mutex::new(StateBatch {
+                batch,
+                min_format: None,
+            }),
             store: self.clone(),
         })
     }
@@ -653,6 +687,39 @@ mod tests {
             store.cursor.get(FORMAT_KEY).unwrap().unwrap().as_ref(),
             7u32.to_be_bytes()
         );
+    }
+
+    #[test]
+    fn require_format_raises_atomically_and_never_lowers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+
+        {
+            let store = StateStore::open(&path, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+
+            // Raising from 1 to 2 commits with the writer's batch and ignores lower
+            // requests.
+            let writer = store.start_writer().unwrap();
+            writer.require_format(2).unwrap();
+            writer.require_format(1).unwrap();
+            writer.set_cursor(ChainPoint::Origin).unwrap();
+            writer.commit().unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+
+            // Subsequent lower or equal requirements leave the format intact.
+            let writer = store.start_writer().unwrap();
+            writer.require_format(1).unwrap();
+            writer.require_format(2).unwrap();
+            writer.commit().unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+        }
+
+        // Survives reopen without shutdown (committed with SyncAll).
+        let store = StateStore::open(&path, Preset::Standard).unwrap();
+        assert_eq!(store.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(store.format().unwrap(), Some(2));
+        assert_eq!(store.read_cursor().unwrap(), Some(ChainPoint::Origin));
     }
 
     /// A cursor committed and persisted is there when the store is reopened

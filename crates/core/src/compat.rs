@@ -10,9 +10,16 @@ use crate::config::MIGRATION_GUIDE_URL;
 /// this release opens only stores that record one of them.
 pub const SUPPORTED_CONTRACTS: &[&str] = &["v2-beta.6", "v2-beta.1"];
 
+/// The internal store format that introduced Dijkstra protocol parameter
+/// variants (`PParamValue` indices `40..=63`). Older format-1 binaries cannot
+/// decode those variants and refuse format-2 stores at open.
+pub const STORE_FORMAT_DIJKSTRA_PPARAMS: u32 = 2;
+
 /// The newest internal format this binary writes; it reads every format up
-/// to it. A store records the format it was created in beside its identity.
-pub const STORE_FORMAT: u32 = 1;
+/// to it. Each store records the minimum internal format needed to read it
+/// beside its identity, raising it in the same commit whenever a write
+/// introduces values an older format cannot decode.
+pub const STORE_FORMAT: u32 = STORE_FORMAT_DIJKSTRA_PPARAMS;
 
 /// Whether this release opens a store that records `identity`.
 pub fn reads_store_identity(identity: &str) -> bool {

@@ -228,6 +228,11 @@ pub trait ArchiveWriter: Send + Sync + 'static {
         key: &E::Key,
         entity: &E,
     ) -> Result<(), ArchiveError> {
+        let required = entity.required_store_format();
+        if required > 1 {
+            self.require_format(required)?;
+        }
+
         let (ns, raw) = E::encode_entity(entity);
 
         self.write_log(ns, &LogKey::of(slot, key), &raw)
@@ -265,6 +270,15 @@ pub trait ArchiveWriter: Send + Sync + 'static {
         key: &[u8],
         slot: BlockSlot,
     ) -> Result<(), ArchiveError>;
+
+    /// Raise the store's recorded minimum internal format to at least `format`
+    /// in the same commit as the writes that require it.
+    ///
+    /// Never lowers the recorded format; backends that do not record a format
+    /// ignore this.
+    fn require_format(&self, _format: u32) -> Result<(), ArchiveError> {
+        Ok(())
+    }
 
     fn commit(self) -> Result<(), ArchiveError>;
 }

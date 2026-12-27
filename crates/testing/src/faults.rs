@@ -434,6 +434,10 @@ impl StateWriter for FaultyStateWriter {
         self.inner.undo_utxo_tags(delta)
     }
 
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        self.inner.require_format(format)
+    }
+
     fn commit(self) -> Result<(), StateError> {
         if past_crash(self.fault, &self.commits) {
             return Err(StateError::InternalStoreError(
@@ -797,6 +801,10 @@ impl ArchiveWriter for FaultyArchiveWriter {
         slot: BlockSlot,
     ) -> Result<(), ArchiveError> {
         self.inner.write_entity(kind, key, slot)
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        self.inner.require_format(format)
     }
 
     fn commit(self) -> Result<(), ArchiveError> {
