@@ -221,10 +221,6 @@ impl<W: ArchiveWriter> ArchiveWriter for RecordedArchiveWriter<W> {
         self.inner.write_entity(kind, key, slot)
     }
 
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        self.inner.require_format(format)
-    }
-
     fn commit(self) -> Result<(), ArchiveError> {
         self.journal.gate().map_err(ArchiveError::InternalError)?;
         self.inner.commit()?;
@@ -366,10 +362,6 @@ impl<A: ArchiveStore> ArchiveStore for RecordedArchive<A> {
         Ok(())
     }
 
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        self.inner.require_format(format)
-    }
-
     fn start_ingest(&self) -> Result<Box<dyn ArchiveIngest + '_>, ArchiveError> {
         if self.journal.batched {
             return Ok(Box::new(BatchIngest::new(self)));
@@ -488,10 +480,6 @@ impl<W: StateWriter> StateWriter for RecordedStateWriter<W> {
         self.inner.undo_utxo_tags(delta)
     }
 
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        self.inner.require_format(format)
-    }
-
     fn commit(self) -> Result<(), StateError> {
         self.journal
             .gate()
@@ -585,10 +573,6 @@ impl<S: StateStore> StateStore for RecordedState<S> {
         self.journal.log(Op::StatePersist);
 
         Ok(())
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        self.inner.require_format(format)
     }
 }
 

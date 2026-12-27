@@ -420,12 +420,11 @@ pub struct ArchiveIndex {
 fn found_in_storage(config: &RootConfig) -> Result<Found, Error> {
     let mut found = Found::default();
 
-    // With either store refused, the other database is read over a view: a
-    // writable open would change its files before the refusal stops the
-    // command. What is not a database yet opens as it always has.
-    let refused = admit_existing_stores(config).is_err_and(|error| is_refusal(&error));
+    // Every existing database is read over a view so storage inspection never
+    // modifies files or raises a store's format before a command writes.
+    // What is not a database yet opens as it always has.
     let access = |database: &Path| {
-        if refused && dolos_fjall::database_exists(database) {
+        if dolos_fjall::database_exists(database) {
             Access::Observe
         } else {
             Access::Mutate
@@ -1032,21 +1031,12 @@ fn admit_existing_stores(config: &RootConfig) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether `error` is a store's identity or format refusal.
-fn is_refusal(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::StateError(StateError::IncompatibleStore(_))
-            | Error::ArchiveError(ArchiveError::IncompatibleStore(_))
-    )
-}
-
 /// What a command does with the stores it opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     /// Reads only: the WAL and the mempool open read-only, the fjall stores
-    /// over a view of their files beside them, refusing writers, and no
-    /// identity is recorded on a store.
+    /// over a view of their files beside them, refusing writers, and neither
+    /// identity nor internal format is written or raised.
     Observe,
     /// Reads and writes, as the node does.
     Mutate,
@@ -1314,9 +1304,10 @@ fn existing(path: &Path) -> Result<(), OpenError> {
 /// reads in an internal format no newer than [`STORE_FORMAT`], recording the
 /// current identity and format on a new store before its first write.
 ///
-/// A store without an identity is new while it holds nothing; holding data, a
-/// release that predates store identities wrote it. The configuration plays
-/// no part.
+/// A writable open durably raises an older recorded format to [`STORE_FORMAT`]
+/// before returning; an observing open leaves it untouched. A store without an
+/// identity is new while it holds nothing; holding data, a release that
+/// predates store identities wrote it. The configuration plays no part.
 fn admit<E>(
     store: &'static str,
     path: &Path,
@@ -1324,6 +1315,7 @@ fn admit<E>(
     format: impl FnOnce() -> Result<Option<u32>, dolos_fjall::Error>,
     holds_data: impl FnOnce() -> Result<bool, dolos_fjall::Error>,
     record: impl FnOnce(&str, u32) -> Result<(), dolos_fjall::Error>,
+    raise: impl FnOnce(u32) -> Result<(), dolos_fjall::Error>,
 ) -> Result<(), E>
 where
     E: From<IncompatibleStore> + From<dolos_fjall::Error>,
@@ -1335,10 +1327,12 @@ where
         format,
         holds_data,
         record,
+        raise,
         STORE_FORMAT,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn admit_with_max_format<E>(
     store: &'static str,
     path: &Path,
@@ -1346,6 +1340,7 @@ fn admit_with_max_format<E>(
     format: impl FnOnce() -> Result<Option<u32>, dolos_fjall::Error>,
     holds_data: impl FnOnce() -> Result<bool, dolos_fjall::Error>,
     record: impl FnOnce(&str, u32) -> Result<(), dolos_fjall::Error>,
+    raise: impl FnOnce(u32) -> Result<(), dolos_fjall::Error>,
     max_format: u32,
 ) -> Result<(), E>
 where
@@ -1353,7 +1348,12 @@ where
 {
     let (found, found_format) = match identity {
         Some(found) if reads_store_identity(&found) => match format()? {
-            Some(format) if format <= max_format => return Ok(()),
+            Some(format) if format <= max_format => {
+                if format < max_format {
+                    raise(max_format)?;
+                }
+                return Ok(());
+            }
             format => (Some(found), format),
         },
         Some(found) => (Some(found), None),
@@ -1737,8 +1737,9 @@ impl StateStoreBackend {
     }
 
     /// The fjall store opened at `path`, through [`admit`]. Under
-    /// [`Access::Observe`] a new store is admitted without recording its
-    /// identity.
+    /// [`Access::Observe`] neither identity nor internal format is written or
+    /// raised. Under [`Access::Mutate`] an older recorded format is raised
+    /// durably to [`STORE_FORMAT`] before returning.
     fn admitted_fjall(
         store: dolos_fjall::StateStore,
         path: &Path,
@@ -1753,6 +1754,10 @@ impl StateStoreBackend {
             |identity, format| match access {
                 Access::Observe => Ok(()),
                 Access::Mutate => store.record_identity(identity, format),
+            },
+            |format| match access {
+                Access::Observe => Ok(()),
+                Access::Mutate => store.require_format(format),
             },
         )?;
 
@@ -1879,14 +1884,6 @@ impl CoreStateWriter for StateWriterBackend {
             Self::Redb(w) => w.undo_utxo_tags(delta),
             Self::Fjall(w) => w.undo_utxo_tags(delta),
             Self::Memory(w) => w.undo_utxo_tags(delta),
-        }
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        match self {
-            Self::Redb(w) => w.require_format(format),
-            Self::Fjall(w) => w.require_format(format),
-            Self::Memory(w) => w.require_format(format),
         }
     }
 
@@ -2079,14 +2076,6 @@ impl CoreStateStore for StateStoreBackend {
             Self::Memory(s) => s.persist(),
         }
     }
-
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        match self {
-            Self::Redb(s) => s.require_format(format),
-            Self::Fjall(s) => CoreStateStore::require_format(s, format),
-            Self::Memory(s) => s.require_format(format),
-        }
-    }
 }
 
 // ============================================================================
@@ -2180,8 +2169,9 @@ impl ArchiveStoreBackend {
     }
 
     /// The fjall store opened at `path`, through [`admit`]. Under
-    /// [`Access::Observe`] a new store is admitted without recording its
-    /// identity.
+    /// [`Access::Observe`] neither identity nor internal format is written or
+    /// raised. Under [`Access::Mutate`] an older recorded format is raised
+    /// durably to [`STORE_FORMAT`] before returning.
     fn admitted_fjall(
         store: dolos_fjall::archive::ArchiveStore,
         path: &Path,
@@ -2196,6 +2186,10 @@ impl ArchiveStoreBackend {
             |identity, format| match access {
                 Access::Observe => Ok(()),
                 Access::Mutate => store.record_identity(identity, format),
+            },
+            |format| match access {
+                Access::Observe => Ok(()),
+                Access::Mutate => store.require_format(format),
             },
         )?;
 
@@ -2348,8 +2342,8 @@ impl ArchiveStoreBackend {
 
 pub enum ArchiveWriterBackend {
     Memory(Box<<MemoryArchiveStore as CoreArchiveStore>::Writer>),
-    /// Delegates `write_log`, `delete_log`, `apply_index`, `write_entity`,
-    /// `require_format` and `commit`; discards `apply`,
+    /// Delegates `write_log`, `delete_log`, `apply_index`, `write_entity`
+    /// and `commit`; discards `apply`,
     /// `undo`, `undo_index` and `append_prehashed`. See
     /// [`ArchiveStoreBackend::LogsOnly`].
     LogsOnly(Box<ArchiveWriterBackend>),
@@ -2440,15 +2434,6 @@ impl CoreArchiveWriter for ArchiveWriterBackend {
             Self::LogsOnly(w) => w.write_entity(kind, key, slot),
             Self::Fjall(w) => w.write_entity(kind, key, slot),
             Self::NoOp(w) => w.write_entity(kind, key, slot),
-        }
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        match self {
-            Self::Memory(w) => w.require_format(format),
-            Self::LogsOnly(w) => w.require_format(format),
-            Self::Fjall(w) => w.require_format(format),
-            Self::NoOp(w) => w.require_format(format),
         }
     }
 
@@ -2852,16 +2837,6 @@ impl CoreArchiveStore for ArchiveStoreBackend {
             Self::Fjall(s) => CoreArchiveStore::persist(s),
             Self::EntityReads(_) => CoreArchiveStore::persist(&NoOpArchiveStore),
             Self::NoOp(s) => CoreArchiveStore::persist(s),
-        }
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        match self {
-            Self::Memory(s) => CoreArchiveStore::require_format(s, format),
-            Self::LogsOnly(inner) => CoreArchiveStore::require_format(inner.as_ref(), format),
-            Self::Fjall(s) => CoreArchiveStore::require_format(s, format),
-            Self::EntityReads(_) => CoreArchiveStore::require_format(&NoOpArchiveStore, format),
-            Self::NoOp(s) => CoreArchiveStore::require_format(s, format),
         }
     }
 
@@ -3704,34 +3679,307 @@ mod tests {
         );
     }
 
+    fn written_with_formats(
+        config: &RootConfig,
+        identity: &str,
+        state_format: u32,
+        archive_format: u32,
+    ) {
+        written_state(config, None);
+        opened_archive(config, None).shutdown().unwrap();
+
+        let state = dolos_fjall::StateStore::open(
+            config.storage.state_path().unwrap(),
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        let archive = dolos_fjall::archive::ArchiveStore::open(
+            StateSchema::default(),
+            config.storage.archive_path().unwrap(),
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+
+        state.record_identity(identity, state_format).unwrap();
+        archive.record_identity(identity, archive_format).unwrap();
+
+        state.shutdown().unwrap();
+        archive.shutdown().unwrap();
+    }
+
+    fn view_formats(config: &RootConfig) -> (Option<u32>, Option<u32>) {
+        let state = dolos_fjall::StateStore::open_view(
+            config.storage.state_path().unwrap(),
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        let archive = dolos_fjall::archive::ArchiveStore::open_view(
+            StateSchema::default(),
+            config.storage.archive_path().unwrap(),
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        (state.format().unwrap(), archive.format().unwrap())
+    }
+
+    fn admit_at_max_format(
+        config: &RootConfig,
+        max_format: u32,
+    ) -> (Result<(), StateError>, Result<(), ArchiveError>) {
+        let state_path = config.storage.state_path().unwrap();
+        let archive_path = config.storage.archive_path().unwrap();
+
+        let s =
+            dolos_fjall::StateStore::open_view(&state_path, dolos_fjall::Preset::Standard).unwrap();
+        let state_res = admit_with_max_format::<StateError>(
+            "state",
+            &state_path,
+            s.identity().unwrap(),
+            || s.format(),
+            || s.holds_data(),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            max_format,
+        );
+        drop(s);
+
+        let a = dolos_fjall::archive::ArchiveStore::open_view(
+            StateSchema::default(),
+            &archive_path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        let archive_res = admit_with_max_format::<ArchiveError>(
+            "archive",
+            &archive_path,
+            a.identity().unwrap(),
+            || a.format(),
+            || a.holds_data(),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            max_format,
+        );
+        drop(a);
+
+        (state_res, archive_res)
+    }
+
     #[test]
-    fn an_older_format_is_admitted() {
+    fn a_writable_open_raises_an_older_format_durably_and_refuses_downgrade() {
+        const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
+
+        for existing_only in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let config = config_over(&temp.path().join("data"));
+            written_with_formats(&config, "v2-beta.1", 1, 1);
+
+            if existing_only {
+                written_wal(&config);
+                let stores =
+                    open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Mutate)
+                        .unwrap();
+                assert_eq!(
+                    stores.state.identity().unwrap().as_deref(),
+                    Some("v2-beta.1")
+                );
+                assert_eq!(
+                    stores.archive.identity().unwrap().as_deref(),
+                    Some("v2-beta.1")
+                );
+                assert_eq!(stores.state.format().unwrap(), Some(STORE_FORMAT));
+                assert_eq!(stores.archive.format().unwrap(), Some(STORE_FORMAT));
+                assert_eq!(
+                    stores.state.read_cursor().unwrap(),
+                    Some(ChainPoint::Origin)
+                );
+                // Drop without shutdown to verify durability.
+            } else {
+                let stores = open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap();
+                assert_eq!(
+                    stores.state.identity().unwrap().as_deref(),
+                    Some("v2-beta.1")
+                );
+                assert_eq!(
+                    stores.archive.identity().unwrap().as_deref(),
+                    Some("v2-beta.1")
+                );
+                assert_eq!(stores.state.format().unwrap(), Some(STORE_FORMAT));
+                assert_eq!(stores.archive.format().unwrap(), Some(STORE_FORMAT));
+                assert_eq!(
+                    stores.state.read_cursor().unwrap(),
+                    Some(ChainPoint::Origin)
+                );
+                // Drop without shutdown to verify durability.
+            }
+
+            assert_eq!(
+                view_formats(&config),
+                (Some(STORE_FORMAT), Some(STORE_FORMAT))
+            );
+            let (s_old, a_old) = admit_at_max_format(&config, 1);
+            assert!(matches!(
+                s_old,
+                Err(StateError::IncompatibleStore(IncompatibleStore {
+                    store: "state",
+                    found: Some(ref id),
+                    found_format: Some(STORE_FORMAT),
+                    ..
+                })) if id == "v2-beta.1"
+            ));
+            assert!(matches!(
+                a_old,
+                Err(ArchiveError::IncompatibleStore(IncompatibleStore {
+                    store: "archive",
+                    found: Some(ref id),
+                    found_format: Some(STORE_FORMAT),
+                    ..
+                })) if id == "v2-beta.1"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_read_only_open_leaves_an_older_format_unchanged() {
         const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
         let temp = tempfile::tempdir().unwrap();
         let config = config_over(&temp.path().join("data"));
-        written_in_format(&config, Some(1));
+        written_with_formats(&config, "v2-beta.1", 1, 1);
+        written_wal(&config);
 
-        let stores = open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap();
-        assert_eq!(stores.state.format().unwrap(), Some(1));
-        assert_eq!(stores.archive.format().unwrap(), Some(1));
-        assert_eq!(
-            stores.state.read_cursor().unwrap(),
-            Some(ChainPoint::Origin)
-        );
+        let inspected = inspect_storage(&config).unwrap();
+        assert_eq!(inspected.cursor, Some(ChainPoint::Origin));
+        assert_eq!(view_formats(&config), (Some(1), Some(1)));
+
+        {
+            let stores =
+                open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Observe)
+                    .unwrap();
+            assert_eq!(stores.state.format().unwrap(), Some(1));
+            assert_eq!(stores.archive.format().unwrap(), Some(1));
+            assert_eq!(
+                stores.state.read_cursor().unwrap(),
+                Some(ChainPoint::Origin)
+            );
+        }
+
+        {
+            let state = open_existing_state(&config, Access::Observe).unwrap();
+            assert_eq!(state.format().unwrap(), Some(1));
+            let archive = open_existing_archive(&config, Access::Observe).unwrap();
+            assert_eq!(archive.format().unwrap(), Some(1));
+        }
+
+        assert_eq!(view_formats(&config), (Some(1), Some(1)));
+        let (s_old, a_old) = admit_at_max_format(&config, 1);
+        assert!(s_old.is_ok());
+        assert!(a_old.is_ok());
     }
 
-    /// Upgrading an existing `v2-beta.1` format-1 Preview dataset across the
-    /// protocol 11 -> 12 boundary persists format 2 on the state store in the
-    /// same commit as the Dijkstra `EpochState`, and persists format 2 on the
-    /// archive store when a protocol-12 `EpochState` or Dijkstra proposal row
-    /// is archived. An older format-1 binary refuses both stores at open before
-    /// reading any unreadable variants, while the current binary admits both.
     #[test]
-    fn upgraded_beta_1_stores_raise_format_and_refuse_downgrade_after_dijkstra_writes() {
+    fn a_refusal_on_one_store_does_not_raise_the_other() {
+        const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
+
+        // Archive has a newer format.
+        let temp = tempfile::tempdir().unwrap();
+        let config = config_over(&temp.path().join("data"));
+        written_with_formats(&config, "v2-beta.1", 1, STORE_FORMAT + 1);
+        written_wal(&config);
+
+        assert!(open_data_stores::<dolos_cardano::CardanoDelta>(&config).is_err());
+        assert_eq!(view_formats(&config), (Some(1), Some(STORE_FORMAT + 1)));
+
+        assert!(
+            open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Mutate).is_err()
+        );
+        assert_eq!(view_formats(&config), (Some(1), Some(STORE_FORMAT + 1)));
+
+        // Archive is unmarked with data.
+        let temp = tempfile::tempdir().unwrap();
+        let config = config_over(&temp.path().join("data"));
+        written_with_formats(&config, "v2-beta.1", 1, 1);
+        {
+            let archive = dolos_fjall::archive::ArchiveStore::open(
+                StateSchema::default(),
+                config.storage.archive_path().unwrap(),
+                None,
+                dolos_fjall::Preset::Standard,
+            )
+            .unwrap();
+            let meta = archive
+                .database()
+                .keyspace("archive-meta", Default::default)
+                .unwrap();
+            meta.remove("format").unwrap();
+            meta.rotate_memtable_and_wait().unwrap();
+            archive.shutdown().unwrap();
+        }
+        written_wal(&config);
+
+        assert!(open_data_stores::<dolos_cardano::CardanoDelta>(&config).is_err());
+        assert_eq!(view_formats(&config), (Some(1), None));
+
+        assert!(
+            open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Mutate).is_err()
+        );
+        assert_eq!(view_formats(&config), (Some(1), None));
+    }
+
+    #[test]
+    fn an_interrupted_open_completes_raising_both_stores() {
+        const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
+
+        // State raised, archive still at 1 -> open_data_stores completes both.
+        let temp = tempfile::tempdir().unwrap();
+        let config = config_over(&temp.path().join("data"));
+        written_with_formats(&config, "v2-beta.1", STORE_FORMAT, 1);
+        {
+            let stores = open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap();
+            assert_eq!(stores.state.format().unwrap(), Some(STORE_FORMAT));
+            assert_eq!(stores.archive.format().unwrap(), Some(STORE_FORMAT));
+        }
+        assert_eq!(
+            view_formats(&config),
+            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+        );
+        let (s_old, a_old) = admit_at_max_format(&config, 1);
+        assert!(s_old.is_err());
+        assert!(a_old.is_err());
+
+        // State still at 1, archive raised -> open_existing_stores(Mutate) completes
+        // both.
+        let temp = tempfile::tempdir().unwrap();
+        let config = config_over(&temp.path().join("data"));
+        written_with_formats(&config, "v2-beta.1", 1, STORE_FORMAT);
+        written_wal(&config);
+        {
+            let stores =
+                open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Mutate)
+                    .unwrap();
+            assert_eq!(stores.state.format().unwrap(), Some(STORE_FORMAT));
+            assert_eq!(stores.archive.format().unwrap(), Some(STORE_FORMAT));
+        }
+        assert_eq!(
+            view_formats(&config),
+            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+        );
+        let (s_old, a_old) = admit_at_max_format(&config, 1);
+        assert!(s_old.is_err());
+        assert!(a_old.is_err());
+    }
+
+    /// Opening an existing `v2-beta.1` format-1 Preview dataset for writing
+    /// immediately raises both stores to `STORE_FORMAT_DIJKSTRA_PPARAMS` so an
+    /// older format-1 binary refuses both at open before any Dijkstra writes
+    /// occur, while the current binary crosses protocol 11 -> 12 and decodes
+    /// the Dijkstra `EpochState` from both state and archive.
+    #[test]
+    fn upgraded_beta_1_stores_raise_format_at_open_and_cross_dijkstra_boundary() {
         use dolos_cardano::{
-            estart::EstartWorkUnit, ewrap::EwrapWorkUnit, final_rows::FinalRows,
-            CardanoLogicConfig, CardanoWorkUnit, EpochState, PParamValue, PParamsSet,
-            ProposalAction, ProposalKey, ProposalState,
+            estart::EstartWorkUnit, ewrap::EwrapWorkUnit, CardanoLogicConfig, CardanoWorkUnit,
+            EpochState, PParamValue,
         };
         use dolos_core::{
             compat::STORE_FORMAT_DIJKSTRA_PPARAMS, sync::execute_work_unit, ChainLogic as _,
@@ -3795,6 +4043,7 @@ mod tests {
                 || s.format(),
                 || s.holds_data(),
                 |_, _| Ok(()),
+                |_| Ok(()),
                 1,
             );
             drop(s);
@@ -3813,6 +4062,7 @@ mod tests {
                 || a.format(),
                 || a.holds_data(),
                 |_, _| Ok(()),
+                |_| Ok(()),
                 1,
             );
             drop(a);
@@ -3855,16 +4105,18 @@ mod tests {
             "old binary should admit pre-Dijkstra archive"
         );
 
-        // 2. Open with current binary (STORE_FORMAT = 2), run a plain protocol-11
-        // boundary (epoch 0 -> 1): no Dijkstra variants are written, so both
-        // stores stay at ("v2-beta.1", 1).
+        // 2. Opening with current binary (STORE_FORMAT = 2) immediately raises both
+        //    stores to format 2 while keeping the recorded identity.
         {
             let state = open_state_store(&config).unwrap();
             let archive = open_archive_store(&config).unwrap();
             assert_eq!(state.identity().unwrap().as_deref(), Some("v2-beta.1"));
-            assert_eq!(state.format().unwrap(), Some(1));
+            assert_eq!(state.format().unwrap(), Some(STORE_FORMAT_DIJKSTRA_PPARAMS));
             assert_eq!(archive.identity().unwrap().as_deref(), Some("v2-beta.1"));
-            assert_eq!(archive.format().unwrap(), Some(1));
+            assert_eq!(
+                archive.format().unwrap(),
+                Some(STORE_FORMAT_DIJKSTRA_PPARAMS)
+            );
 
             let domain = build_domain(state, archive);
             let summary = dolos_cardano::eras::load_era_summary::<crate::adapters::DomainAdapter>(
@@ -3878,9 +4130,6 @@ mod tests {
             let mut estart =
                 CardanoWorkUnit::Estart(Box::new(EstartWorkUnit::new(slot1, genesis.clone())));
             execute_work_unit(&domain, &mut estart).unwrap();
-
-            assert_eq!(domain.state().format().unwrap(), Some(1));
-            assert_eq!(domain.archive().format().unwrap(), Some(1));
 
             // 3. Cross 11 -> 12 at epoch 1 -> 2.
             let mut epoch =
@@ -3900,66 +4149,13 @@ mod tests {
             let mut ewrap =
                 CardanoWorkUnit::Ewrap(Box::new(EwrapWorkUnit::new(slot2, genesis.clone())));
             execute_work_unit(&domain, &mut ewrap).unwrap();
-            // Epoch 1's archived EpochState still holds only pre-Dijkstra params.
-            assert_eq!(domain.archive().format().unwrap(), Some(1));
-
             let mut estart =
                 CardanoWorkUnit::Estart(Box::new(EstartWorkUnit::new(slot2, genesis.clone())));
             execute_work_unit(&domain, &mut estart).unwrap();
-            // State now persists Dijkstra variants -> format raised to 2.
-            assert_eq!(
-                domain.state().format().unwrap(),
-                Some(STORE_FORMAT_DIJKSTRA_PPARAMS)
-            );
-            assert_eq!(
-                domain.state().identity().unwrap().as_deref(),
-                Some("v2-beta.1")
-            );
             domain.shutdown().unwrap();
         }
 
-        // Old format-1 binary must refuse the upgraded state store at open.
-        let (s_old, a_old) = check_old_binary_admits(&state_path, &archive_path);
-        match s_old {
-            Err(StateError::IncompatibleStore(refused)) => {
-                assert_eq!(refused.store, "state");
-                assert_eq!(refused.found.as_deref(), Some("v2-beta.1"));
-                assert_eq!(refused.found_format, Some(STORE_FORMAT_DIJKSTRA_PPARAMS));
-            }
-            other => panic!("expected format-2 refusal for state, got {other:?}"),
-        }
-        assert!(
-            a_old.is_ok(),
-            "archive still holds no format-2 values before epoch 2 closes"
-        );
-
-        // 4. Close protocol-12 epoch 2 via EWRAP: archives protocol-12 EpochState
-        // -> archive format raises to 2 atomically.
-        {
-            let state = open_state_store(&config).unwrap();
-            let archive = open_archive_store(&config).unwrap();
-            let domain = build_domain(state, archive);
-            let summary = dolos_cardano::eras::load_era_summary::<crate::adapters::DomainAdapter>(
-                domain.state(),
-            )
-            .unwrap();
-            let slot3 = summary.epoch_start(3);
-            let mut ewrap =
-                CardanoWorkUnit::Ewrap(Box::new(EwrapWorkUnit::new(slot3, genesis.clone())));
-            execute_work_unit(&domain, &mut ewrap).unwrap();
-
-            assert_eq!(
-                domain.archive().format().unwrap(),
-                Some(STORE_FORMAT_DIJKSTRA_PPARAMS)
-            );
-            assert_eq!(
-                domain.archive().identity().unwrap().as_deref(),
-                Some("v2-beta.1")
-            );
-            domain.shutdown().unwrap();
-        }
-
-        // Old format-1 binary must now refuse BOTH state and archive at open.
+        // Old format-1 binary must refuse BOTH stores at open.
         let (s_old, a_old) = check_old_binary_admits(&state_path, &archive_path);
         assert!(matches!(
             s_old,
@@ -3977,6 +4173,22 @@ mod tests {
                 ..
             }))
         ));
+
+        // 4. Close protocol-12 epoch 2 via EWRAP.
+        {
+            let state = open_state_store(&config).unwrap();
+            let archive = open_archive_store(&config).unwrap();
+            let domain = build_domain(state, archive);
+            let summary = dolos_cardano::eras::load_era_summary::<crate::adapters::DomainAdapter>(
+                domain.state(),
+            )
+            .unwrap();
+            let slot3 = summary.epoch_start(3);
+            let mut ewrap =
+                CardanoWorkUnit::Ewrap(Box::new(EwrapWorkUnit::new(slot3, genesis.clone())));
+            execute_work_unit(&domain, &mut ewrap).unwrap();
+            domain.shutdown().unwrap();
+        }
 
         // Current binary opens both stores and decodes protocol-12 EpochState from
         // both.
@@ -4002,61 +4214,6 @@ mod tests {
 
             state.shutdown().unwrap();
             archive.shutdown().unwrap();
-        }
-
-        // 5. FinalRows moving a Dijkstra ProposalState also raises a format-1 archive
-        //    to 2.
-        {
-            let temp_fin = tempfile::tempdir().unwrap();
-            let fin_cfg = config_over(&temp_fin.path().join("data"));
-            let fin_state_path = fin_cfg.storage.state_path().unwrap();
-            let fin_archive_path = fin_cfg.storage.archive_path().unwrap();
-
-            let s_raw =
-                dolos_fjall::StateStore::open(&fin_state_path, dolos_fjall::Preset::Standard)
-                    .unwrap();
-            s_raw.record_identity("v2-beta.1", 1).unwrap();
-            let a_raw = dolos_fjall::archive::ArchiveStore::open(
-                dolos_cardano::model::build_log_schema(),
-                &fin_archive_path,
-                None,
-                dolos_fjall::Preset::Standard,
-            )
-            .unwrap();
-            a_raw.record_identity("v2-beta.1", 1).unwrap();
-
-            let proposal = ProposalState {
-                slot: 10,
-                tx: [0x55; 32].into(),
-                idx: 0,
-                action: ProposalAction::ParamChange(
-                    PParamsSet::default().with(PParamValue::MaxRefScriptSizePerBlock(1_048_576)),
-                ),
-                max_epoch: Some(5),
-                ratified_epoch: None,
-                canceled_epoch: None,
-                deposit: None,
-                reward_account: None,
-                proposed_in: 1,
-                parent: None,
-                purpose: None,
-                anchor: None,
-                cc_votes: Default::default(),
-                drep_votes: Default::default(),
-                spo_votes: Default::default(),
-            };
-            let mut finals = FinalRows::default();
-            finals.push(100, &ProposalKey::new(proposal.tx, proposal.idx), &proposal);
-
-            let sw = s_raw.start_writer().unwrap();
-            let aw = a_raw.start_writer().unwrap();
-            finals.write(&sw, &aw).unwrap();
-            aw.commit().unwrap();
-            sw.commit().unwrap();
-
-            assert_eq!(a_raw.format().unwrap(), Some(STORE_FORMAT_DIJKSTRA_PPARAMS));
-            s_raw.shutdown().unwrap();
-            a_raw.shutdown().unwrap();
         }
     }
 
@@ -4171,17 +4328,21 @@ mod tests {
             archive_raw.shutdown().unwrap();
         }
 
-        // `inspect_storage` sees empty stores, and restore through the real
-        // backend adapters raises both to format 2.
+        // `inspect_storage` observes empty stores without raising them; opening
+        // them for writing raises both to format 2 before restore runs.
         let inspected = inspect_storage(&config).unwrap();
         assert!(inspected.cursor.is_none());
         assert!(inspected.held.is_empty());
+        assert_eq!(view_formats(&config), (Some(1), Some(1)));
 
         {
             let state = open_state_store(&config).unwrap();
             let archive = open_archive_store(&config).unwrap();
-            assert_eq!(state.format().unwrap(), Some(1));
-            assert_eq!(archive.format().unwrap(), Some(1));
+            assert_eq!(state.format().unwrap(), Some(STORE_FORMAT_DIJKSTRA_PPARAMS));
+            assert_eq!(
+                archive.format().unwrap(),
+                Some(STORE_FORMAT_DIJKSTRA_PPARAMS)
+            );
 
             let blocks_dir = snapshot_dir
                 .path()
@@ -4230,6 +4391,7 @@ mod tests {
                 || s.format(),
                 || s.holds_data(),
                 |_, _| Ok(()),
+                |_| Ok(()),
                 1,
             );
             assert!(matches!(
@@ -4257,6 +4419,7 @@ mod tests {
                 || a.format(),
                 || a.holds_data(),
                 |_, _| Ok(()),
+                |_| Ok(()),
                 1,
             );
             assert!(matches!(
