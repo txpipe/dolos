@@ -695,6 +695,9 @@ fn every_dijkstra_certificate_kind_matches_conway_deltas_and_indexes() {
 fn dijkstra_votes_proposals_new_pparams_guarding_and_donations() {
     let genesis = Arc::new(preview_at_protocol_12());
     let domain = ToyDomain::new_with_genesis(genesis, None, None);
+    // Finish the initial epoch work before seeding the dormancy fixture.
+    let (anchor_point, anchor_block) = make_dijkstra_block(90, 0, None, vec![]);
+    domain.roll_forward(anchor_block).unwrap();
 
     // Seed a dormant governance state and a registered DRep so we also verify
     // dormancy release on a Dijkstra proposal and vote expiry refresh.
@@ -715,10 +718,11 @@ fn dijkstra_votes_proposals_new_pparams_guarding_and_donations() {
     {
         let mut gov = dolos_cardano::load_gov::<ToyDomain>(domain.state()).unwrap();
         gov.num_dormant_epochs = 3;
-        let drep_state = DRepState::new(
+        let mut drep_state = DRepState::new(
             DRep::Key(drep_key_hash),
             dolos_cardano::DRepExpiry::new(10, 0),
         );
+        drep_state.registered_at = Some((90, 0));
         let writer = domain.state().start_writer().unwrap();
         writer.write_entity_typed(&(), &gov).unwrap();
         writer.write_entity_typed(&drep_key, &drep_state).unwrap();
@@ -858,11 +862,26 @@ fn dijkstra_votes_proposals_new_pparams_guarding_and_donations() {
     ]))));
 
     // Roll block 1 with all 8 proposals, donation, and guarding redeemers.
-    let (point1, block1) =
-        make_dijkstra_block(100, 1, None, vec![(proposal_body, proposal_witness, true)]);
+    let (point1, block1) = make_dijkstra_block(
+        100,
+        1,
+        anchor_point.hash(),
+        vec![(proposal_body, proposal_witness, true)],
+    );
     let decoded1 = MultiEraBlock::decode(&block1).unwrap();
     let prop_tx_hash = decoded1.txs()[0].hash();
     domain.roll_forward(block1).unwrap();
+    assert_eq!(
+        domain
+            .state()
+            .read_entity_typed::<DRepState>(&drep_key)
+            .unwrap()
+            .unwrap()
+            .expiry
+            .current,
+        13
+    );
+    let before_votes = snapshot_domain(&domain);
 
     // Roll block 2 with votes from DRep (key & script), CC (key & script), and
     // Pool in a valid tx, plus a vote in a phase-2-invalid tx.
@@ -1012,6 +1031,13 @@ fn dijkstra_votes_proposals_new_pparams_guarding_and_donations() {
         .unwrap()
         .expect("drep present");
     assert_eq!(drep_after.last_active_slot, Some(110));
+    let epoch = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+    let activity = epoch
+        .pparams
+        .unwrap_live()
+        .drep_inactivity_period()
+        .unwrap();
+    assert_eq!(drep_after.expiry.current, epoch.number + activity);
 
     // 4. Verify archive vote tags (including committee votes and invalid tx
     //    candidate).
@@ -1075,6 +1101,9 @@ fn dijkstra_votes_proposals_new_pparams_guarding_and_donations() {
         .map(|r| r.unwrap())
         .collect();
     assert!(key_guard_slots.is_empty());
+
+    assert_eq!(domain.rollback(&point1).unwrap(), 1);
+    assert_eq!(snapshot_domain(&domain), before_votes);
 }
 
 #[test]
