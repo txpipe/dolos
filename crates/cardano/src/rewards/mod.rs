@@ -588,6 +588,23 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
         let a0 = ctx.pparams().ensure_a0()?;
         let d = ctx.pparams().ensure_d()?;
 
+        let protocol_major = ctx.pparams().protocol_major().unwrap_or(0);
+        let babbage_or_later = protocol_major >= 7;
+        let dijkstra_or_later = protocol_major >= 12;
+
+        let max_pledge_leverage = dijkstra_or_later
+            .then(|| ctx.pparams().max_pledge_leverage().flatten())
+            .flatten()
+            .map(|l| pallas_ratio!(l));
+
+        let min_pool_margin = dijkstra_or_later
+            .then(|| ctx.pparams().min_pool_margin())
+            .flatten()
+            .map(|m| pallas_ratio!(m));
+
+        let effective_margin =
+            formulas::effective_margin(pallas_ratio!(pool_params.margin), min_pool_margin.as_ref());
+
         let total_pool_reward = formulas::pool_rewards(
             epoch_rewards,
             circulating_supply,
@@ -600,12 +617,13 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
             pallas_ratio!(d),
             pool_blocks,
             epoch_blocks,
+            max_pledge_leverage,
         );
 
         let operator_share = formulas::pool_operator_share(
             total_pool_reward,
             pool_params.cost,
-            pallas_ratio!(pool_params.margin),
+            effective_margin.clone(),
             pool_stake,
             live_pledge,
             circulating_supply,
@@ -628,8 +646,6 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
         // Leader rewards are only computed if:
         // 1. Protocol >= 7 (Babbage hardfork removes prefilter), OR
         // 2. The operator's reward account is registered
-        let protocol_major = ctx.pparams().protocol_major().unwrap_or(0);
-        let babbage_or_later = protocol_major >= 7;
         let is_operator_registered = ctx.is_account_registered(&operator_account);
 
         if (babbage_or_later || is_operator_registered) && ctx.should_include(&operator_account) {
@@ -638,7 +654,6 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
 
         // Collect delegators and process in parallel chunks
         let delegators: Vec<_> = ctx.pool_delegators(pool).collect();
-        let pool_margin = pallas_ratio!(pool_params.margin);
 
         // Parallel processing of delegator chunks
         let delegator_rewards: Vec<_> = delegators
@@ -651,7 +666,7 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
                     pool_stake,
                     circulating_supply,
                     pool_params.cost,
-                    pool_margin.clone(),
+                    effective_margin.clone(),
                     &owners,
                     babbage_or_later,
                     chunk,
@@ -769,5 +784,293 @@ mod tests {
             assert_eq!(row.is_spendable, is_spendable);
             assert_eq!(row.credential, credential);
         }
+    }
+
+    struct TestContext {
+        incentives: EpochIncentives,
+        pots: Pots,
+        pparams: PParamsSet,
+        pool: PoolHash,
+        pool_params: PoolParams,
+        owner: StakeCredential,
+        owner_stake: u64,
+        delegator: StakeCredential,
+        delegator_stake: u64,
+    }
+
+    impl TestContext {
+        fn new(pparams: PParamsSet) -> Self {
+            use pallas::crypto::hash::Hash;
+            use pallas::ledger::primitives::RationalNumber;
+
+            let pool = PoolHash::from([0x01; 28]);
+            let owner_hash = Hash::<28>::from([0x02; 28]);
+            let delegator_hash = Hash::<28>::from([0x03; 28]);
+            let mut reward_account = vec![0xe1];
+            reward_account.extend_from_slice(owner_hash.as_ref());
+
+            let pool_params = PoolParams {
+                vrf_keyhash: Hash::from([0u8; 32]),
+                pledge: 1_000_000_000,
+                cost: 300_000,
+                margin: RationalNumber {
+                    numerator: 5,
+                    denominator: 100,
+                },
+                reward_account,
+                pool_owners: vec![owner_hash],
+                relays: vec![],
+                pool_metadata: None,
+            };
+
+            // circulating() = max_supply() - reserves = 1_000_000_000_000
+            let pots = Pots {
+                utxos: 1_000_000_000_000,
+                ..Default::default()
+            };
+
+            let incentives = EpochIncentives {
+                available_rewards: 1_300_000_000,
+                ..Default::default()
+            };
+
+            Self {
+                incentives,
+                pots,
+                pparams,
+                pool,
+                pool_params,
+                owner: StakeCredential::AddrKeyhash(owner_hash),
+                owner_stake: 1_000_000_000,
+                delegator: StakeCredential::AddrKeyhash(delegator_hash),
+                delegator_stake: 9_000_000_000,
+            }
+        }
+    }
+
+    impl RewardsContext for TestContext {
+        fn incentives(&self) -> &EpochIncentives {
+            &self.incentives
+        }
+
+        fn pots(&self) -> &Pots {
+            &self.pots
+        }
+
+        fn pre_allegra(&self) -> bool {
+            false
+        }
+
+        fn active_stake(&self) -> u64 {
+            self.owner_stake + self.delegator_stake
+        }
+
+        fn epoch_blocks(&self) -> u64 {
+            100
+        }
+
+        fn pool_blocks(&self, _pool: PoolHash) -> u64 {
+            100
+        }
+
+        fn pool_stake(&self, _pool: PoolHash) -> u64 {
+            self.owner_stake + self.delegator_stake
+        }
+
+        fn account_stake(&self, _pool: &PoolHash, account: &StakeCredential) -> u64 {
+            if account == &self.owner {
+                self.owner_stake
+            } else if account == &self.delegator {
+                self.delegator_stake
+            } else {
+                0
+            }
+        }
+
+        fn is_account_registered(&self, _account: &StakeCredential) -> bool {
+            true
+        }
+
+        fn iter_all_pools(&self) -> impl Iterator<Item = PoolHash> {
+            std::iter::once(self.pool)
+        }
+
+        fn pool_params(&self, _pool: PoolHash) -> &PoolParams {
+            &self.pool_params
+        }
+
+        fn pool_delegators(&self, _pool_id: PoolHash) -> impl Iterator<Item = StakeCredential> {
+            [self.owner.clone(), self.delegator.clone()].into_iter()
+        }
+
+        fn pparams(&self) -> &PParamsSet {
+            &self.pparams
+        }
+    }
+
+    fn base_pparams(protocol_major: u64) -> PParamsSet {
+        use crate::PParamValue as V;
+        use pallas::ledger::primitives::RationalNumber;
+
+        PParamsSet::default()
+            .with(V::ProtocolVersion((protocol_major, 0)))
+            .with(V::DesiredNumberOfStakePools(100))
+            .with(V::PoolPledgeInfluence(RationalNumber {
+                numerator: 3,
+                denominator: 10,
+            }))
+            .with(V::DecentralizationConstant(RationalNumber {
+                numerator: 0,
+                denominator: 1,
+            }))
+    }
+
+    fn run_rewards(pparams: PParamsSet) -> (u64, u64) {
+        let ctx = TestContext::new(pparams);
+        let owner = ctx.owner.clone();
+        let delegator = ctx.delegator.clone();
+        let reward_map = define_rewards(&ctx).unwrap();
+
+        let owner_reward = reward_map
+            .pending
+            .get(&owner)
+            .map(Reward::total_value)
+            .unwrap_or(0);
+        let delegator_reward = reward_map
+            .pending
+            .get(&delegator)
+            .map(Reward::total_value)
+            .unwrap_or(0);
+
+        (owner_reward, delegator_reward)
+    }
+
+    #[test]
+    fn dijkstra_reward_params_apply_from_epoch_snapshot() {
+        use crate::PParamValue as V;
+        use pallas::ledger::primitives::RationalNumber;
+
+        // Shared ledger inputs:
+        //   r = 1_300_000_000, k = 100 (z0 = 1/100), a0 = 3/10, d = 0
+        //   circulating = 1_000_000_000_000, pool_stake = 10_000_000_000
+        //     -> sigma = 1/100
+        //   pledge = owner_stake = 1_000_000_000
+        //     -> pR = 1/1000, s/sigma = 1/10
+        //   delegator_stake = 9_000_000_000 (t/sigma = 9/10)
+        //   cost = 300_000, pool margin = 5/100, appPerf = 1
+        //
+        // Uncapped pool pot:
+        //   factor1 = 1_300_000_000 / (13/10) = 1_000_000_000
+        //   factor2 = 1/100 + (1/1000)*(3/10)*1 = 103/10_000 -> poolR = 10_300_000
+        //   after_cost = 10_000_000
+        //   m = 5/100:
+        //     operator = 300_000 + floor(10_000_000 * 0.145) = 1_750_000
+        //     delegator = floor(10_000_000 * 0.95 * 0.9) = 8_550_000
+        assert_eq!(run_rewards(base_pparams(12)), (1_750_000, 8_550_000));
+
+        // Neutral values (maxPledgeLeverage = null, minPoolMargin = 0):
+        assert_eq!(
+            run_rewards(
+                base_pparams(12)
+                    .with(V::MaxPledgeLeverage(None))
+                    .with(V::MinPoolMargin(RationalNumber {
+                        numerator: 0,
+                        denominator: 1,
+                    }))
+            ),
+            (1_750_000, 8_550_000)
+        );
+
+        // Binding maxPledgeLeverage = 5/1:
+        //   sigma' = min(1/100, 5/1000) = 1/200
+        //   factor4 = 1/2, factor3 = 9/20, factor2 = 1027/200_000 -> poolR = 5_135_000
+        //   after_cost = 4_835_000
+        //   m = 5/100: operator = 300_000 + floor(4_835_000 * 0.145) = 1_001_075
+        //              delegator = floor(4_835_000 * 0.855) = 4_133_925
+        assert_eq!(
+            run_rewards(
+                base_pparams(12).with(V::MaxPledgeLeverage(Some(RationalNumber {
+                    numerator: 5,
+                    denominator: 1,
+                })))
+            ),
+            (1_001_075, 4_133_925)
+        );
+
+        // Non-binding maxPledgeLeverage = 10/1 (10 * 1/1000 = 1/100 = z0):
+        assert_eq!(
+            run_rewards(
+                base_pparams(12).with(V::MaxPledgeLeverage(Some(RationalNumber {
+                    numerator: 10,
+                    denominator: 1,
+                })))
+            ),
+            (1_750_000, 8_550_000)
+        );
+
+        // minPoolMargin = 20/100 (> pool margin 5/100):
+        //   m = 20/100:
+        //     operator = 300_000 + floor(10_000_000 * 0.28) = 3_100_000
+        //     delegator = floor(10_000_000 * 0.80 * 0.9) = 7_200_000
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolMargin(RationalNumber {
+                numerator: 20,
+                denominator: 100,
+            }))),
+            (3_100_000, 7_200_000)
+        );
+
+        // minPoolMargin = 3/100 (< pool margin 5/100): pool margin wins
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolMargin(RationalNumber {
+                numerator: 3,
+                denominator: 100,
+            }))),
+            (1_750_000, 8_550_000)
+        );
+
+        // minPoolMargin = 1/1 (100%): operator takes all, delegator gets 0
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolMargin(RationalNumber {
+                numerator: 1,
+                denominator: 1,
+            }))),
+            (10_300_000, 0)
+        );
+
+        // Both maxPledgeLeverage = 5/1 and minPoolMargin = 20/100:
+        //   poolR = 5_135_000, after_cost = 4_835_000, m = 20/100
+        //   operator = 300_000 + floor(4_835_000 * 0.28) = 1_653_800
+        //   delegator = floor(4_835_000 * 0.72) = 3_481_200
+        assert_eq!(
+            run_rewards(
+                base_pparams(12)
+                    .with(V::MaxPledgeLeverage(Some(RationalNumber {
+                        numerator: 5,
+                        denominator: 1,
+                    })))
+                    .with(V::MinPoolMargin(RationalNumber {
+                        numerator: 20,
+                        denominator: 100,
+                    }))
+            ),
+            (1_653_800, 3_481_200)
+        );
+
+        // Pre-Dijkstra (protocol major 11): neither parameter applies even if present
+        assert_eq!(
+            run_rewards(
+                base_pparams(11)
+                    .with(V::MaxPledgeLeverage(Some(RationalNumber {
+                        numerator: 5,
+                        denominator: 1,
+                    })))
+                    .with(V::MinPoolMargin(RationalNumber {
+                        numerator: 20,
+                        denominator: 100,
+                    }))
+            ),
+            (1_750_000, 8_550_000)
+        );
     }
 }

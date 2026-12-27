@@ -11,9 +11,14 @@ pub fn pool_maximal_rewards(
     a0: Ratio,
     relative_stake: Ratio,
     relative_pledge: Ratio,
+    max_pledge_leverage: Option<Ratio>,
 ) -> u64 {
     let z0 = ratio!(1, nopt);
     let s = min(relative_stake, z0.clone());
+    let s = match max_pledge_leverage {
+        Some(leverage) => min(s, leverage * &relative_pledge),
+        None => s,
+    };
     let p = min(relative_pledge, z0.clone());
 
     // (z0 - σ') / z0
@@ -38,6 +43,15 @@ pub fn pool_maximal_rewards(
     let op = r / (ratio!(1) + &a0) * op;
 
     floor_int!(op, u64)
+}
+
+/// Effective pool margin: the larger of the pool's declared margin and the
+/// protocol's minimum pool margin when set.
+pub fn effective_margin(pool_margin: Ratio, min_pool_margin: Option<&Ratio>) -> Ratio {
+    match min_pool_margin {
+        Some(min_margin) if min_margin > &pool_margin => min_margin.clone(),
+        _ => pool_margin,
+    }
 }
 
 pub fn delegator_reward(
@@ -119,6 +133,7 @@ pub fn pool_rewards(
     d: Ratio,
     pool_blocks: u64,
     epoch_blocks: u64,
+    max_pledge_leverage: Option<Ratio>,
 ) -> u64 {
     if live_pledge < declared_pledge {
         return 0;
@@ -134,6 +149,7 @@ pub fn pool_rewards(
         a0,
         relative_stake,
         relative_pledge,
+        max_pledge_leverage,
     );
 
     let pbar = pool_apparent_performance(d, pool_blocks, epoch_blocks, pool_stake, active_stake);
@@ -213,7 +229,8 @@ mod tests {
 
         let relative_pledge = ratio!(declared_pledge, circulating_supply);
 
-        let result = pool_maximal_rewards(ratio!(r), nopt, a0, relative_stake, relative_pledge);
+        let result =
+            pool_maximal_rewards(ratio!(r), nopt, a0, relative_stake, relative_pledge, None);
 
         let expected = 98354332965;
 
@@ -283,5 +300,156 @@ mod tests {
         let expected = 242011249;
 
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn test_maximal_rewards_with_pledge_leverage_a0_zero() {
+        // Ledger maxPool' with a0 = 0 collapses to floor(r * sigma'), where:
+        //   z0 = 1/10, sigma = 1/10, pR = 1/1000, r = 1000
+        let r = ratio!(1000);
+        let nopt = 10;
+        let a0 = ratio!(0);
+        let sigma = ratio!(1, 10);
+        let p_r = ratio!(1, 1000);
+
+        // Neutral (None): sigma' = min(1/10, 1/10) = 1/10 -> floor(1000 * 1/10) = 100
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                sigma.clone(),
+                p_r.clone(),
+                None
+            ),
+            100
+        );
+
+        // Binding (50): sigma' = min(1/10, 50/1000) = 1/20 -> floor(1000 * 1/20) = 50
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                sigma.clone(),
+                p_r.clone(),
+                Some(ratio!(50))
+            ),
+            50
+        );
+
+        // Non-binding (100): sigma' = min(1/10, 100/1000) = 1/10
+        // floor(1000 * 1/10) = 100
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                sigma.clone(),
+                p_r,
+                Some(ratio!(100))
+            ),
+            100
+        );
+
+        // Zero pledge with leverage cap set: sigma' = min(1/10, 50 * 0) = 0 -> 0
+        assert_eq!(
+            pool_maximal_rewards(r, nopt, a0, sigma, ratio!(0), Some(ratio!(50))),
+            0
+        );
+    }
+
+    #[test]
+    fn test_maximal_rewards_with_pledge_leverage_nonzero_a0() {
+        // Ledger maxPool' with:
+        //   r = 1_300_000_000, nopt = 100 (z0 = 1/100), a0 = 3/10
+        //   sigma = 1/100, pR = 1/1000 -> p' = 1/1000
+        //   factor1 = 1_300_000_000 / (13/10) = 1_000_000_000
+        let r = ratio!(1_300_000_000_u64);
+        let nopt = 100;
+        let a0 = ratio!(3, 10);
+        let sigma = ratio!(1, 100);
+        let p_r = ratio!(1, 1000);
+
+        // Neutral (None):
+        //   sigma' = 1/100, factor4 = 0, factor3 = 1
+        //   factor2 = 1/100 + (1/1000)*(3/10)*1 = 103/10_000
+        //   floor(1_000_000_000 * 103/10_000) = 10_300_000
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                sigma.clone(),
+                p_r.clone(),
+                None
+            ),
+            10_300_000
+        );
+
+        // Binding integer cap (5):
+        //   sigma' = min(1/100, 5/1000) = 1/200
+        //   factor4 = (1/100 - 1/200) / (1/100) = 1/2
+        //   factor3 = (1/200 - (1/1000)*(1/2)) / (1/100) = 9/20
+        //   factor2 = 1/200 + (1/1000)*(3/10)*(9/20) = 1027/200_000
+        //   floor(1_000_000_000 * 1027/200_000) = 5_135_000
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                sigma.clone(),
+                p_r.clone(),
+                Some(ratio!(5))
+            ),
+            5_135_000
+        );
+
+        // Binding fractional cap (5/2):
+        //   sigma' = min(1/100, 5/2000) = 1/400
+        //   factor4 = (1/100 - 1/400) / (1/100) = 3/4
+        //   factor3 = (1/400 - (1/1000)*(3/4)) / (1/100) = 7/40
+        //   factor2 = 1/400 + (1/1000)*(3/10)*(7/40) = 1021/400_000
+        //   floor(1_000_000_000 * 1021/400_000) = 2_552_500
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                sigma.clone(),
+                p_r.clone(),
+                Some(ratio!(5, 2))
+            ),
+            2_552_500
+        );
+
+        // Non-binding cap (10): sigma' = min(1/100, 10/1000) = 1/100 -> 10_300_000
+        assert_eq!(
+            pool_maximal_rewards(r, nopt, a0, sigma, p_r, Some(ratio!(10))),
+            10_300_000
+        );
+    }
+
+    #[test]
+    fn test_effective_margin() {
+        let pool_margin = ratio!(5, 100);
+
+        assert_eq!(effective_margin(pool_margin.clone(), None), pool_margin);
+        assert_eq!(
+            effective_margin(pool_margin.clone(), Some(&ratio!(0))),
+            pool_margin
+        );
+        assert_eq!(
+            effective_margin(pool_margin.clone(), Some(&ratio!(3, 100))),
+            pool_margin
+        );
+        assert_eq!(
+            effective_margin(pool_margin.clone(), Some(&ratio!(5, 100))),
+            pool_margin
+        );
+        assert_eq!(
+            effective_margin(pool_margin, Some(&ratio!(20, 100))),
+            ratio!(20, 100)
+        );
     }
 }
