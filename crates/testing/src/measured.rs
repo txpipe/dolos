@@ -291,10 +291,6 @@ impl<Inner: ArchiveStore> ArchiveStore for MeasuredArchive<Inner> {
         self.inner.persist()
     }
 
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        self.inner.require_format(format)
-    }
-
     fn slot_by_block_hash(&self, hash: &[u8]) -> Result<Option<BlockSlot>, ArchiveError> {
         self.counters.exact_lookups.fetch_add(1, Ordering::Relaxed);
         self.inner.slot_by_block_hash(hash)
@@ -456,10 +452,6 @@ impl<Inner: StateStore> StateStore for MeasuredState<Inner> {
 
     fn persist(&self) -> Result<(), StateError> {
         self.inner.persist()
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        self.inner.require_format(format)
     }
 }
 

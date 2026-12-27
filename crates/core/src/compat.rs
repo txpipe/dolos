@@ -16,10 +16,9 @@ pub const SUPPORTED_CONTRACTS: &[&str] = &["v2-beta.6", "v2-beta.1"];
 pub const STORE_FORMAT_DIJKSTRA_PPARAMS: u32 = 2;
 
 /// The newest internal format this binary writes; it reads every format up
-/// to it. Each store records the minimum internal format needed to read it
-/// beside its identity, raising it in the same commit whenever a typed write
-/// introduces values an older format cannot decode, and durably raising it
-/// before an opaque snapshot restore or bulk log ingestion.
+/// to it. Each store records the internal format it was created under beside
+/// its identity, and a writable open durably raises an older recorded format
+/// to `STORE_FORMAT` before returning.
 pub const STORE_FORMAT: u32 = STORE_FORMAT_DIJKSTRA_PPARAMS;
 
 /// Whether this release opens a store that records `identity`.
