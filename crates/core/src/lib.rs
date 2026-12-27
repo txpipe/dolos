@@ -36,6 +36,7 @@ pub mod cbor;
 pub mod compat;
 pub mod config;
 pub mod crawl;
+pub mod dijkstra;
 pub mod import;
 pub mod indexes;
 pub mod keys;
@@ -49,6 +50,7 @@ pub mod wal;
 pub mod work_unit;
 
 pub use bootstrap::BootstrapExt;
+pub use dijkstra::DijkstraGenesis;
 pub use import::{seed_wal_from_state, ImportExt, ReplayProgress, WalSeed, WalSeedError};
 pub use submit::SubmitExt;
 pub use sync::SyncExt;
@@ -576,6 +578,7 @@ pub struct Genesis {
     pub shelley: pallas::interop::hardano::configs::shelley::GenesisFile,
     pub alonzo: pallas::interop::hardano::configs::alonzo::GenesisFile,
     pub conway: pallas::interop::hardano::configs::conway::GenesisFile,
+    pub dijkstra: Option<DijkstraGenesis>,
     pub shelley_hash: Hash<32>,
     pub force_protocol: Option<usize>,
 }
@@ -615,6 +618,7 @@ impl Genesis {
         shelley: impl AsRef<Path>,
         alonzo: impl AsRef<Path>,
         conway: impl AsRef<Path>,
+        dijkstra: Option<&Path>,
         force_protocol: Option<usize>,
     ) -> Result<Self, std::io::Error> {
         use pallas::interop::hardano::configs;
@@ -644,12 +648,16 @@ impl Genesis {
         let shelley = configs::shelley::from_file(shelley).map_err(named(shelley))?;
         let alonzo = configs::alonzo::from_file(alonzo).map_err(named(alonzo))?;
         let conway = configs::conway::from_file(conway).map_err(named(conway))?;
+        let dijkstra = dijkstra
+            .map(|path| DijkstraGenesis::from_file(path).map_err(named(path)))
+            .transpose()?;
 
         Ok(Self {
             byron,
             shelley,
             alonzo,
             conway,
+            dijkstra,
             force_protocol,
             shelley_hash,
         })
@@ -720,6 +728,12 @@ pub enum ChainError {
 
     #[error("the genesis starts at protocol version {0}, which this dolos can't fast-forward to")]
     UnsupportedStartingProtocol(u64),
+
+    #[error("cannot migrate protocol parameters from version {from} to {to}: this release of dolos does not support this transition; upgrade dolos and restart")]
+    UnsupportedProtocolTransition { from: u16, to: u16 },
+
+    #[error("cannot migrate protocol parameters from version {from} to {to}: no Dijkstra genesis is configured; set `chain.cardano.genesis.dijkstra_path` (for a custom network) or upgrade dolos to a release that embeds this network's Dijkstra genesis, then restart")]
+    MissingDijkstraGenesis { from: u16, to: u16 },
 
     #[error("no active epoch")]
     NoActiveEpoch,

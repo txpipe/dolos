@@ -135,6 +135,10 @@ pub struct WorkContext {
     /// The rows finalize moves to the final-row log, keyed under
     /// [`Self::final_row_slot`].
     pub finals: FinalRows,
+
+    /// Era transition collected and validated before any finalize deltas are
+    /// built.
+    era_transition: Option<commit::EraTransitionData>,
 }
 
 impl WorkContext {

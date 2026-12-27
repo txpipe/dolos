@@ -1,5 +1,5 @@
 use crate::{utils::float_to_rational, PParamValue, PParamsSet};
-use dolos_core::{BrokenInvariant, Genesis};
+use dolos_core::{ChainError, DijkstraGenesis, Genesis};
 use pallas::{
     crypto::hash::Hash,
     interop::hardano::configs::{alonzo, byron, conway, shelley},
@@ -203,6 +203,76 @@ pub fn into_conway(previous: &PParamsSet, genesis: &conway::GenesisFile) -> PPar
         ))
 }
 
+pub fn into_dijkstra(previous: &PParamsSet, genesis: &DijkstraGenesis) -> PParamsSet {
+    previous
+        .clone()
+        .with(Val::ProtocolVersion((12, 0)))
+        .with(Val::CostModelsPlutusV4(
+            genesis.plutus_v4_cost_model.clone(),
+        ))
+        .with(Val::MaxRefScriptSizePerBlock(
+            genesis.max_ref_script_size_per_block.into(),
+        ))
+        .with(Val::MaxRefScriptSizePerTx(
+            genesis.max_ref_script_size_per_tx.into(),
+        ))
+        .with(Val::RefScriptCostStride(
+            genesis.ref_script_cost_stride.get().into(),
+        ))
+        .with(Val::RefScriptCostMultiplier(
+            genesis.ref_script_cost_multiplier.clone(),
+        ))
+        .with(Val::MaxPledgeLeverage(genesis.max_pledge_leverage.clone()))
+        .with(Val::MinPoolMargin(genesis.min_pool_margin.clone()))
+        .with(Val::LeiosAnnouncementPeriodLength(
+            genesis.leios_announcement_period_length.into(),
+        ))
+        .with(Val::LeiosVotePeriodLength(
+            genesis.leios_vote_period_length.into(),
+        ))
+        .with(Val::LeiosDiffusionPeriodLength(
+            genesis.leios_diffusion_period_length.into(),
+        ))
+        .with(Val::LeiosCommitteeSize(genesis.leios_committee_size.into()))
+        .with(Val::LeiosQuorumStakeThreshold(
+            genesis.leios_quorum_stake_threshold.clone(),
+        ))
+        .with(Val::MaxEndorserBlockReferencesSize(
+            genesis.max_endorser_block_references_size.into(),
+        ))
+        .with(Val::MaxEndorserBlockTxsSize(
+            genesis.max_endorser_block_txs_size.into(),
+        ))
+        .with(Val::MaxEndorserBlockExUnits(
+            genesis.max_endorser_block_execution_units,
+        ))
+        .with(Val::MaxRefScriptSizePerEndorserBlock(
+            genesis.max_ref_script_size_per_endorser_block.into(),
+        ))
+        .with(Val::PerasMinCandidateBlockAge(
+            genesis.peras_min_candidate_block_age,
+        ))
+        .with(Val::PerasHealingFactor(
+            genesis.peras_healing_factor.clone(),
+        ))
+        .with(Val::PerasCertBoost(genesis.peras_cert_boost.into()))
+        .with(Val::PerasTargetCommitteeSize(
+            genesis.peras_target_committee_size.into(),
+        ))
+        .with(Val::PerasBootstrapRound(
+            genesis.peras_bootstrap_round.map(u64::from),
+        ))
+        .with(Val::PerasQuorumThresholdSafetyMargin(
+            genesis.peras_quorum_threshold_safety_margin.clone(),
+        ))
+        .with(Val::RefInputsCostPerMultiAssetByte(
+            genesis.ref_inputs_cost_per_multi_asset_byte,
+        ))
+        .with(Val::RefInputsCostPerDatumByte(
+            genesis.ref_inputs_cost_per_datum_byte,
+        ))
+}
+
 /// Increments the protocol version by 1 without changing any other fields
 pub fn intra_era_hardfork(current: &PParamsSet, target: u16) -> PParamsSet {
     current
@@ -211,7 +281,22 @@ pub fn intra_era_hardfork(current: &PParamsSet, target: u16) -> PParamsSet {
 }
 
 /// The highest protocol major `migrate_pparams_version` can reach.
-pub const LATEST_PROTOCOL: u16 = 11;
+pub const LATEST_PROTOCOL: u16 = 12;
+
+/// Check that a protocol transition from `from` to `to` is supported and that
+/// the genesis carries everything it needs, without mutating any state.
+pub fn validate_pparams_transition(
+    from: u16,
+    to: u16,
+    genesis: &Genesis,
+) -> Result<(), ChainError> {
+    match (from, to) {
+        (0..=10, _) if to == from + 1 => Ok(()),
+        (11, 12) if genesis.dijkstra.is_some() => Ok(()),
+        (11, 12) => Err(ChainError::MissingDijkstraGenesis { from, to }),
+        _ => Err(ChainError::UnsupportedProtocolTransition { from, to }),
+    }
+}
 
 // Source: https://github.com/cardano-foundation/CIPs/blob/master/CIP-0059/feature-table.md
 pub fn migrate_pparams_version(
@@ -219,36 +304,42 @@ pub fn migrate_pparams_version(
     to: u16,
     current: &PParamsSet,
     genesis: &Genesis,
-) -> PParamsSet {
+) -> Result<PParamsSet, ChainError> {
     debug!(from, to, "migrating pparams version");
 
     match (from, to) {
         // Protocol starts at version 0;
         // There was one intra-era "hard fork" in byron (even though they weren't called that yet)
-        (0, 1) => intra_era_hardfork(current, to),
+        (0, 1) => Ok(intra_era_hardfork(current, to)),
         // Protocol version 2 transitions from Byron to Shelley
-        (1, 2) => from_shelley_genesis(&genesis.shelley),
+        (1, 2) => Ok(from_shelley_genesis(&genesis.shelley)),
         // Two intra-era hard forks, named Allegra (3) and Mary (4); we don't have separate types
         // for these eras
-        (2, 3) => intra_era_hardfork(current, to),
-        (3, 4) => intra_era_hardfork(current, to),
+        (2, 3) => Ok(intra_era_hardfork(current, to)),
+        (3, 4) => Ok(intra_era_hardfork(current, to)),
         // Protocol version 5 transitions from Shelley (Mary, technically) to Alonzo
-        (4, 5) => into_alonzo(current, &genesis.alonzo),
+        (4, 5) => Ok(into_alonzo(current, &genesis.alonzo)),
         // One intra-era hard-fork in alonzo at protocol version 6
-        (5, 6) => intra_era_hardfork(current, to),
+        (5, 6) => Ok(intra_era_hardfork(current, to)),
         // Protocol version 7 transitions from Alonzo to Babbage
-        (6, 7) => into_babbage(current, &genesis.alonzo),
+        (6, 7) => Ok(into_babbage(current, &genesis.alonzo)),
         // One intra-era hard-fork in babbage at protocol version 8
-        (7, 8) => intra_era_hardfork(current, to),
+        (7, 8) => Ok(intra_era_hardfork(current, to)),
         // Protocol version 9 transitions from Babbage to Conway
-        (8, 9) => into_conway(current, &genesis.conway),
+        (8, 9) => Ok(into_conway(current, &genesis.conway)),
         // One intra-era hard-fork in conway at protocol version 10
-        (9, 10) => intra_era_hardfork(current, to),
+        (9, 10) => Ok(intra_era_hardfork(current, to)),
         // Van Rossem: intra-era hard-fork to protocol version 11
-        (10, 11) => intra_era_hardfork(current, to),
-        (from, to) => {
-            unimplemented!("don't know how to bump from version {from} to {to} (#1033)",)
+        (10, 11) => Ok(intra_era_hardfork(current, to)),
+        // Protocol version 12 transitions from Conway to Dijkstra
+        (11, 12) => {
+            let dijkstra = genesis
+                .dijkstra
+                .as_ref()
+                .ok_or(ChainError::MissingDijkstraGenesis { from, to })?;
+            Ok(into_dijkstra(current, dijkstra))
         }
+        (from, to) => Err(ChainError::UnsupportedProtocolTransition { from, to }),
     }
 }
 
@@ -257,11 +348,11 @@ pub fn force_pparams_version(
     genesis: &Genesis,
     from: u16,
     to: u16,
-) -> Result<PParamsSet, BrokenInvariant> {
+) -> Result<PParamsSet, ChainError> {
     let mut pparams = initial.clone();
 
     for from in from..to {
-        pparams = migrate_pparams_version(from, from + 1, &pparams, genesis);
+        pparams = migrate_pparams_version(from, from + 1, &pparams, genesis)?;
     }
 
     Ok(pparams)
@@ -304,8 +395,30 @@ mod tests {
 
         let genesis = load_genesis(&path);
         let initial = from_byron_genesis(&genesis.byron);
-        let result = force_pparams_version(&initial, &genesis, 0, LATEST_PROTOCOL).unwrap();
+        let result = force_pparams_version(&initial, &genesis, 0, 11).unwrap();
 
-        assert_eq!(result.protocol_major(), Some(LATEST_PROTOCOL));
+        assert_eq!(result.protocol_major(), Some(11));
+
+        let err = force_pparams_version(&initial, &genesis, 0, 12).unwrap_err();
+        assert!(matches!(
+            err,
+            ChainError::MissingDijkstraGenesis { from: 11, to: 12 }
+        ));
+    }
+
+    #[test]
+    fn migrate_rejects_unknown_transition_without_panicking() {
+        let path = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("test_data")
+            .join("mainnet")
+            .join("genesis");
+
+        let genesis = load_genesis(&path);
+        let initial = from_byron_genesis(&genesis.byron);
+        let err = migrate_pparams_version(12, 13, &initial, &genesis).unwrap_err();
+        assert!(matches!(
+            err,
+            ChainError::UnsupportedProtocolTransition { from: 12, to: 13 }
+        ));
     }
 }

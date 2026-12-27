@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 trait-variant.workspace = true
 itertools.workspace = true
@@ -32,6 +33,5 @@ bytes = "1.11"
 [dev-dependencies]
 futures-executor = "0.3.31"
 proptest = "1.7.0"
-serde_json.workspace = true
 dolos-testing = { path = "../testing" }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

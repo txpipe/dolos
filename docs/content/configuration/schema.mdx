@@ -238,9 +238,10 @@ The identity of a custom network: required with `network = "custom"`, and refuse
 | `shelley_path` | path, relative to the configuration file | required |
 | `alonzo_path` | path, relative to the configuration file | required |
 | `conway_path` | path, relative to the configuration file | required |
+| `dijkstra_path` | path, relative to the configuration file | none |
 | `force_protocol` | integer (protocol major version) | derived |
 
-The files follow the schema of the Haskell node's genesis files. Without `force_protocol`, a Shelley genesis whose `protocolVersion.major` is above 2 starts the chain at that version, and otherwise the chain starts on Byron. An explicit value always wins.
+The files follow the schema of the Haskell node's genesis files. `dijkstra_path` is optional while a chain stays at protocol 11 or below, and required to cross into protocol 12 (Dijkstra). Without `force_protocol`, a Shelley genesis whose `protocolVersion.major` is above 2 starts the chain at that version, and otherwise the chain starts on Byron. An explicit value always wins.
 
 ### `chain.cardano.custom_utxos`
 
@@ -270,6 +271,7 @@ byron_path = "./genesis/byron.json"
 shelley_path = "./genesis/shelley.json"
 alonzo_path = "./genesis/alonzo.json"
 conway_path = "./genesis/conway.json"
+dijkstra_path = "./genesis/dijkstra.json"
 force_protocol = 9
 
 [[chain.cardano.custom_utxos]]

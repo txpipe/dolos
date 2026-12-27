@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use dolos_cardano::networks::{KnownNetwork, ResolvedNetwork};
-use dolos_core::config::{ChainConfig, FjallPreset, GenesisConfig, RootConfig, StoreType};
+use dolos_core::config::{ChainConfig, FjallPreset, RootConfig, StoreType};
 use miette::{Context as _, IntoDiagnostic as _};
 use serde::Serialize;
 
@@ -344,13 +344,16 @@ fn write_genesis(config_file: &Path, args: &WriteGenesisArgs) -> miette::Result<
         None => configured_network(config_file)?,
     };
 
-    let files = GenesisConfig::in_dir(&args.dir);
-    let paths = [
+    let files = network.genesis_paths_in(&args.dir);
+    let mut paths = vec![
         &files.byron_path,
         &files.shelley_path,
         &files.alonzo_path,
         &files.conway_path,
     ];
+    if let Some(dijkstra) = files.dijkstra_path.as_ref() {
+        paths.push(dijkstra);
+    }
 
     let existing: Vec<String> = paths
         .iter()

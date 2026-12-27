@@ -1437,7 +1437,8 @@ impl dolos_core::EntityDelta for EpochTransition {
                 transition.new_version.into(),
                 current,
                 self.genesis.as_ref().expect("genesis not set"),
-            );
+            )
+            .expect("era transition validated before apply");
         }
     }
 
@@ -1562,7 +1563,8 @@ impl dolos_core::EntityDelta for EpochTransitionV2 {
                 transition.new_version.into(),
                 current,
                 self.genesis.as_ref().expect("genesis not set"),
-            );
+            )
+            .expect("era transition validated before apply");
         }
 
         // Open the EndStats slot for the new epoch with zeroed defaults.

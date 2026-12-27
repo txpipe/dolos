@@ -621,8 +621,26 @@ impl dolos_core::ChainLogic for CardanoLogic {
                 CardanoDelta::MintedBlocksInc(delta) => {
                     delta.epoch = epoch.expect("a minting delta has a block epoch");
                 }
-                CardanoDelta::EpochTransition(delta) => delta.genesis = Some(genesis.clone()),
-                CardanoDelta::EpochTransitionV2(delta) => delta.genesis = Some(genesis.clone()),
+                CardanoDelta::EpochTransition(delta) => {
+                    if let Some(transition) = &delta.era_transition {
+                        forks::validate_pparams_transition(
+                            transition.prev_version.into(),
+                            transition.new_version.into(),
+                            &genesis,
+                        )?;
+                    }
+                    delta.genesis = Some(genesis.clone());
+                }
+                CardanoDelta::EpochTransitionV2(delta) => {
+                    if let Some(transition) = &delta.era_transition {
+                        forks::validate_pparams_transition(
+                            transition.prev_version.into(),
+                            transition.new_version.into(),
+                            &genesis,
+                        )?;
+                    }
+                    delta.genesis = Some(genesis.clone());
+                }
                 _ => {}
             }
         }
@@ -703,11 +721,14 @@ pub fn load_test_genesis(env: &str) -> Genesis {
         .join("test_data")
         .join(env);
 
+    let dijkstra = test_data.join("genesis/dijkstra.json");
+
     Genesis::from_file_paths(
         test_data.join("genesis/byron.json"),
         test_data.join("genesis/shelley.json"),
         test_data.join("genesis/alonzo.json"),
         test_data.join("genesis/conway.json"),
+        dijkstra.exists().then_some(dijkstra.as_path()),
         None,
     )
     .unwrap()
