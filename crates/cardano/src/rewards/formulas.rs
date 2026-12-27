@@ -425,8 +425,33 @@ mod tests {
 
         // Non-binding cap (10): sigma' = min(1/100, 10/1000) = 1/100 -> 10_300_000
         assert_eq!(
-            pool_maximal_rewards(r, nopt, a0, sigma, p_r, Some(ratio!(10))),
+            pool_maximal_rewards(r.clone(), nopt, a0.clone(), sigma, p_r, Some(ratio!(10))),
             10_300_000
+        );
+
+        // Unsaturated pool with non-binding cap (sigma < z0 and cap * pR > sigma):
+        //   sigma = 1/2000, pR = 1/10_000 -> p' = 1/10_000
+        //   sigma' = min(min(1/2000, 1/100), 10/10_000) = 1/2000
+        //   factor4 = (1/100 - 1/2000) / (1/100) = 19/20
+        //   factor3 = (1/2000 - (1/10_000)*(19/20)) / (1/100) = 81/2000
+        //   factor2 = 1/2000 + (1/10_000)*(3/10)*(81/2000) = 100_243/200_000_000
+        //   floor(1_000_000_000 * 100_243/200_000_000) = 501_215
+        let unsat_sigma = ratio!(1, 2000);
+        let unsat_p_r = ratio!(1, 10_000);
+        assert_eq!(
+            pool_maximal_rewards(
+                r.clone(),
+                nopt,
+                a0.clone(),
+                unsat_sigma.clone(),
+                unsat_p_r.clone(),
+                None
+            ),
+            501_215
+        );
+        assert_eq!(
+            pool_maximal_rewards(r, nopt, a0, unsat_sigma, unsat_p_r, Some(ratio!(10))),
+            501_215
         );
     }
 

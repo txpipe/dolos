@@ -1073,4 +1073,228 @@ mod tests {
             (1_750_000, 8_550_000)
         );
     }
+
+    fn run_rupd_rewards(marked_pparams: PParamsSet, live_pparams: PParamsSet) -> (u64, u64) {
+        use crate::{
+            AccountKey, AccountState, DRepDelegation, EpochValue, PParamValue as V, PoolDelegation,
+            PoolKey, PoolSnapshot, PoolState, RollingStats, ShallowEpochValue,
+        };
+        use dolos_core::{Domain as _, StateStore as _, StateWriter as _};
+        use dolos_testing::toy_domain::ToyDomain;
+        use pallas::crypto::hash::Hash;
+        use pallas::ledger::primitives::RationalNumber;
+
+        const CURRENT_EPOCH: u64 = 4;
+
+        let domain = ToyDomain::new(None, None);
+
+        let pool = PoolHash::from([0x01; 28]);
+        let owner_hash = Hash::<28>::from([0x02; 28]);
+        let delegator_hash = Hash::<28>::from([0x03; 28]);
+        let owner = StakeCredential::AddrKeyhash(owner_hash);
+        let delegator = StakeCredential::AddrKeyhash(delegator_hash);
+
+        let mut reward_account = vec![0xe1];
+        reward_account.extend_from_slice(owner_hash.as_ref());
+
+        let pool_params = PoolParams {
+            vrf_keyhash: Hash::from([0u8; 32]),
+            pledge: 1_000_000_000,
+            cost: 300_000,
+            margin: RationalNumber {
+                numerator: 5,
+                denominator: 100,
+            },
+            reward_account,
+            pool_owners: vec![owner_hash],
+            relays: vec![],
+            pool_metadata: None,
+        };
+
+        let owner_stake = 1_000_000_000;
+        let delegator_stake = 9_000_000_000;
+        let total_pool_stake = owner_stake + delegator_stake;
+
+        let marked_pparams = marked_pparams.with(V::EpochLength(1000));
+        let live_pparams = live_pparams
+            .with(V::EpochLength(1000))
+            .with(V::ExpansionRate(RationalNumber {
+                numerator: 1,
+                denominator: 1000,
+            }))
+            .with(V::TreasuryGrowthRate(RationalNumber {
+                numerator: 0,
+                denominator: 1,
+            }));
+
+        let mut epoch = crate::load_epoch::<ToyDomain>(domain.state()).unwrap();
+        epoch.number = CURRENT_EPOCH;
+        // circulating() = 1_000_000_000_000, reserves = 1_300_000_000_000.
+        // With rho = 1/1000, tau = 0, eta = min(1, 100 / (0.05 * 1000)) = 1:
+        //   available_rewards = 1_300_000_000.
+        epoch.initial_pots = Pots {
+            utxos: 1_000_000_000_000,
+            reserves: 1_300_000_000_000,
+            ..Default::default()
+        };
+        epoch.pparams = ShallowEpochValue::from_parts(
+            CURRENT_EPOCH,
+            Some(live_pparams),
+            None,
+            Some(marked_pparams),
+            None,
+            None,
+        );
+        epoch.rolling = ShallowEpochValue::from_parts(
+            CURRENT_EPOCH,
+            Some(RollingStats::default()),
+            None,
+            Some(RollingStats {
+                non_overlay_blocks_minted: 100,
+                ..Default::default()
+            }),
+            None,
+            None,
+        );
+
+        let mark_snapshot = PoolSnapshot {
+            is_retired: false,
+            blocks_minted: 100,
+            params: pool_params.clone(),
+            is_new: false,
+            stake: None,
+            delegators: None,
+            live_pledge: None,
+        };
+        let go_snapshot = PoolSnapshot {
+            is_retired: false,
+            blocks_minted: 0,
+            params: pool_params,
+            is_new: false,
+            stake: Some(total_pool_stake),
+            delegators: Some(2),
+            live_pledge: Some(owner_stake),
+        };
+        let pool_state = PoolState {
+            operator: pool,
+            snapshot: EpochValue::from_parts(
+                CURRENT_EPOCH,
+                None,
+                None,
+                Some(mark_snapshot),
+                None,
+                Some(go_snapshot),
+            ),
+            retiring_epoch: None,
+            deposit: 0,
+            calidus: None,
+        };
+
+        let make_account = |credential: StakeCredential, utxo_sum: u64| AccountState {
+            registered_at: Some(0),
+            stake: EpochValue::from_parts(
+                CURRENT_EPOCH,
+                None,
+                None,
+                None,
+                None,
+                Some(crate::Stake {
+                    utxo_sum,
+                    rewards_sum: 0,
+                    withdrawals_sum: 0,
+                    utxo_sum_at_pointer_addresses: 0,
+                }),
+            ),
+            pool: EpochValue::from_parts(
+                CURRENT_EPOCH,
+                None,
+                None,
+                None,
+                None,
+                Some(PoolDelegation::Pool(pool)),
+            ),
+            drep: EpochValue::with_live(CURRENT_EPOCH, DRepDelegation::NotDelegated),
+            vote_delegated_at: None,
+            deregistered_at: None,
+            credential,
+            retired_pool: None,
+        };
+
+        let writer = domain.state().start_writer().unwrap();
+        writer.write_entity_typed(&(), &epoch).unwrap();
+        writer
+            .write_entity_typed(&PoolKey(pool), &pool_state)
+            .unwrap();
+        writer
+            .write_entity_typed(
+                &AccountKey::from(&owner),
+                &make_account(owner.clone(), owner_stake),
+            )
+            .unwrap();
+        writer
+            .write_entity_typed(
+                &AccountKey::from(&delegator),
+                &make_account(delegator.clone(), delegator_stake),
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        let work = crate::rupd::RupdWork::load::<ToyDomain>(domain.state(), &domain.genesis())
+            .expect("RupdWork::load");
+        assert_eq!(work.reward_epochs(), Some((1, 3)));
+        assert_eq!(work.incentives.available_rewards, 1_300_000_000);
+        assert_eq!(work.pots.circulating(), 1_000_000_000_000);
+
+        let reward_map = define_rewards(&work).unwrap();
+        let owner_reward = reward_map
+            .pending
+            .get(&owner)
+            .map(Reward::total_value)
+            .unwrap_or(0);
+        let delegator_reward = reward_map
+            .pending
+            .get(&delegator)
+            .map(Reward::total_value)
+            .unwrap_or(0);
+
+        (owner_reward, delegator_reward)
+    }
+
+    #[test]
+    fn rupd_load_uses_marked_dijkstra_reward_params() {
+        use crate::PParamValue as V;
+        use pallas::ledger::primitives::RationalNumber;
+
+        let active = |base: PParamsSet| {
+            base.with(V::MaxPledgeLeverage(Some(RationalNumber {
+                numerator: 5,
+                denominator: 1,
+            })))
+            .with(V::MinPoolMargin(RationalNumber {
+                numerator: 20,
+                denominator: 100,
+            }))
+        };
+        let neutral = |base: PParamsSet| {
+            base.with(V::MaxPledgeLeverage(None))
+                .with(V::MinPoolMargin(RationalNumber {
+                    numerator: 0,
+                    denominator: 1,
+                }))
+        };
+
+        // Marked active, live neutral -> pays marked result (1_653_800, 3_481_200),
+        // not live neutral (1_750_000, 8_550_000).
+        assert_eq!(
+            run_rupd_rewards(active(base_pparams(12)), neutral(base_pparams(12))),
+            (1_653_800, 3_481_200)
+        );
+
+        // Marked neutral, live active -> pays marked neutral result (1_750_000,
+        // 8_550_000), ignoring live values.
+        assert_eq!(
+            run_rupd_rewards(neutral(base_pparams(12)), active(base_pparams(12))),
+            (1_750_000, 8_550_000)
+        );
+    }
 }
