@@ -228,11 +228,6 @@ pub trait ArchiveWriter: Send + Sync + 'static {
         key: &E::Key,
         entity: &E,
     ) -> Result<(), ArchiveError> {
-        let required = entity.required_store_format();
-        if required > 1 {
-            self.require_format(required)?;
-        }
-
         let (ns, raw) = E::encode_entity(entity);
 
         self.write_log(ns, &LogKey::of(slot, key), &raw)
@@ -270,15 +265,6 @@ pub trait ArchiveWriter: Send + Sync + 'static {
         key: &[u8],
         slot: BlockSlot,
     ) -> Result<(), ArchiveError>;
-
-    /// Raise the store's recorded minimum internal format to at least `format`
-    /// in the same commit as the writes that require it.
-    ///
-    /// Never lowers the recorded format; backends that do not record a format
-    /// ignore this.
-    fn require_format(&self, _format: u32) -> Result<(), ArchiveError> {
-        Ok(())
-    }
 
     fn commit(self) -> Result<(), ArchiveError>;
 }
@@ -329,10 +315,6 @@ impl<A: ArchiveStore> ArchiveIngest for BatchIngest<'_, A> {
         rows: Vec<(LogKey, EntityValue)>,
     ) -> Result<(), ArchiveError> {
         let writer = self.0.start_writer()?;
-
-        if !rows.is_empty() {
-            writer.require_format(crate::compat::STORE_FORMAT)?;
-        }
 
         for (key, value) in &rows {
             writer.write_log(ns, key, value)?;
@@ -585,16 +567,6 @@ pub trait ArchiveStore: Clone + Send + Sync + 'static {
     /// the call. A backend whose commits are already durable, or that holds
     /// nothing on disk, returns `Ok`.
     fn persist(&self) -> Result<(), ArchiveError>;
-
-    /// Raise the store's recorded minimum internal format to at least `format`
-    /// durably before returning.
-    ///
-    /// Never lowers the recorded format; backends that do not record a format,
-    /// or stores without a recorded format key, ignore this. Used by opaque
-    /// bulk ingestion and snapshot restore paths that bypass typed log writers.
-    fn require_format(&self, _format: u32) -> Result<(), ArchiveError> {
-        Ok(())
-    }
 
     /// Start writing one ascending restore layer ([`ArchiveIngest`]).
     ///

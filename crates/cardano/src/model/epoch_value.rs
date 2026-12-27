@@ -229,20 +229,6 @@ where
         self.next.as_mut()
     }
 
-    /// Every populated slot in this versioned value (`next`, `live`, `mark`,
-    /// `set`, `go`).
-    pub fn iter_values(&self) -> impl Iterator<Item = &T> {
-        [
-            self.next.as_ref(),
-            self.live.as_ref(),
-            self.mark.as_ref(),
-            self.set.as_ref(),
-            self.go.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-    }
-
     /// Schedules the next value to be applied on the next epoch transition
     pub fn schedule(&mut self, current_epoch: Epoch, next: Option<T>) {
         #[cfg(feature = "strict")]
