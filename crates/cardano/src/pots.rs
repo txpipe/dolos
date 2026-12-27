@@ -413,6 +413,7 @@ pub fn apply_shelley_delta(mut pots: Pots, incentives: &EpochIncentives, delta: 
 
     // rewards pot
     pots.rewards = add!(pots.rewards, delta.effective_rewards);
+    pots.rewards = add!(pots.rewards, delta.direct_deposits);
     pots.rewards = sub!(pots.rewards, delta.withdrawals);
     pots.rewards = add!(
         pots.rewards,
@@ -422,7 +423,6 @@ pub fn apply_shelley_delta(mut pots: Pots, incentives: &EpochIncentives, delta: 
     pots.rewards = add!(pots.rewards, delta.reserve_mirs);
     pots.rewards = add!(pots.rewards, delta.treasury_mirs);
     pots.rewards = add!(pots.rewards, delta.treasury_withdrawals);
-    pots.rewards = add!(pots.rewards, delta.direct_deposits);
 
     // we don't need to return account deposit refunds to the rewards pot because
     // these refunds are returned directly as utxos in the deregistration
@@ -730,6 +730,32 @@ mod tests {
         assert_eq!(after.reserves, pots.reserves);
         assert_eq!(after.treasury, pots.treasury);
         assert_eq!(after.fees, pots.fees);
+    }
+
+    #[test]
+    fn direct_deposits_can_be_withdrawn_in_the_same_epoch() {
+        for (opening_rewards, deposit, withdrawal) in
+            [(0, 250, 250), (100, 250, 350), (0, 250, 100)]
+        {
+            let pots = Pots {
+                utxos: MAX_SUPPLY - opening_rewards,
+                rewards: opening_rewards,
+                ..Default::default()
+            };
+            let delta = PotDelta {
+                produced_utxos: withdrawal,
+                consumed_utxos: deposit,
+                direct_deposits: deposit,
+                withdrawals: withdrawal,
+                ..PotDelta::neutral(12, 12)
+            };
+
+            let after = apply_delta(pots.clone(), &EpochIncentives::default(), &delta);
+
+            assert_eq!(after.rewards, opening_rewards + deposit - withdrawal);
+            assert_eq!(after.utxos, pots.utxos - deposit + withdrawal);
+            assert!(after.is_consistent(MAX_SUPPLY));
+        }
     }
 
     // TODO: add property based testing that ensures that the pots are
