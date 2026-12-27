@@ -163,7 +163,9 @@ impl BlockVisitor for EpochStateVisitor {
         self.stats_delta.as_mut().unwrap().block_fees += fees;
         self.stats_delta.as_mut().unwrap().tx_count += 1;
 
-        if let Some(donation) = pallas_extras::tx_treasury_donation(tx) {
+        // Failed transactions contribute collateral, but no body donation.
+        if tx.is_valid() {
+            let donation = pallas_extras::tx_treasury_donation(tx).unwrap_or_default();
             self.stats_delta.as_mut().unwrap().treasury_donations += donation;
         }
 

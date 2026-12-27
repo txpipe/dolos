@@ -1387,3 +1387,38 @@ fn unknown_era_block_returns_typed_error_without_mutating_store() {
         .collect();
     assert!(!eras.is_empty());
 }
+
+#[test]
+fn phase_two_invalid_dijkstra_donation_is_not_counted() {
+    let genesis = Arc::new(preview_at_protocol_12());
+    let domain = ToyDomain::new_with_genesis(genesis, None, None);
+
+    let mut valid_body = empty_dijkstra_body();
+    valid_body.donation = Some(PositiveCoin::try_from(5_000_000).unwrap());
+    let (valid_point, valid_block) = make_dijkstra_block(
+        100,
+        1,
+        None,
+        vec![(valid_body, empty_dijkstra_witness(), true)],
+    );
+    domain.roll_forward(valid_block).unwrap();
+    let before_invalid = snapshot_domain(&domain);
+
+    let mut invalid_body = empty_dijkstra_body();
+    invalid_body.donation = Some(PositiveCoin::try_from(13_000_000).unwrap());
+    invalid_body.total_collateral = Some(250_000);
+    let (_, invalid_block) = make_dijkstra_block(
+        110,
+        2,
+        valid_point.hash(),
+        vec![(invalid_body, empty_dijkstra_witness(), false)],
+    );
+    domain.roll_forward(invalid_block).unwrap();
+
+    let epoch = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+    assert_eq!(epoch.rolling.unwrap_live().treasury_donations, 5_000_000);
+    assert_eq!(epoch.rolling.unwrap_live().gathered_fees, 420_000);
+
+    assert_eq!(domain.rollback(&valid_point).unwrap(), 1);
+    assert_eq!(snapshot_domain(&domain), before_invalid);
+}
