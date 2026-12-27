@@ -391,6 +391,13 @@ impl StateStore for FaultyStateStore {
         }
         self.inner.persist()
     }
+
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        if self.should_fault() {
+            return Err(self.fault_err());
+        }
+        self.inner.require_format(format)
+    }
 }
 
 pub struct FaultyStateWriter {
@@ -647,6 +654,13 @@ impl ArchiveStore for FaultyArchiveStore {
             return Err(self.fault_err());
         }
         self.inner.persist()
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        if self.should_fault() {
+            return Err(self.fault_err());
+        }
+        self.inner.require_format(format)
     }
 
     fn slot_by_block_hash(&self, hash: &[u8]) -> Result<Option<BlockSlot>, ArchiveError> {

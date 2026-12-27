@@ -2284,6 +2284,10 @@ impl<S: ArchiveStore> ArchiveStore for Counted<S> {
         self.inner.persist()
     }
 
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        self.inner.require_format(format)
+    }
+
     fn slot_by_block_hash(&self, hash: &[u8]) -> Result<Option<BlockSlot>, ArchiveError> {
         self.inner.slot_by_block_hash(hash)
     }
@@ -8151,6 +8155,10 @@ mod boundary_preparation {
 
         fn persist(&self) -> Result<(), ArchiveError> {
             self.inner.persist()
+        }
+
+        fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+            self.inner.require_format(format)
         }
 
         fn slot_by_block_hash(&self, hash: &[u8]) -> Result<Option<BlockSlot>, ArchiveError> {

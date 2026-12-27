@@ -17,8 +17,9 @@ pub const STORE_FORMAT_DIJKSTRA_PPARAMS: u32 = 2;
 
 /// The newest internal format this binary writes; it reads every format up
 /// to it. Each store records the minimum internal format needed to read it
-/// beside its identity, raising it in the same commit whenever a write
-/// introduces values an older format cannot decode.
+/// beside its identity, raising it in the same commit whenever a typed write
+/// introduces values an older format cannot decode, and durably raising it
+/// before an opaque snapshot restore or bulk log ingestion.
 pub const STORE_FORMAT: u32 = STORE_FORMAT_DIJKSTRA_PPARAMS;
 
 /// Whether this release opens a store that records `identity`.

@@ -366,6 +366,10 @@ impl<A: ArchiveStore> ArchiveStore for RecordedArchive<A> {
         Ok(())
     }
 
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        self.inner.require_format(format)
+    }
+
     fn start_ingest(&self) -> Result<Box<dyn ArchiveIngest + '_>, ArchiveError> {
         if self.journal.batched {
             return Ok(Box::new(BatchIngest::new(self)));
@@ -581,6 +585,10 @@ impl<S: StateStore> StateStore for RecordedState<S> {
         self.journal.log(Op::StatePersist);
 
         Ok(())
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        self.inner.require_format(format)
     }
 }
 

@@ -210,6 +210,26 @@ impl StateStore {
         Ok(())
     }
 
+    /// Raise the store's recorded internal format to at least `format` durably
+    /// before returning.
+    ///
+    /// Never lowers the recorded format, and leaves unmarked stores (those
+    /// without a recorded format key) untouched.
+    pub fn require_format(&self, format: u32) -> Result<(), Error> {
+        self.writable()?;
+
+        let Some(persisted) = self.format()? else {
+            return Ok(());
+        };
+        if format > persisted {
+            let mut batch = self.db.batch();
+            batch.insert(&self.cursor, FORMAT_KEY, format.to_be_bytes());
+            batch.durability(Some(PersistMode::SyncAll)).commit()?;
+        }
+
+        Ok(())
+    }
+
     /// Refuse a write on a store opened read-only.
     fn writable(&self) -> Result<(), Error> {
         match self.view {
@@ -546,6 +566,10 @@ impl CoreStateStore for StateStore {
 
         Ok(())
     }
+
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        StateStore::require_format(self, format).map_err(StateError::from)
+    }
 }
 
 #[cfg(test)]
@@ -720,6 +744,41 @@ mod tests {
         assert_eq!(store.identity().unwrap().as_deref(), Some("v2-beta.1"));
         assert_eq!(store.format().unwrap(), Some(2));
         assert_eq!(store.read_cursor().unwrap(), Some(ChainPoint::Origin));
+    }
+
+    #[test]
+    fn store_require_format_raises_durably_leaves_unmarked_and_refuses_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = dir.path().join("marked");
+        let unmarked = dir.path().join("unmarked");
+
+        {
+            let store = StateStore::open(&marked, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+            store.require_format(2).unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+            // Never lowers an already-higher format.
+            store.require_format(1).unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+        }
+
+        // Survives reopen without shutdown (committed with SyncAll).
+        let reopened = StateStore::open(&marked, Preset::Standard).unwrap();
+        assert_eq!(reopened.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(reopened.format().unwrap(), Some(2));
+        reopened.shutdown().unwrap();
+        drop(reopened);
+
+        // Read-only view refuses format mutations.
+        let view = StateStore::open_view(&marked, Preset::Standard).unwrap();
+        assert!(matches!(view.require_format(3), Err(Error::ReadOnly)));
+        drop(view);
+
+        // Unmarked store stays unmarked.
+        let store = StateStore::open(&unmarked, Preset::Standard).unwrap();
+        store.require_format(2).unwrap();
+        assert_eq!(store.identity().unwrap(), None);
+        assert_eq!(store.format().unwrap(), None);
     }
 
     /// A cursor committed and persisted is there when the store is reopened

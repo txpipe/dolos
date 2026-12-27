@@ -399,6 +399,26 @@ impl ArchiveStore {
         Ok(())
     }
 
+    /// Raise the store's recorded internal format to at least `format` durably
+    /// before returning.
+    ///
+    /// Never lowers the recorded format, and leaves unmarked stores (those
+    /// without a recorded format key) untouched.
+    pub fn require_format(&self, format: u32) -> Result<(), Error> {
+        self.writable()?;
+
+        let Some(persisted) = self.format()? else {
+            return Ok(());
+        };
+        if format > persisted {
+            let mut batch = self.db.batch();
+            batch.insert(&self.meta, FORMAT_KEY, format.to_be_bytes());
+            batch.durability(Some(PersistMode::SyncAll)).commit()?;
+        }
+
+        Ok(())
+    }
+
     /// The newest block the index locates, without reading its frame: its
     /// slot and the location of that slot's canonical block, as the tip read
     /// takes them.
@@ -1567,6 +1587,10 @@ impl CoreArchiveStore for ArchiveStore {
         Ok(())
     }
 
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        ArchiveStore::require_format(self, format).map_err(ArchiveError::from)
+    }
+
     /// Ingested runs for `archive-blocks` and `archive-logs` ([`ingest`]);
     /// a finished run's tables and version are synced by `finish`.
     fn start_ingest(&self) -> Result<Box<dyn ArchiveIngest + '_>, ArchiveError> {
@@ -2237,6 +2261,69 @@ mod tests {
         assert_eq!(store.format().unwrap(), Some(2));
         let rows = store.read_logs("logs", &[&LogKey::of(10, &1u32)]).unwrap();
         assert_eq!(rows, vec![Some(vec![42])]);
+    }
+
+    #[test]
+    fn store_require_format_raises_durably_leaves_unmarked_and_refuses_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = dir.path().join("marked");
+        let unmarked = dir.path().join("unmarked");
+
+        {
+            let store = ArchiveStore::open(schema(), &marked, None, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+            store.require_format(2).unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+            store.require_format(1).unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+        }
+
+        let reopened = ArchiveStore::open(schema(), &marked, None, Preset::Standard).unwrap();
+        assert_eq!(reopened.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(reopened.format().unwrap(), Some(2));
+        reopened.shutdown().unwrap();
+        drop(reopened);
+
+        let view = ArchiveStore::open_view(schema(), &marked, None, Preset::Standard).unwrap();
+        assert!(matches!(view.require_format(3), Err(Error::ReadOnly)));
+        drop(view);
+
+        let store = ArchiveStore::open(schema(), &unmarked, None, Preset::Standard).unwrap();
+        store.require_format(2).unwrap();
+        assert_eq!(store.identity().unwrap(), None);
+        assert_eq!(store.format().unwrap(), None);
+    }
+
+    #[test]
+    fn batch_ingest_logs_raises_format_atomically() {
+        use dolos_core::{compat::STORE_FORMAT, ArchiveIngest as _, BatchIngest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+
+        {
+            let store = ArchiveStore::open(schema(), &path, None, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+
+            let mut ingest = BatchIngest::new(&store);
+            ingest.logs("logs", vec![]).unwrap();
+            assert_eq!(store.format().unwrap(), Some(1));
+
+            ingest
+                .logs("logs", vec![(LogKey::of(10, &1u32), vec![7])])
+                .unwrap();
+            Box::new(ingest).finish().unwrap();
+            assert_eq!(store.format().unwrap(), Some(STORE_FORMAT));
+        }
+
+        let reopened = ArchiveStore::open(schema(), &path, None, Preset::Standard).unwrap();
+        assert_eq!(reopened.format().unwrap(), Some(STORE_FORMAT));
+        assert_eq!(
+            reopened
+                .read_logs("logs", &[&LogKey::of(10, &1u32)])
+                .unwrap(),
+            vec![Some(vec![7])]
+        );
     }
 
     /// Blocks committed and persisted are there when the archive is reopened

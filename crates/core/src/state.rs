@@ -494,6 +494,16 @@ pub trait StateStore: Sized + Send + Sync + Clone {
     /// lose a commit that returned before the call. A backend whose commits
     /// are already durable, or that holds nothing on disk, returns `Ok`.
     fn persist(&self) -> Result<(), StateError>;
+
+    /// Raise the store's recorded minimum internal format to at least `format`
+    /// durably before returning.
+    ///
+    /// Never lowers the recorded format; backends that do not record a format,
+    /// or stores without a recorded format key, ignore this. Used by opaque
+    /// restore paths that bypass typed entity encoders.
+    fn require_format(&self, _format: u32) -> Result<(), StateError> {
+        Ok(())
+    }
 }
 
 pub fn load_entity_chunk<D: Domain>(

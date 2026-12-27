@@ -2079,6 +2079,14 @@ impl CoreStateStore for StateStoreBackend {
             Self::Memory(s) => s.persist(),
         }
     }
+
+    fn require_format(&self, format: u32) -> Result<(), StateError> {
+        match self {
+            Self::Redb(s) => s.require_format(format),
+            Self::Fjall(s) => CoreStateStore::require_format(s, format),
+            Self::Memory(s) => s.require_format(format),
+        }
+    }
 }
 
 // ============================================================================
@@ -2844,6 +2852,16 @@ impl CoreArchiveStore for ArchiveStoreBackend {
             Self::Fjall(s) => CoreArchiveStore::persist(s),
             Self::EntityReads(_) => CoreArchiveStore::persist(&NoOpArchiveStore),
             Self::NoOp(s) => CoreArchiveStore::persist(s),
+        }
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        match self {
+            Self::Memory(s) => CoreArchiveStore::require_format(s, format),
+            Self::LogsOnly(inner) => CoreArchiveStore::require_format(inner.as_ref(), format),
+            Self::Fjall(s) => CoreArchiveStore::require_format(s, format),
+            Self::EntityReads(_) => CoreArchiveStore::require_format(&NoOpArchiveStore, format),
+            Self::NoOp(s) => CoreArchiveStore::require_format(s, format),
         }
     }
 
@@ -4040,6 +4058,242 @@ mod tests {
             s_raw.shutdown().unwrap();
             a_raw.shutdown().unwrap();
         }
+    }
+
+    /// Restoring a snapshot carrying Dijkstra parameter variants into existing
+    /// empty `v2-beta.1` format-1 stores (as an earlier failed bootstrap leaves
+    /// behind) raises both stores to `STORE_FORMAT_DIJKSTRA_PPARAMS` so an
+    /// older format-1 binary refuses both at open while the current binary
+    /// admits them and decodes the restored parameters.
+    #[test]
+    fn restoring_snapshot_into_existing_format_1_stores_raises_format_and_refuses_downgrade() {
+        use dolos_cardano::{EpochState, PParamValue};
+        use dolos_core::{
+            compat::STORE_FORMAT_DIJKSTRA_PPARAMS, import::ImportExt as _, ArchiveWriter as _,
+            Domain as _, StateWriter as _,
+        };
+        use dolos_testing::{
+            blocks::make_conway_block_with_prev,
+            synthetic::{
+                build_synthetic_blocks, seed_epoch_logs, seed_reward_logs, SyntheticBlockConfig,
+            },
+            toy_domain::{MemoryStores, ToyDomain},
+        };
+        use pallas::ledger::traverse::MultiEraBlock;
+        use std::sync::Arc;
+
+        // 1. Build a boundary snapshot carrying Dijkstra parameter variants in both
+        //    `EpochState` state and its archive log.
+        let genesis = Arc::new(dolos_cardano::include::preview::load());
+        let (blocks, vectors, chain_config) = build_synthetic_blocks(SyntheticBlockConfig {
+            block_count: 5,
+            txs_per_block: 3,
+            slot: 100,
+            ..Default::default()
+        });
+        let domain: ToyDomain<MemoryStores> =
+            ToyDomain::with_backend(genesis.clone(), chain_config, None, None);
+        domain.import_blocks(blocks).unwrap();
+        seed_epoch_logs(&domain, &[0]).unwrap();
+        seed_reward_logs(&domain, &vectors.stake_address, &vectors.pool_id, &[0]).unwrap();
+
+        let summary = dolos_cardano::eras::load_chain_summary_from_state(domain.state()).unwrap();
+        let boundary = summary.epoch_start(1);
+        let (_, tip) = domain.archive().get_tip().unwrap().unwrap();
+        let tip = MultiEraBlock::decode(&tip).unwrap();
+        let (last, last_body) =
+            make_conway_block_with_prev(boundary - 1, Some(tip.hash()), tip.number() + 1);
+        let (first, first_body) =
+            make_conway_block_with_prev(boundary, last.hash(), tip.number() + 2);
+        let aw = domain.archive().start_writer().unwrap();
+        aw.apply(&last, &last_body).unwrap();
+        aw.apply(&first, &first_body).unwrap();
+        aw.commit().unwrap();
+
+        let mut epoch = domain
+            .state()
+            .read_entity_typed::<EpochState>(&())
+            .unwrap()
+            .unwrap();
+        let updated = epoch
+            .pparams
+            .unwrap_live()
+            .clone()
+            .with(PParamValue::MaxRefScriptSizePerBlock(1_048_576));
+        epoch.pparams.replace(updated, epoch.number);
+
+        let sw = domain.state().start_writer().unwrap();
+        sw.write_entity_typed(&(), &epoch).unwrap();
+        sw.set_cursor(first).unwrap();
+        sw.commit().unwrap();
+
+        let aw = domain.archive().start_writer().unwrap();
+        aw.write_log_typed(summary.epoch_start(0), &(), &epoch)
+            .unwrap();
+        aw.commit().unwrap();
+
+        let snapshot_dir = tempfile::tempdir().unwrap();
+        let plan = dolos_snapshot::export::plan(
+            domain.state(),
+            u64::from(genesis.network_magic()),
+            dolos_cardano::mutable_slots(&genesis),
+        )
+        .unwrap();
+        dolos_snapshot::export::publish(
+            snapshot_dir.path(),
+            &plan,
+            domain.archive(),
+            domain.state(),
+            &dolos_snapshot::progress::Observer::silent(),
+        )
+        .unwrap();
+
+        // 2. Pre-create empty `v2-beta.1` format-1 stores on disk.
+        let temp = tempfile::tempdir().unwrap();
+        let config = config_over(&temp.path().join("data"));
+        let state_path = config.storage.state_path().unwrap();
+        let archive_path = config.storage.archive_path().unwrap();
+
+        {
+            let state_raw =
+                dolos_fjall::StateStore::open(&state_path, dolos_fjall::Preset::Standard).unwrap();
+            state_raw.record_identity("v2-beta.1", 1).unwrap();
+            state_raw.shutdown().unwrap();
+
+            let archive_raw = dolos_fjall::archive::ArchiveStore::open(
+                dolos_cardano::model::build_log_schema(),
+                &archive_path,
+                None,
+                dolos_fjall::Preset::Standard,
+            )
+            .unwrap();
+            archive_raw.record_identity("v2-beta.1", 1).unwrap();
+            archive_raw.shutdown().unwrap();
+        }
+
+        // `inspect_storage` sees empty stores, and restore through the real
+        // backend adapters raises both to format 2.
+        let inspected = inspect_storage(&config).unwrap();
+        assert!(inspected.cursor.is_none());
+        assert!(inspected.held.is_empty());
+
+        {
+            let state = open_state_store(&config).unwrap();
+            let archive = open_archive_store(&config).unwrap();
+            assert_eq!(state.format().unwrap(), Some(1));
+            assert_eq!(archive.format().unwrap(), Some(1));
+
+            let blocks_dir = snapshot_dir
+                .path()
+                .join(dolos_snapshot::restore::BLOCKS_REPOSITORY);
+            dolos_snapshot::restore::execute(
+                dolos_snapshot::restore::Input::Directory {
+                    path: &snapshot_dir
+                        .path()
+                        .join(dolos_snapshot::restore::DOLOS_REPOSITORY),
+                    blocks: blocks_dir.exists().then_some(blocks_dir.as_path()),
+                },
+                dolos_snapshot::restore::Restoring {
+                    network_magic: u64::from(genesis.network_magic()),
+                    max_history: config.history.max_slots(),
+                    storage_path: &config.storage.path,
+                    resume: false,
+                    skip_space_check: true,
+                    journals: 0,
+                    read_ahead: None,
+                    source: None,
+                },
+                dolos_snapshot::restore::Target::new(&archive, &state),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(state.identity().unwrap().as_deref(), Some("v2-beta.1"));
+            assert_eq!(state.format().unwrap(), Some(STORE_FORMAT_DIJKSTRA_PPARAMS));
+            assert_eq!(archive.identity().unwrap().as_deref(), Some("v2-beta.1"));
+            assert_eq!(
+                archive.format().unwrap(),
+                Some(STORE_FORMAT_DIJKSTRA_PPARAMS)
+            );
+            state.shutdown().unwrap();
+            archive.shutdown().unwrap();
+        }
+
+        // 3. An older format-1 binary refuses both restored stores at open.
+        {
+            let s = dolos_fjall::StateStore::open_view(&state_path, dolos_fjall::Preset::Standard)
+                .unwrap();
+            let state_res = admit_with_max_format::<StateError>(
+                "state",
+                &state_path,
+                s.identity().unwrap(),
+                || s.format(),
+                || s.holds_data(),
+                |_, _| Ok(()),
+                1,
+            );
+            assert!(matches!(
+                state_res,
+                Err(StateError::IncompatibleStore(IncompatibleStore {
+                    store: "state",
+                    found: Some(ref id),
+                    found_format: Some(STORE_FORMAT_DIJKSTRA_PPARAMS),
+                    ..
+                })) if id == "v2-beta.1"
+            ));
+            drop(s);
+
+            let a = dolos_fjall::archive::ArchiveStore::open_view(
+                dolos_cardano::model::build_log_schema(),
+                &archive_path,
+                None,
+                dolos_fjall::Preset::Standard,
+            )
+            .unwrap();
+            let archive_res = admit_with_max_format::<ArchiveError>(
+                "archive",
+                &archive_path,
+                a.identity().unwrap(),
+                || a.format(),
+                || a.holds_data(),
+                |_, _| Ok(()),
+                1,
+            );
+            assert!(matches!(
+                archive_res,
+                Err(ArchiveError::IncompatibleStore(IncompatibleStore {
+                    store: "archive",
+                    found: Some(ref id),
+                    found_format: Some(STORE_FORMAT_DIJKSTRA_PPARAMS),
+                    ..
+                })) if id == "v2-beta.1"
+            ));
+            drop(a);
+        }
+
+        // 4. Current binary opens both stores and decodes the Dijkstra values.
+        let state = open_state_store(&config).unwrap();
+        let archive = open_archive_store(&config).unwrap();
+        let restored_epoch = state.read_entity_typed::<EpochState>(&()).unwrap().unwrap();
+        assert_eq!(
+            restored_epoch
+                .pparams
+                .unwrap_live()
+                .max_ref_script_size_per_block(),
+            Some(1_048_576)
+        );
+        let archived_epochs: Vec<_> = archive
+            .iter_logs_typed::<EpochState>(None)
+            .unwrap()
+            .map(|r| r.unwrap().2)
+            .collect();
+        assert!(archived_epochs.iter().any(|e| e
+            .pparams
+            .unwrap_live()
+            .max_ref_script_size_per_block()
+            == Some(1_048_576)));
+        state.shutdown().unwrap();
+        archive.shutdown().unwrap();
     }
 
     /// The identity is the only input: every configuration a node could be

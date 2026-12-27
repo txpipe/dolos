@@ -173,6 +173,9 @@ pub struct Ingest<'a> {
     /// The last slot written and its locations: a slot's second block follows
     /// its first before that run is visible.
     last_block: Option<(BlockSlot, Vec<BlockLocation>)>,
+    /// Whether this ingest has already ensured `archive-meta` records at least
+    /// `STORE_FORMAT` before ingesting opaque log rows.
+    logs_format_checked: bool,
 }
 
 impl<'a> Ingest<'a> {
@@ -182,6 +185,7 @@ impl<'a> Ingest<'a> {
             blocks: Run::new(&store.blocks, keyspace_names::BLOCKS, guard),
             logs: Run::new(&store.logs, keyspace_names::LOGS, guard),
             last_block: None,
+            logs_format_checked: false,
         }
     }
 }
@@ -233,6 +237,16 @@ impl ArchiveIngest for Ingest<'_> {
         rows: Vec<(LogKey, EntityValue)>,
     ) -> Result<(), ArchiveError> {
         self.store.check_namespace(ns)?;
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        if !self.logs_format_checked {
+            self.store
+                .require_format(dolos_core::compat::STORE_FORMAT)?;
+            self.logs_format_checked = true;
+        }
 
         for (key, value) in &rows {
             self.logs
@@ -513,5 +527,59 @@ mod tests {
         assert!(read
             .iter()
             .all(|row| row.as_deref() == Some(value.as_slice())));
+    }
+
+    /// Raw log ingestion raises a format-1 archive durably before any table
+    /// finishes, so even a crash mid-ingest or before persist never leaves
+    /// opaque rows under format 1.
+    #[test]
+    fn ingesting_logs_raises_store_format_before_finish() {
+        use dolos_core::compat::STORE_FORMAT;
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = open(dir.path());
+            store.record_identity("v2-beta.1", 1).unwrap();
+
+            let mut layer = ingest(&store);
+            layer.logs(NS, vec![]).unwrap();
+            assert_eq!(store.format().unwrap(), Some(1));
+
+            layer.logs(NS, vec![(key(5), vec![1])]).unwrap();
+            assert_eq!(
+                store.format().unwrap(),
+                Some(STORE_FORMAT),
+                "format must be durable before finish exposes ingested tables"
+            );
+
+            // Drop unfinished to simulate a crash before `finish`.
+            drop(layer);
+        }
+
+        // Survives reopen without shutdown.
+        let reopened = open(dir.path());
+        assert_eq!(reopened.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(reopened.format().unwrap(), Some(STORE_FORMAT));
+        drop(reopened);
+
+        // A completed ingest raises format and preserves ingested rows.
+        let dir2 = tempfile::tempdir().unwrap();
+        {
+            let store = open(dir2.path());
+            store.record_identity("v2-beta.1", 1).unwrap();
+
+            let mut layer = ingest(&store);
+            layer.logs(NS, vec![(key(5), vec![9])]).unwrap();
+            layer.finish().unwrap();
+            store.persist().unwrap();
+            assert_eq!(store.format().unwrap(), Some(STORE_FORMAT));
+        }
+
+        let reopened = open(dir2.path());
+        assert_eq!(reopened.format().unwrap(), Some(STORE_FORMAT));
+        assert_eq!(
+            reopened.read_logs(NS, &[&key(5)]).unwrap(),
+            vec![Some(vec![9])]
+        );
     }
 }

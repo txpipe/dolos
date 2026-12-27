@@ -330,6 +330,10 @@ impl<A: ArchiveStore> ArchiveIngest for BatchIngest<'_, A> {
     ) -> Result<(), ArchiveError> {
         let writer = self.0.start_writer()?;
 
+        if !rows.is_empty() {
+            writer.require_format(crate::compat::STORE_FORMAT)?;
+        }
+
         for (key, value) in &rows {
             writer.write_log(ns, key, value)?;
         }
@@ -581,6 +585,16 @@ pub trait ArchiveStore: Clone + Send + Sync + 'static {
     /// the call. A backend whose commits are already durable, or that holds
     /// nothing on disk, returns `Ok`.
     fn persist(&self) -> Result<(), ArchiveError>;
+
+    /// Raise the store's recorded minimum internal format to at least `format`
+    /// durably before returning.
+    ///
+    /// Never lowers the recorded format; backends that do not record a format,
+    /// or stores without a recorded format key, ignore this. Used by opaque
+    /// bulk ingestion and snapshot restore paths that bypass typed log writers.
+    fn require_format(&self, _format: u32) -> Result<(), ArchiveError> {
+        Ok(())
+    }
 
     /// Start writing one ascending restore layer ([`ArchiveIngest`]).
     ///
