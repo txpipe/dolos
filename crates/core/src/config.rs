@@ -142,6 +142,8 @@ pub struct GenesisConfig {
     pub shelley_path: PathBuf,
     pub alonzo_path: PathBuf,
     pub conway_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dijkstra_path: Option<PathBuf>,
     /// The protocol major the chain starts at, when it cannot be derived from
     /// the Shelley genesis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,13 +151,14 @@ pub struct GenesisConfig {
 }
 
 impl GenesisConfig {
-    /// The four files in `dir`, under their usual names.
+    /// The four required files in `dir`, under their usual names.
     pub fn in_dir(dir: &Path) -> Self {
         Self {
             byron_path: dir.join("byron.json"),
             shelley_path: dir.join("shelley.json"),
             alonzo_path: dir.join("alonzo.json"),
             conway_path: dir.join("conway.json"),
+            dijkstra_path: None,
             force_protocol: None,
         }
     }
@@ -167,6 +170,11 @@ impl GenesisConfig {
             &mut self.alonzo_path,
             &mut self.conway_path,
         ] {
+            if path.is_relative() {
+                *path = base.join(&*path);
+            }
+        }
+        if let Some(path) = self.dijkstra_path.as_mut() {
             if path.is_relative() {
                 *path = base.join(&*path);
             }
@@ -3327,7 +3335,9 @@ mod tests {
     #[test]
     fn genesis_paths_resolve_against_the_config_directory() {
         let mut config = RootConfig::new(ChainConfig::custom(custom()));
-        config.chain.cardano.as_mut().unwrap().genesis.conway_path = PathBuf::from("/abs/c.json");
+        let genesis = &mut config.chain.cardano.as_mut().unwrap().genesis;
+        genesis.conway_path = PathBuf::from("/abs/c.json");
+        genesis.dijkstra_path = Some(PathBuf::from("genesis/dijkstra.json"));
 
         config.resolve_paths(Path::new("/etc/node"));
 
@@ -3337,6 +3347,10 @@ mod tests {
             PathBuf::from("/etc/node/genesis/byron.json")
         );
         assert_eq!(genesis.conway_path, PathBuf::from("/abs/c.json"));
+        assert_eq!(
+            genesis.dijkstra_path,
+            Some(PathBuf::from("/etc/node/genesis/dijkstra.json"))
+        );
     }
 
     #[test]

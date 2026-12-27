@@ -929,6 +929,96 @@ pub fn every_pparam_value() -> Vec<(&'static str, PParamValue)> {
                 (5u64, vec![4i64, 5, 6]),
             ])),
         ),
+        (
+            "CostModelsPlutusV4",
+            PParamValue::CostModelsPlutusV4(vec![100_791, -4, 423]),
+        ),
+        (
+            "MaxRefScriptSizePerBlock",
+            PParamValue::MaxRefScriptSizePerBlock(1_048_576),
+        ),
+        (
+            "MaxRefScriptSizePerTx",
+            PParamValue::MaxRefScriptSizePerTx(204_800),
+        ),
+        (
+            "RefScriptCostStride",
+            PParamValue::RefScriptCostStride(25_600),
+        ),
+        (
+            "RefScriptCostMultiplier",
+            PParamValue::RefScriptCostMultiplier(rational(6, 5)),
+        ),
+        (
+            "MaxPledgeLeverage",
+            PParamValue::MaxPledgeLeverage(Some(rational(5, 2))),
+        ),
+        ("MinPoolMargin", PParamValue::MinPoolMargin(rational(1, 20))),
+        (
+            "LeiosAnnouncementPeriodLength",
+            PParamValue::LeiosAnnouncementPeriodLength(1_000),
+        ),
+        (
+            "LeiosVotePeriodLength",
+            PParamValue::LeiosVotePeriodLength(4_000),
+        ),
+        (
+            "LeiosDiffusionPeriodLength",
+            PParamValue::LeiosDiffusionPeriodLength(7_000),
+        ),
+        ("LeiosCommitteeSize", PParamValue::LeiosCommitteeSize(600)),
+        (
+            "LeiosQuorumStakeThreshold",
+            PParamValue::LeiosQuorumStakeThreshold(rational(3, 4)),
+        ),
+        (
+            "MaxEndorserBlockReferencesSize",
+            PParamValue::MaxEndorserBlockReferencesSize(40_000),
+        ),
+        (
+            "MaxEndorserBlockTxsSize",
+            PParamValue::MaxEndorserBlockTxsSize(260_000),
+        ),
+        (
+            "MaxEndorserBlockExUnits",
+            PParamValue::MaxEndorserBlockExUnits(ExUnits {
+                mem: 720_000_000,
+                steps: 200_000_000_000,
+            }),
+        ),
+        (
+            "MaxRefScriptSizePerEndorserBlock",
+            PParamValue::MaxRefScriptSizePerEndorserBlock(4_000_000),
+        ),
+        (
+            "PerasMinCandidateBlockAge",
+            PParamValue::PerasMinCandidateBlockAge(90),
+        ),
+        (
+            "PerasHealingFactor",
+            PParamValue::PerasHealingFactor(rational(1, 2)),
+        ),
+        ("PerasCertBoost", PParamValue::PerasCertBoost(15)),
+        (
+            "PerasTargetCommitteeSize",
+            PParamValue::PerasTargetCommitteeSize(800),
+        ),
+        (
+            "PerasBootstrapRound",
+            PParamValue::PerasBootstrapRound(Some(42)),
+        ),
+        (
+            "PerasQuorumThresholdSafetyMargin",
+            PParamValue::PerasQuorumThresholdSafetyMargin(rational(1, 20)),
+        ),
+        (
+            "RefInputsCostPerMultiAssetByte",
+            PParamValue::RefInputsCostPerMultiAssetByte(12),
+        ),
+        (
+            "RefInputsCostPerDatumByte",
+            PParamValue::RefInputsCostPerDatumByte(13),
+        ),
     ]
 }
 

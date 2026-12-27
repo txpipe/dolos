@@ -399,6 +399,26 @@ impl ArchiveStore {
         Ok(())
     }
 
+    /// Raise the store's recorded internal format to at least `format` durably
+    /// before returning.
+    ///
+    /// Never lowers the recorded format, and leaves unmarked stores (those
+    /// without a recorded format key) untouched.
+    pub fn require_format(&self, format: u32) -> Result<(), Error> {
+        self.writable()?;
+
+        let Some(persisted) = self.format()? else {
+            return Ok(());
+        };
+        if format > persisted {
+            let mut batch = self.db.batch();
+            batch.insert(&self.meta, FORMAT_KEY, format.to_be_bytes());
+            batch.durability(Some(PersistMode::SyncAll)).commit()?;
+        }
+
+        Ok(())
+    }
+
     /// The newest block the index locates, without reading its frame: its
     /// slot and the location of that slot's canonical block, as the tip read
     /// takes them.
@@ -804,9 +824,17 @@ impl ArchiveStore {
 /// boundary) and consecutive `undo`s at one slot resolve against the
 /// overlay first and the committed state second — the reads redb gets for
 /// free from its transaction seeing its own writes.
+struct ArchiveBatch {
+    batch: OwnedWriteBatch,
+    /// Minimum format raised during this batch, if any. When set, the batch
+    /// commits with `PersistMode::SyncAll` so the format bump and the data
+    /// that requires it land together durably.
+    min_format: Option<u32>,
+}
+
 pub struct ArchiveWriter {
     store: ArchiveStore,
-    batch: Mutex<OwnedWriteBatch>,
+    batch: Mutex<ArchiveBatch>,
     pending_blocks: Mutex<Vec<(ChainPoint, RawBlock)>>,
     overlay: Mutex<HashMap<BlockSlot, Vec<BlockLocation>>>,
     #[cfg(test)]
@@ -816,7 +844,10 @@ pub struct ArchiveWriter {
 impl ArchiveWriter {
     fn new(store: &ArchiveStore) -> Self {
         Self {
-            batch: Mutex::new(store.db.batch()),
+            batch: Mutex::new(ArchiveBatch {
+                batch: store.db.batch(),
+                min_format: None,
+            }),
             store: store.clone(),
             pending_blocks: Mutex::new(Vec::new()),
             overlay: Mutex::new(HashMap::new()),
@@ -858,8 +889,8 @@ impl CoreArchiveWriter for ArchiveWriter {
         // that names it rather than at commit.
         self.store.check_namespace(ns)?;
 
-        let mut batch = self.batch.lock().unwrap();
-        batch.insert(
+        let mut guard = self.batch.lock().unwrap();
+        guard.batch.insert(
             &self.store.logs,
             build_log_key(ns, key).as_slice(),
             value.as_slice(),
@@ -871,8 +902,10 @@ impl CoreArchiveWriter for ArchiveWriter {
     fn delete_log(&self, ns: Namespace, key: &LogKey) -> Result<(), ArchiveError> {
         self.store.check_namespace(ns)?;
 
-        let mut batch = self.batch.lock().unwrap();
-        batch.remove(&self.store.logs, build_log_key(ns, key).as_slice());
+        let mut guard = self.batch.lock().unwrap();
+        guard
+            .batch
+            .remove(&self.store.logs, build_log_key(ns, key).as_slice());
 
         Ok(())
     }
@@ -895,17 +928,17 @@ impl CoreArchiveWriter for ArchiveWriter {
 
         let removed = locations.remove(0);
 
-        let mut batch = self.batch.lock().unwrap();
+        let mut guard = self.batch.lock().unwrap();
         if locations.is_empty() {
-            batch.remove(&self.store.blocks, slot.to_be_bytes());
+            guard.batch.remove(&self.store.blocks, slot.to_be_bytes());
         } else {
-            batch.insert(
+            guard.batch.insert(
                 &self.store.blocks,
                 slot.to_be_bytes(),
                 encode_locations(&locations),
             );
         }
-        drop(batch);
+        drop(guard);
 
         overlay.insert(slot, locations);
 
@@ -918,19 +951,19 @@ impl CoreArchiveWriter for ArchiveWriter {
     }
 
     fn apply_index(&self, deltas: &[ArchiveIndexDelta]) -> Result<(), ArchiveError> {
-        let mut batch = self.batch.lock().unwrap();
+        let mut guard = self.batch.lock().unwrap();
 
-        exact::apply(&mut batch, &self.store.exact, deltas)?;
-        tags::apply(&mut batch, &self.store.tags, deltas)?;
+        exact::apply(&mut guard.batch, &self.store.exact, deltas)?;
+        tags::apply(&mut guard.batch, &self.store.tags, deltas)?;
 
         Ok(())
     }
 
     fn undo_index(&self, deltas: &[ArchiveIndexDelta]) -> Result<(), ArchiveError> {
-        let mut batch = self.batch.lock().unwrap();
+        let mut guard = self.batch.lock().unwrap();
 
-        exact::undo(&mut batch, &self.store.exact, deltas)?;
-        tags::undo(&mut batch, &self.store.tags, deltas)?;
+        exact::undo(&mut guard.batch, &self.store.exact, deltas)?;
+        tags::undo(&mut guard.batch, &self.store.tags, deltas)?;
 
         Ok(())
     }
@@ -941,16 +974,32 @@ impl CoreArchiveWriter for ArchiveWriter {
         key: &[u8],
         slot: BlockSlot,
     ) -> Result<(), ArchiveError> {
-        let mut batch = self.batch.lock().unwrap();
+        let mut guard = self.batch.lock().unwrap();
 
-        entity::insert(&mut batch, &self.store.entity, kind, key, slot)
+        entity::insert(&mut guard.batch, &self.store.entity, kind, key, slot)
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        let mut guard = self.batch.lock().unwrap();
+        let Some(persisted) = self.store.format()? else {
+            return Ok(());
+        };
+        let current = guard.min_format.unwrap_or(persisted);
+        if format > current {
+            guard
+                .batch
+                .insert(&self.store.meta, FORMAT_KEY, format.to_be_bytes());
+            guard.min_format = Some(format);
+        }
+
+        Ok(())
     }
 
     fn append_prehashed(
         &self,
         records: impl IntoIterator<Item = IndexRecord>,
     ) -> Result<(), ArchiveError> {
-        let mut batch = self.batch.lock().unwrap();
+        let mut guard = self.batch.lock().unwrap();
 
         // Records arrive sorted, hence grouped by dimension/kind: hash each
         // group's dimension once instead of once per record. The cached
@@ -971,7 +1020,7 @@ impl CoreArchiveWriter for ArchiveWriter {
                         }
                     };
 
-                    tags::insert_prehashed(&mut batch, &self.store.tags, &tag, dim_hash);
+                    tags::insert_prehashed(&mut guard.batch, &self.store.tags, &tag, dim_hash);
                 }
                 IndexRecord::Exact(exact) => {
                     let dim_hash = match exact_dim {
@@ -983,7 +1032,7 @@ impl CoreArchiveWriter for ArchiveWriter {
                         }
                     };
 
-                    exact::insert_prehashed(&mut batch, &self.store.exact, &exact, dim_hash);
+                    exact::insert_prehashed(&mut guard.batch, &self.store.exact, &exact, dim_hash);
                 }
             }
         }
@@ -997,7 +1046,10 @@ impl CoreArchiveWriter for ArchiveWriter {
         // 3. Commit the batch (log rows and index entries are already in it).
         let pending = self.pending_blocks.into_inner().unwrap();
         let mut overlay = self.overlay.into_inner().unwrap();
-        let mut batch = self.batch.into_inner().unwrap();
+        let ArchiveBatch {
+            mut batch,
+            min_format,
+        } = self.batch.into_inner().unwrap();
 
         if !pending.is_empty() {
             let items: Vec<(u32, &[u8])> = pending
@@ -1038,10 +1090,14 @@ impl CoreArchiveWriter for ArchiveWriter {
                 "injected index commit failure",
             )));
         }
-        let batch = batch.durability(Some(PersistMode::Buffer));
-        batch.commit().map_err(fjall_err)?;
+        let mode = if min_format.is_some() {
+            PersistMode::SyncAll
+        } else {
+            PersistMode::Buffer
+        };
+        batch.durability(Some(mode)).commit().map_err(fjall_err)?;
 
-        if self.store.preset.archive().database.flush_on_commit {
+        if min_format.is_none() && self.store.preset.archive().database.flush_on_commit {
             self.store
                 .db
                 .persist(PersistMode::Buffer)
@@ -1529,6 +1585,10 @@ impl CoreArchiveStore for ArchiveStore {
         self.db.persist(PersistMode::SyncAll).map_err(fjall_err)?;
 
         Ok(())
+    }
+
+    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
+        ArchiveStore::require_format(self, format).map_err(ArchiveError::from)
     }
 
     /// Ingested runs for `archive-blocks` and `archive-logs` ([`ingest`]);
@@ -2168,6 +2228,101 @@ mod tests {
         assert_eq!(
             store.meta.get(FORMAT_KEY).unwrap().unwrap().as_ref(),
             7u32.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn require_format_raises_atomically_and_never_lowers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+
+        {
+            let store = ArchiveStore::open(schema(), &path, None, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+
+            let writer = store.start_writer().unwrap();
+            writer.require_format(2).unwrap();
+            writer.require_format(1).unwrap();
+            writer
+                .write_log("logs", &LogKey::of(10, &1u32), &vec![42])
+                .unwrap();
+            writer.commit().unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+
+            let writer = store.start_writer().unwrap();
+            writer.require_format(1).unwrap();
+            writer.require_format(2).unwrap();
+            writer.commit().unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+        }
+
+        let store = ArchiveStore::open(schema(), &path, None, Preset::Standard).unwrap();
+        assert_eq!(store.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(store.format().unwrap(), Some(2));
+        let rows = store.read_logs("logs", &[&LogKey::of(10, &1u32)]).unwrap();
+        assert_eq!(rows, vec![Some(vec![42])]);
+    }
+
+    #[test]
+    fn store_require_format_raises_durably_leaves_unmarked_and_refuses_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = dir.path().join("marked");
+        let unmarked = dir.path().join("unmarked");
+
+        {
+            let store = ArchiveStore::open(schema(), &marked, None, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+            store.require_format(2).unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+            store.require_format(1).unwrap();
+            assert_eq!(store.format().unwrap(), Some(2));
+        }
+
+        let reopened = ArchiveStore::open(schema(), &marked, None, Preset::Standard).unwrap();
+        assert_eq!(reopened.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(reopened.format().unwrap(), Some(2));
+        reopened.shutdown().unwrap();
+        drop(reopened);
+
+        let view = ArchiveStore::open_view(schema(), &marked, None, Preset::Standard).unwrap();
+        assert!(matches!(view.require_format(3), Err(Error::ReadOnly)));
+        drop(view);
+
+        let store = ArchiveStore::open(schema(), &unmarked, None, Preset::Standard).unwrap();
+        store.require_format(2).unwrap();
+        assert_eq!(store.identity().unwrap(), None);
+        assert_eq!(store.format().unwrap(), None);
+    }
+
+    #[test]
+    fn batch_ingest_logs_raises_format_atomically() {
+        use dolos_core::{compat::STORE_FORMAT, ArchiveIngest as _, BatchIngest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+
+        {
+            let store = ArchiveStore::open(schema(), &path, None, Preset::Standard).unwrap();
+            store.record_identity("v2-beta.1", 1).unwrap();
+
+            let mut ingest = BatchIngest::new(&store);
+            ingest.logs("logs", vec![]).unwrap();
+            assert_eq!(store.format().unwrap(), Some(1));
+
+            ingest
+                .logs("logs", vec![(LogKey::of(10, &1u32), vec![7])])
+                .unwrap();
+            Box::new(ingest).finish().unwrap();
+            assert_eq!(store.format().unwrap(), Some(STORE_FORMAT));
+        }
+
+        let reopened = ArchiveStore::open(schema(), &path, None, Preset::Standard).unwrap();
+        assert_eq!(reopened.format().unwrap(), Some(STORE_FORMAT));
+        assert_eq!(
+            reopened
+                .read_logs("logs", &[&LogKey::of(10, &1u32)])
+                .unwrap(),
+            vec![Some(vec![7])]
         );
     }
 

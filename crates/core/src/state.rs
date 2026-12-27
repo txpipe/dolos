@@ -83,6 +83,15 @@ impl std::ops::Deref for StateSchema {
 pub trait Entity: Sized + Send {
     fn decode_entity(ns: Namespace, value: &EntityValue) -> Result<Self, ChainError>;
     fn encode_entity(value: &Self) -> (Namespace, EntityValue);
+
+    /// Minimum persistent store internal format required to decode this value.
+    ///
+    /// Format `1` is the initial v2 layout; entities carrying newer-era
+    /// variants return the format that introduced them so writers raise the
+    /// store's format marker in the same commit before those bytes land.
+    fn required_store_format(&self) -> u32 {
+        1
+    }
 }
 
 pub type KeyEntityPair<E> = (EntityKey, Option<E>);
@@ -287,6 +296,15 @@ pub trait StateWriter: Sized + Send + Sync {
     /// itself: apply leaves it no tag, so undo must too.
     fn undo_utxo_tags(&self, delta: &UtxoIndexDelta) -> Result<(), StateError>;
 
+    /// Raise the store's recorded minimum internal format to at least `format`
+    /// in the same commit as the writes that require it.
+    ///
+    /// Never lowers the recorded format; backends that do not record a format
+    /// ignore this.
+    fn require_format(&self, _format: u32) -> Result<(), StateError> {
+        Ok(())
+    }
+
     #[allow(clippy::double_must_use)]
     #[must_use]
     fn commit(self) -> Result<(), StateError>;
@@ -296,6 +314,11 @@ pub trait StateWriter: Sized + Send + Sync {
         key: &E::Key,
         entity: &E,
     ) -> Result<(), StateError> {
+        let required = entity.required_store_format();
+        if required > 1 {
+            self.require_format(required)?;
+        }
+
         let (ns, raw) = E::encode_entity(entity);
 
         self.write_entity(ns, &EntityKey::of(key), &raw)
@@ -471,6 +494,16 @@ pub trait StateStore: Sized + Send + Sync + Clone {
     /// lose a commit that returned before the call. A backend whose commits
     /// are already durable, or that holds nothing on disk, returns `Ok`.
     fn persist(&self) -> Result<(), StateError>;
+
+    /// Raise the store's recorded minimum internal format to at least `format`
+    /// durably before returning.
+    ///
+    /// Never lowers the recorded format; backends that do not record a format,
+    /// or stores without a recorded format key, ignore this. Used by opaque
+    /// restore paths that bypass typed entity encoders.
+    fn require_format(&self, _format: u32) -> Result<(), StateError> {
+        Ok(())
+    }
 }
 
 pub fn load_entity_chunk<D: Domain>(
@@ -594,6 +627,13 @@ pub fn save_entity_at<E: Entity>(
     key: &NsKey,
     entity: Option<&E>,
 ) -> Result<(), StateError> {
+    if let Some(entity) = entity {
+        let required = entity.required_store_format();
+        if required > 1 {
+            writer.require_format(required)?;
+        }
+    }
+
     let raw = entity.map(E::encode_entity);
     writer.save_entity(key.ns(), key.key(), raw.as_ref().map(|(_, raw)| raw))
 }

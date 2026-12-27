@@ -247,9 +247,36 @@ pub fn pparam_drep_group(kind: PParamKind) -> Option<DRepGroup> {
         | MinPoolCost
         | AdaPerUtxoByte
         | ExecutionCosts
-        | MinFeeRefScriptCostPerByte => Some(DRepGroup::Economic),
-        MaxBlockBodySize | MaxTransactionSize | MaxBlockHeaderSize | MaxValueSize
-        | MaxTxExUnits | MaxBlockExUnits | MaxCollateralInputs => Some(DRepGroup::Network),
+        | MinFeeRefScriptCostPerByte
+        | MinPoolMargin
+        | RefInputsCostPerMultiAssetByte
+        | RefInputsCostPerDatumByte => Some(DRepGroup::Economic),
+        MaxBlockBodySize
+        | MaxTransactionSize
+        | MaxBlockHeaderSize
+        | MaxValueSize
+        | MaxTxExUnits
+        | MaxBlockExUnits
+        | MaxCollateralInputs
+        | MaxRefScriptSizePerBlock
+        | MaxRefScriptSizePerTx
+        | RefScriptCostStride
+        | RefScriptCostMultiplier
+        | LeiosAnnouncementPeriodLength
+        | LeiosVotePeriodLength
+        | LeiosDiffusionPeriodLength
+        | LeiosCommitteeSize
+        | LeiosQuorumStakeThreshold
+        | MaxEndorserBlockReferencesSize
+        | MaxEndorserBlockTxsSize
+        | MaxEndorserBlockExUnits
+        | MaxRefScriptSizePerEndorserBlock
+        | PerasMinCandidateBlockAge
+        | PerasHealingFactor
+        | PerasCertBoost
+        | PerasTargetCommitteeSize
+        | PerasBootstrapRound
+        | PerasQuorumThresholdSafetyMargin => Some(DRepGroup::Network),
         MaximumEpoch
         | DesiredNumberOfStakePools
         | PoolPledgeInfluence
@@ -257,7 +284,9 @@ pub fn pparam_drep_group(kind: PParamKind) -> Option<DRepGroup> {
         | CostModelsPlutusV1
         | CostModelsPlutusV2
         | CostModelsPlutusV3
-        | CostModelsUnknown => Some(DRepGroup::Technical),
+        | CostModelsUnknown
+        | CostModelsPlutusV4
+        | MaxPledgeLeverage => Some(DRepGroup::Technical),
         PoolVotingThresholds
         | DrepVotingThresholds
         | MinCommitteeSize
@@ -277,7 +306,7 @@ pub fn pparam_drep_group(kind: PParamKind) -> Option<DRepGroup> {
 }
 
 /// Whether a protocol parameter belongs to the SPO security group
-/// (`SecurityGroup` THKD tags — research §5.3.1).
+/// (`SecurityGroup` THKD tags — Conway and Dijkstra `PParams.hs`).
 pub fn pparam_is_security(kind: PParamKind) -> bool {
     use PParamKind::*;
 
@@ -293,6 +322,27 @@ pub fn pparam_is_security(kind: PParamKind) -> bool {
             | MaxValueSize
             | GovernanceActionDeposit
             | MinFeeRefScriptCostPerByte
+            | MaxRefScriptSizePerBlock
+            | MaxRefScriptSizePerTx
+            | RefScriptCostStride
+            | RefScriptCostMultiplier
+            | LeiosAnnouncementPeriodLength
+            | LeiosVotePeriodLength
+            | LeiosDiffusionPeriodLength
+            | LeiosCommitteeSize
+            | LeiosQuorumStakeThreshold
+            | MaxEndorserBlockReferencesSize
+            | MaxEndorserBlockTxsSize
+            | MaxEndorserBlockExUnits
+            | MaxRefScriptSizePerEndorserBlock
+            | PerasMinCandidateBlockAge
+            | PerasHealingFactor
+            | PerasCertBoost
+            | PerasTargetCommitteeSize
+            | PerasBootstrapRound
+            | PerasQuorumThresholdSafetyMargin
+            | RefInputsCostPerMultiAssetByte
+            | RefInputsCostPerDatumByte
     )
 }
 
@@ -1074,6 +1124,118 @@ mod tests {
         }
         assert!(!pparam_is_security(PParamKind::MaxTxExUnits));
         assert!(!pparam_is_security(PParamKind::KeyDeposit));
+    }
+
+    #[test]
+    fn dijkstra_pparam_governance_groups_match_ledger() {
+        let cases = [
+            (PParamKind::CostModelsPlutusV4, DRepGroup::Technical, false),
+            (
+                PParamKind::MaxRefScriptSizePerBlock,
+                DRepGroup::Network,
+                true,
+            ),
+            (PParamKind::MaxRefScriptSizePerTx, DRepGroup::Network, true),
+            (PParamKind::RefScriptCostStride, DRepGroup::Network, true),
+            (
+                PParamKind::RefScriptCostMultiplier,
+                DRepGroup::Network,
+                true,
+            ),
+            (PParamKind::MaxPledgeLeverage, DRepGroup::Technical, false),
+            (PParamKind::MinPoolMargin, DRepGroup::Economic, false),
+            (
+                PParamKind::LeiosAnnouncementPeriodLength,
+                DRepGroup::Network,
+                true,
+            ),
+            (PParamKind::LeiosVotePeriodLength, DRepGroup::Network, true),
+            (
+                PParamKind::LeiosDiffusionPeriodLength,
+                DRepGroup::Network,
+                true,
+            ),
+            (PParamKind::LeiosCommitteeSize, DRepGroup::Network, true),
+            (
+                PParamKind::LeiosQuorumStakeThreshold,
+                DRepGroup::Network,
+                true,
+            ),
+            (
+                PParamKind::MaxEndorserBlockReferencesSize,
+                DRepGroup::Network,
+                true,
+            ),
+            (
+                PParamKind::MaxEndorserBlockTxsSize,
+                DRepGroup::Network,
+                true,
+            ),
+            (
+                PParamKind::MaxEndorserBlockExUnits,
+                DRepGroup::Network,
+                true,
+            ),
+            (
+                PParamKind::MaxRefScriptSizePerEndorserBlock,
+                DRepGroup::Network,
+                true,
+            ),
+            (
+                PParamKind::PerasMinCandidateBlockAge,
+                DRepGroup::Network,
+                true,
+            ),
+            (PParamKind::PerasHealingFactor, DRepGroup::Network, true),
+            (PParamKind::PerasCertBoost, DRepGroup::Network, true),
+            (
+                PParamKind::PerasTargetCommitteeSize,
+                DRepGroup::Network,
+                true,
+            ),
+            (PParamKind::PerasBootstrapRound, DRepGroup::Network, true),
+            (
+                PParamKind::PerasQuorumThresholdSafetyMargin,
+                DRepGroup::Network,
+                true,
+            ),
+            (
+                PParamKind::RefInputsCostPerMultiAssetByte,
+                DRepGroup::Economic,
+                true,
+            ),
+            (
+                PParamKind::RefInputsCostPerDatumByte,
+                DRepGroup::Economic,
+                true,
+            ),
+        ];
+
+        for (kind, group, security) in cases {
+            assert_eq!(pparam_drep_group(kind), Some(group), "{kind:?}");
+            assert_eq!(pparam_is_security(kind), security, "{kind:?}");
+        }
+
+        // Clearing a nullable parameter still triggers its voting group(s).
+        let input = base_input();
+        let run = run_state(&input);
+
+        let clear_leverage = param_change(PParamValue::MaxPledgeLeverage(None));
+        assert_eq!(
+            drep_threshold(&run, &clear_leverage),
+            Some(rational(58, 100))
+        );
+        assert_eq!(spo_threshold(&run, &clear_leverage), Some(rational(0, 1)));
+
+        let clear_bootstrap = param_change(PParamValue::PerasBootstrapRound(None));
+        assert_eq!(
+            drep_threshold(&run, &clear_bootstrap),
+            Some(rational(56, 100))
+        );
+        assert_eq!(
+            spo_threshold(&run, &clear_bootstrap),
+            Some(rational(65, 100))
+        );
     }
 
     /// An empty stored set is a named but empty cost-model map: it needs

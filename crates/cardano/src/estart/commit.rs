@@ -49,7 +49,7 @@ pub(super) fn split_era(
 }
 
 /// Era transition data collected from state.
-struct EraTransitionData {
+pub(super) struct EraTransitionData {
     prev_key: EraKey,
     prev_summary: EraState,
     new_key: EraKey,
@@ -59,9 +59,10 @@ struct EraTransitionData {
 impl super::WorkContext {
     /// Collect era transition data from state (reads only).
     ///
-    /// Returns None if no era transition is needed.
-    /// This reads only 1-2 entities, so no streaming needed here.
-    fn collect_era_transition(
+    /// Validates that the transition is supported and has any required genesis
+    /// before reading or building anything else. Returns None if no era
+    /// transition is needed.
+    pub(super) fn collect_era_transition(
         &self,
         state: &impl StateStore,
     ) -> Result<Option<EraTransitionData>, ChainError> {
@@ -70,6 +71,12 @@ impl super::WorkContext {
         };
 
         tracing::info!(from=%transition.prev_version, to=%transition.new_version, "era transition detected");
+
+        forks::validate_pparams_transition(
+            transition.prev_version.into(),
+            transition.new_version.into(),
+            &self.genesis,
+        )?;
 
         let previous = state.read_entity_typed::<EraState>(&transition.prev_version)?;
 
@@ -258,8 +265,12 @@ impl super::WorkContext {
             .into());
         }
 
-        // Collect era transition data first (only 1-2 entities, not a memory concern)
-        let era_transition = self.collect_era_transition(state)?;
+        // Reuse the era transition validated during `compute_global_deltas`, or
+        // collect and validate it now if `commit_finalize` is called directly.
+        let era_transition = match self.era_transition.take() {
+            Some(transition) => Some(transition),
+            None => self.collect_era_transition(state)?,
+        };
 
         let writer = state.start_writer()?;
 
@@ -360,6 +371,7 @@ mod tests {
             deltas: Default::default(),
             active_stake: None,
             finals: Default::default(),
+            era_transition: None,
         }
     }
 

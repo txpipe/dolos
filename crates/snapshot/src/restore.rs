@@ -188,8 +188,8 @@ use std::{
 
 use dolos_cardano::indexes::utxo_index_delta_from_utxo_delta;
 use dolos_core::{
-    ArchiveStore, ArchiveWriter, BlockSlot, ChainPoint, EntityKind, EntityRecord, IndexRecord,
-    Namespace, Settling, StateStore, StateWriter, UtxoSetDelta,
+    compat::STORE_FORMAT, ArchiveStore, ArchiveWriter, BlockSlot, ChainPoint, EntityKind,
+    EntityRecord, IndexRecord, Namespace, Settling, StateStore, StateWriter, UtxoSetDelta,
 };
 use stelae::{
     frame::Limits,
@@ -2000,6 +2000,13 @@ where
     let depths = ReadAhead::split(read_ahead, blocks.is_some());
     let magic = plan.position.network.magic();
 
+    // Opaque snapshot payloads can carry values up to this binary's
+    // `STORE_FORMAT`, and a resumed restore can skip archive layers written by
+    // an older binary. Raise both targets durably before any layer writes so an
+    // older binary never admits a store holding unreadable bytes.
+    archive.require_format(STORE_FORMAT)?;
+    state.require_format(STORE_FORMAT)?;
+
     snapshot.observe(observer.clone());
 
     // Exactly the layers the loop below drains from each repository, in its
@@ -2138,6 +2145,7 @@ where
     // until this commit lands `has_existing_data()` reports an empty node
     // rather than a half-restored one.
     let writer = state.start_writer()?;
+    writer.require_format(STORE_FORMAT)?;
     writer.set_cursor(plan.position.point.clone())?;
     writer.commit()?;
 
@@ -2973,6 +2981,7 @@ fn restore_state<R: SnapshotReader, S: StateStore>(
 
     let entities = reader.drain(descriptor, decode, size, |chunk| {
         let writer = state.start_writer()?;
+        writer.require_format(STORE_FORMAT)?;
 
         for record in chunk {
             let key = state::as_entity(&record);

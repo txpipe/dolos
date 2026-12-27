@@ -127,6 +127,18 @@ where
         // Errors propagate: state-read failure must not silently fall
         // back to a fresh boundary's defaults.
         let epoch = load_epoch::<D>(domain.state())?;
+
+        // Validate any protocol transition before any shard rotates accounts or
+        // writes progress, so an unsupported bump or missing genesis leaves the
+        // store completely untouched.
+        if let Some(transition) = epoch.pparams.era_transition() {
+            crate::forks::validate_pparams_transition(
+                transition.prev_version.into(),
+                transition.new_version.into(),
+                &self.genesis,
+            )?;
+        }
+
         let progress = epoch.estart_progress.as_ref();
         self.total_shards = progress.map(|p| p.total).unwrap_or(ACCOUNT_SHARDS);
         self.start_shard = progress.map(|p| p.committed).unwrap_or(0);

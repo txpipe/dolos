@@ -31,6 +31,10 @@ impl WorkContext {
     /// Accounts are rotated by `commit_shard`, which the executor runs once
     /// per shard ahead of this finalize pass.
     pub fn compute_global_deltas<D: Domain>(&mut self, state: &D::State) -> Result<(), ChainError> {
+        // Validate and collect any era transition before building deltas so an
+        // unsupported bump or missing genesis stops without touching the store.
+        self.era_transition = self.collect_era_transition(state)?;
+
         let mut visitor_nonces = super::nonces::BoundaryVisitor;
         let mut visitor_reset = super::reset::BoundaryVisitor;
         let mut visitor_finals = super::final_rows::BoundaryVisitor::default();
@@ -129,6 +133,7 @@ impl WorkContext {
             deltas: WorkDeltas::default(),
             active_stake: None,
             finals: Default::default(),
+            era_transition: None,
         })
     }
 

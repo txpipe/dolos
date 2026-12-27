@@ -351,11 +351,27 @@ impl Default for EpochState {
     }
 }
 
-entity_boilerplate!(EpochState, "epochs", state = (), log = ());
+entity_boilerplate!(
+    EpochState,
+    "epochs",
+    state = (),
+    log = (),
+    format = EpochState::min_store_format
+);
 
 impl SingletonEntity for EpochState {}
 
 impl EpochState {
+    /// Minimum persistent store internal format required to decode this epoch
+    /// state (determined by any stored protocol parameter variants).
+    pub fn min_store_format(&self) -> u32 {
+        self.pparams
+            .iter_values()
+            .map(PParamsSet::required_store_format)
+            .max()
+            .unwrap_or(1)
+    }
+
     /// The names of the sync cursors that are set.
     pub fn set_sync_cursors(&self) -> Vec<&'static str> {
         [
@@ -1437,7 +1453,8 @@ impl dolos_core::EntityDelta for EpochTransition {
                 transition.new_version.into(),
                 current,
                 self.genesis.as_ref().expect("genesis not set"),
-            );
+            )
+            .expect("era transition validated before apply");
         }
     }
 
@@ -1562,7 +1579,8 @@ impl dolos_core::EntityDelta for EpochTransitionV2 {
                 transition.new_version.into(),
                 current,
                 self.genesis.as_ref().expect("genesis not set"),
-            );
+            )
+            .expect("era transition validated before apply");
         }
 
         // Open the EndStats slot for the new epoch with zeroed defaults.
