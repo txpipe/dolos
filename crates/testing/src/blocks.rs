@@ -472,9 +472,72 @@ pub fn make_byron_block(
     (point, Arc::new(raw_bytes))
 }
 
+/// Hard-fork-combinator variant index for a Dijkstra block.
+const DIJKSTRA_BLOCK_WRAPPER: u16 = 8;
+
+/// Build a Dijkstra block carrying raw four-element `block_transaction`
+/// entries.
+pub fn make_dijkstra_block_with_raw_txs(
+    slot: BlockSlot,
+    block_number: u64,
+    prev_hash: Option<Hash<32>>,
+    raw_txs: &[&[u8]],
+) -> (ChainPoint, RawBlock) {
+    use pallas::codec::utils::{MaybeIndefArray, Nullable};
+    use pallas::ledger::primitives::dijkstra;
+    use pallas::ledger::traverse::MultiEraBlock;
+
+    let transactions: Vec<dijkstra::BlockTransaction<'_>> = raw_txs
+        .iter()
+        .map(|bytes| pallas::codec::minicbor::decode(bytes).expect("valid dijkstra block tx"))
+        .collect();
+
+    let header = dijkstra::Header {
+        header_body: KeepRaw::from(dijkstra::HeaderBody {
+            block_number,
+            slot,
+            prev_hash,
+            issuer_vkey: Bytes::from(vec![0x10, 0x11]),
+            vrf_vkey: Bytes::from(vec![0x12, 0x13]),
+            vrf_result: VrfCert(Bytes::from(vec![0x14]), Bytes::from(vec![0x15])),
+            block_body_size: 0,
+            block_body_hash: Hash::from([0u8; 32]),
+            operational_cert: dijkstra::OperationalCert {
+                operational_cert_hot_vkey: Bytes::from(vec![0x16]),
+                operational_cert_sequence_number: 1,
+                operational_cert_kes_period: 0,
+                operational_cert_sigma: Bytes::from(vec![0x17]),
+            },
+            header_version_info: dijkstra::HeaderVersionInfo {
+                highest_supported_major_version: 12,
+                self_reported_software_tag: 0,
+            },
+            block_body_contains_leios_cert: false,
+            eb_references_announcement: Nullable::Null,
+        }),
+        body_signature: Bytes::from(vec![0x18]),
+    };
+
+    let block = dijkstra::Block {
+        header: KeepRaw::from(header),
+        block_body: dijkstra::BlockBody {
+            transactions: MaybeIndefArray::Def(transactions),
+            leios_certificate: Nullable::Null,
+            peras_certificate: Nullable::Null,
+        },
+    };
+
+    let wrapper = (DIJKSTRA_BLOCK_WRAPPER, block);
+    let raw_bytes = pallas::codec::minicbor::to_vec(&wrapper).unwrap();
+    let decoded = MultiEraBlock::decode(&raw_bytes).unwrap();
+    let hash = decoded.header().hash();
+
+    (ChainPoint::Specific(slot, hash), Arc::new(raw_bytes))
+}
+
 #[cfg(test)]
 mod tests {
-    use pallas::ledger::traverse::MultiEraBlock;
+    use pallas::ledger::traverse::{Era, MultiEraBlock};
 
     use super::*;
 
@@ -482,5 +545,25 @@ mod tests {
     fn test_fake_block_can_be_decoded() {
         let (_, body) = make_conway_block(1);
         let _ = MultiEraBlock::decode(&body).unwrap();
+    }
+
+    #[test]
+    fn test_dijkstra_fixtures_decode() {
+        let raw_block =
+            hex::decode(include_str!("../../cardano/test_data/dijkstra6.block").trim()).unwrap();
+        let block = MultiEraBlock::decode(&raw_block).unwrap();
+        assert_eq!(block.era(), Era::Dijkstra);
+        assert_eq!(block.txs().len(), 4);
+        let cert_count: usize = block.txs().iter().map(|tx| tx.certs().len()).sum();
+        assert_eq!(cert_count, 5);
+
+        let raw_tx =
+            hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
+        let (_, wrapped) = make_dijkstra_block_with_raw_txs(853_600, 1, None, &[&raw_tx]);
+        let wrapped_block = MultiEraBlock::decode(&wrapped).unwrap();
+        assert_eq!(wrapped_block.era(), Era::Dijkstra);
+        let txs = wrapped_block.txs();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].sub_transactions().len(), 1);
     }
 }
