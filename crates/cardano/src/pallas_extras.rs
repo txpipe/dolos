@@ -1049,17 +1049,21 @@ mod tests {
         let redeemers = tx.redeemers();
         assert_eq!(redeemers.len(), 3);
 
-        let resolve = |r: &MultiEraRedeemer<'_>| {
-            redeemer_script_hash(&tx, r, &mut |_| Ok::<_, ()>(None)).expect("resolution")
+        let resolve = |tx: &MultiEraTx<'_>, r: &MultiEraRedeemer<'_>| {
+            redeemer_script_hash(tx, r, &mut |_| Ok::<_, ()>(None)).expect("resolution")
         };
 
         assert_eq!(
-            resolve(&redeemers[0]),
+            resolve(&tx, &redeemers[0]),
             None,
             "key credential guard names no script"
         );
-        assert_eq!(resolve(&redeemers[1]), Some(script));
-        assert_eq!(resolve(&redeemers[2]), None, "out-of-range guard index");
+        assert_eq!(resolve(&tx, &redeemers[1]), Some(script));
+        assert_eq!(
+            resolve(&tx, &redeemers[2]),
+            None,
+            "out-of-range guard index"
+        );
 
         let key_guards = dijkstra::Guards::AddrKeyhashes(
             dijkstra::NonEmptySet::from_vec(vec![key]).expect("non-empty keys"),
@@ -1067,7 +1071,7 @@ mod tests {
         let bytes = dijkstra_tx_with_guards(key_guards, &[0]);
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decode dijkstra tx");
         let redeemers = tx.redeemers();
-        assert_eq!(resolve(&redeemers[0]), None);
+        assert_eq!(resolve(&tx, &redeemers[0]), None);
     }
 
     #[test]

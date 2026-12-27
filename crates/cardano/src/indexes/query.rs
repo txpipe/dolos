@@ -1055,25 +1055,57 @@ mod tests {
 
     #[test]
     fn dijkstra_scripts_are_resolved_with_language_and_raw_bytes() {
-        use pallas::ledger::traverse::Era;
+        use pallas::{
+            codec::utils::Bytes,
+            ledger::{
+                primitives::PlutusScript,
+                traverse::{ComputeHash as _, Era},
+            },
+        };
 
-        let (cbor, ref_v4, wit_v4, wit_native, aux_native, aux_v4) = dijkstra_script_tx();
-        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+        let fixture = dijkstra_script_tx();
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &fixture.cbor).unwrap();
 
-        for hash in [ref_v4, wit_v4, aux_v4] {
+        for (hash, expected_bytes) in [
+            (fixture.ref_v4, &fixture.ref_v4_bytes),
+            (fixture.wit_v4, &fixture.wit_v4_bytes),
+            (fixture.aux_v4, &fixture.aux_v4_bytes),
+        ] {
             let found = script_in_tx(&tx, hash).expect("plutus v4 script not found");
             assert_eq!(found.language, ScriptLanguage::PlutusV4);
+            assert_eq!(&found.script, expected_bytes);
+            assert_eq!(
+                PlutusScript::<4>(Bytes::from(found.script)).compute_hash(),
+                hash
+            );
         }
 
-        let found_wit = script_in_tx(&tx, wit_native).expect("dijkstra witness native script");
+        let found_aux_v2 = script_in_tx(&tx, fixture.aux_v2).expect("dijkstra aux v2 script");
+        assert_eq!(found_aux_v2.language, ScriptLanguage::PlutusV2);
+        assert_eq!(found_aux_v2.script, fixture.aux_v2_bytes);
+        assert_eq!(
+            PlutusScript::<2>(Bytes::from(found_aux_v2.script)).compute_hash(),
+            fixture.aux_v2
+        );
+
+        let found_aux_v3 = script_in_tx(&tx, fixture.aux_v3).expect("dijkstra aux v3 script");
+        assert_eq!(found_aux_v3.language, ScriptLanguage::PlutusV3);
+        assert_eq!(found_aux_v3.script, fixture.aux_v3_bytes);
+        assert_eq!(
+            PlutusScript::<3>(Bytes::from(found_aux_v3.script)).compute_hash(),
+            fixture.aux_v3
+        );
+
+        let found_wit =
+            script_in_tx(&tx, fixture.wit_native).expect("dijkstra witness native script");
         assert_eq!(found_wit.language, ScriptLanguage::Native);
         assert_eq!(
             pallas_extras::native_script_hash(&found_wit.script),
-            wit_native
+            fixture.wit_native
         );
 
-        let found_aux = script_in_tx(&tx, aux_native).expect("dijkstra aux native script");
+        let found_aux = script_in_tx(&tx, fixture.aux_native).expect("dijkstra aux native script");
         assert_eq!(found_aux.language, ScriptLanguage::Native);
-        assert_eq!(found_aux.script, vec![0x82, 0x04, 0x18, 0x09]);
+        assert_eq!(found_aux.script, fixture.aux_native_bytes);
     }
 }
