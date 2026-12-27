@@ -2844,15 +2844,12 @@ fn a_whole_restore_reports_every_record_the_document_carries() {
     );
 }
 
-/// Restoring a snapshot that holds Dijkstra protocol parameter variants into
-/// existing `v2-beta.1` format-1 stores raises both stores' recorded format to
-/// `STORE_FORMAT` before opaque bytes become durable — on an empty target, on
-/// an interrupted restore before completion, and on a resumed restore whose
-/// epoch layers were already checkpointed by an older format-1 binary.
+/// Restoring a snapshot that holds Dijkstra protocol parameter variants
+/// round-trips those values without touching the stores' recorded internal
+/// format — format raising belongs to writable store admission, not restore.
 #[test]
-fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
+fn restoring_new_parameter_values_round_trips_without_raising_format() {
     use dolos_cardano::{EpochState, PParamValue};
-    use dolos_core::compat::STORE_FORMAT;
 
     let domain: ToyDomain<MemoryStores> = harness();
     let magic = magic_of(&domain);
@@ -2883,9 +2880,8 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
     let snapshot_dir = tempfile::tempdir().unwrap();
     export_to(snapshot_dir.path(), &domain);
 
-    // 1. Empty existing `v2-beta.1` format-1 stores (as a failed older bootstrap
-    //    leaves them) raise to `STORE_FORMAT` on restore and survive reopen without
-    //    shutdown.
+    // 1. Raw empty `v2-beta.1` format-1 stores stay at format 1 during
+    //    `restore::restore` and decode the restored Dijkstra parameters on reopen.
     {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state");
@@ -2925,7 +2921,7 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
 
             assert_eq!(
                 (state.format().unwrap(), archive.format().unwrap()),
-                (Some(STORE_FORMAT), Some(STORE_FORMAT))
+                (Some(1), Some(1))
             );
             assert_eq!(
                 (
@@ -2936,8 +2932,8 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
             );
         }
 
-        // Reopen without shutdown to verify format markers and Dijkstra values
-        // are durable on disk.
+        // Reopen without shutdown to verify restored Dijkstra values and
+        // unchanged raw format markers.
         let state =
             dolos_fjall::StateStore::open(&state_path, dolos_fjall::Preset::Standard).unwrap();
         let archive = dolos_fjall::archive::ArchiveStore::open(
@@ -2950,7 +2946,7 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
 
         assert_eq!(
             (state.format().unwrap(), archive.format().unwrap()),
-            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+            (Some(1), Some(1))
         );
         assert_eq!(
             (
@@ -2984,8 +2980,7 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
             == Some(1_048_576)));
     }
 
-    // 2. Interrupted restore (fails at state-epochs after archive logs landed):
-    //    both stores already carry `STORE_FORMAT` before completion, and resume
+    // 2. Interrupted and resumed restore leaves raw format markers untouched and
     //    finishes cleanly.
     {
         let storage = tempfile::tempdir().unwrap();
@@ -3018,7 +3013,7 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
                 blank.state().format().unwrap(),
                 blank.archive.format().unwrap(),
             ),
-            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+            (Some(1), Some(1))
         );
 
         restore_checkpointed(
@@ -3035,13 +3030,12 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
                 blank.state().format().unwrap(),
                 blank.archive.format().unwrap(),
             ),
-            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+            (Some(1), Some(1))
         );
     }
 
-    // 3. Resumed restore where an older format-1 binary already wrote and
-    //    checkpointed every epoch layer: resuming skips all archive layers yet
-    //    still raises both archive and state to `STORE_FORMAT`.
+    // 3. Resumed restore skipping all epoch layers still decodes the archived
+    //    Dijkstra parameters without touching the raw format markers.
     {
         let storage = tempfile::tempdir().unwrap();
         let blank = Blank::<FjallStores>::open();
@@ -3063,24 +3057,12 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
         )
         .unwrap_err();
 
-        // Simulate an older format-1 binary having left both stores at format 1
-        // with every epoch layer already recorded in the progress file.
         let epoch_layer_count = plan.immutable_layers().count();
         assert!(epoch_layer_count > 0);
         let progress = RestoreProgress::load(&progress_path_in(storage.path()))
             .unwrap()
             .unwrap();
         assert_eq!(progress.completed.len(), epoch_layer_count);
-
-        blank.state().record_identity("v2-beta.1", 1).unwrap();
-        blank.archive.record_identity("v2-beta.1", 1).unwrap();
-        assert_eq!(
-            (
-                blank.state().format().unwrap(),
-                blank.archive.format().unwrap(),
-            ),
-            (Some(1), Some(1))
-        );
 
         let resumed = restore_checkpointed(
             snapshot_dir.path(),
@@ -3098,7 +3080,7 @@ fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
                 blank.state().format().unwrap(),
                 blank.archive.format().unwrap(),
             ),
-            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+            (Some(1), Some(1))
         );
         let restored_logs: Vec<_> = blank
             .archive
