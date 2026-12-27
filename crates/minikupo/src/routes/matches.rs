@@ -15,7 +15,7 @@ use pallas::crypto::hash::Hash;
 use pallas::ledger::{
     addresses::{Address, StakeAddress},
     primitives::{conway::DatumOption, StakeCredential},
-    traverse::{Era, MultiEraOutput, MultiEraScriptRef, MultiEraTx, MultiEraValue, OriginalHash},
+    traverse::{Era, MultiEraOutput, MultiEraScriptRef, MultiEraValue, OriginalHash},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};

@@ -1,5 +1,5 @@
 use dolos_core::*;
-use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput};
+use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput, MultiEraTx};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 

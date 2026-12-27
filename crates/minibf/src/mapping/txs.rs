@@ -9,11 +9,7 @@ use pallas::{
     crypto::hash::Hash,
     ledger::{
         addresses::{Address, Network},
-        primitives::{
-            alonzo,
-            conway::DatumOption,
-            Epoch, ExUnitPrices, StakeCredential,
-        },
+        primitives::{alonzo, conway::DatumOption, Epoch, ExUnitPrices, StakeCredential},
         traverse::{
             ComputeHash, Era, MultiEraBlock, MultiEraCert, MultiEraCertKind, MultiEraInput,
             MultiEraOutput, MultiEraPoolRegistration, MultiEraRedeemer, MultiEraRedeemerTag,
