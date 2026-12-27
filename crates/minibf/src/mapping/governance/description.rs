@@ -814,11 +814,28 @@ mod tests {
         let nulled = dijkstra::ProtocolParamUpdate {
             max_pledge_leverage: Some(Nullable::Null),
             peras_bootstrap_round: Some(Nullable::Null),
-            ..update
+            ..update.clone()
         };
         let rendered =
             pparams_update_json(&MultiEraParamUpdate::Dijkstra(Box::new(Cow::Owned(nulled))));
-        assert_eq!(rendered["maxPledgeLeverage"], Value::Null);
-        assert_eq!(rendered["perasBootstrapRound"], Value::Null);
+        let rendered_obj = rendered
+            .as_object()
+            .expect("parameter update renders as a JSON object");
+        assert_eq!(rendered_obj.get("maxPledgeLeverage"), Some(&Value::Null));
+        assert_eq!(rendered_obj.get("perasBootstrapRound"), Some(&Value::Null));
+
+        let omitted = dijkstra::ProtocolParamUpdate {
+            max_pledge_leverage: None,
+            peras_bootstrap_round: None,
+            ..update
+        };
+        let omitted_rendered = pparams_update_json(&MultiEraParamUpdate::Dijkstra(Box::new(
+            Cow::Owned(omitted),
+        )));
+        let omitted_obj = omitted_rendered
+            .as_object()
+            .expect("parameter update renders as a JSON object");
+        assert!(omitted_obj.get("maxPledgeLeverage").is_none());
+        assert!(omitted_obj.get("perasBootstrapRound").is_none());
     }
 }

@@ -50,6 +50,9 @@ pub async fn trp_resolve<D: Domain>(
 
 fn apply_witnesses(original: &[u8], witnesses: &[TxWitness]) -> Result<Vec<u8>, Error> {
     let tx = pallas::ledger::traverse::MultiEraTx::decode(original)?;
+    if tx.era() == pallas::ledger::traverse::Era::Dijkstra {
+        return Err(dolos_core::ChainError::UnsupportedTxSubmission("Dijkstra").into());
+    }
 
     let mut tx = tx.as_conway().ok_or(Error::UnsupportedTxEra)?.to_owned();
 
@@ -726,17 +729,47 @@ pub(crate) mod tests {
 
         let dijkstra_tx =
             hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
-        let bad_req = json!({
-            "tx": { "content": hex::encode(dijkstra_tx), "contentType": "hex" },
-            "witnesses": []
-        })
-        .to_string();
-        let err = trp_submit(Params::new(Some(bad_req.as_str())), context)
-            .await
-            .expect_err("dijkstra tx should be refused");
-        assert!(
-            err.to_string().contains("not supported yet"),
-            "unexpected error: {err:?}"
+        let dijkstra_hex = hex::encode(&dijkstra_tx);
+        let expected_code = tx3_resolver::trp::errors::CODE_TX_NOT_ACCEPTED;
+        assert_ne!(
+            expected_code,
+            jsonrpsee::types::ErrorCode::InternalError.code()
         );
+
+        let witnesses = json!([{
+            "key": { "content": hex::encode(pk.as_ref()), "contentType": "hex" },
+            "signature": { "content": hex::encode(signature.as_ref()), "contentType": "hex" },
+            "type": "ed25519"
+        }]);
+
+        for witness_list in [json!([]), witnesses] {
+            let bad_req = json!({
+                "tx": { "content": dijkstra_hex, "contentType": "hex" },
+                "witnesses": witness_list,
+            })
+            .to_string();
+            let err = trp_submit(Params::new(Some(bad_req.as_str())), context.clone())
+                .await
+                .expect_err("dijkstra tx should be refused");
+            assert!(
+                matches!(
+                    err,
+                    Error::Tx3Error(ref inner)
+                        if matches!(inner.as_ref(), tx3_resolver::Error::TxNotAccepted(_))
+                ),
+                "unexpected error variant: {err:?}"
+            );
+            let rpc_err = jsonrpsee::types::ErrorObjectOwned::from(err);
+            assert_eq!(
+                rpc_err.code(),
+                expected_code,
+                "unexpected rpc code: {rpc_err:?}"
+            );
+            assert!(
+                rpc_err.message().contains("Dijkstra")
+                    && rpc_err.message().contains("not supported yet"),
+                "unexpected message: {rpc_err:?}"
+            );
+        }
     }
 }

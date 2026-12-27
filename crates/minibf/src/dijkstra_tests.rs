@@ -547,40 +547,42 @@ async fn resolves_input_spending_sub_tx_output_and_returns_404_for_sub_tx_hash()
     }
 }
 
+fn set_protocol_12(app: &TestApp) {
+    let mut epoch = load_epoch::<dolos_testing::faults::FaultyToyDomain>(app.facade().state())
+        .expect("load epoch");
+    let updated = epoch
+        .pparams
+        .unwrap_live()
+        .clone()
+        .with(PParamValue::ProtocolVersion((12, 0)))
+        .with(PParamValue::MaxRefScriptSizePerBlock(1_048_576));
+    epoch.pparams.replace(updated, epoch.number);
+
+    let writer = app.facade().state().start_writer().unwrap();
+    writer.write_entity_typed(&(), &epoch).unwrap();
+    writer
+        .write_entity_typed(
+            &12u16.into(),
+            &EraState {
+                start: EraBoundary {
+                    epoch: epoch.number,
+                    slot: 0,
+                    timestamp: 0,
+                },
+                end: None,
+                epoch_length: 86_400,
+                slot_length: 1,
+                protocol: 12,
+            },
+        )
+        .unwrap();
+    writer.commit().unwrap();
+}
+
 #[tokio::test]
 async fn submit_accepts_conway_tx_and_rejects_dijkstra_tx_under_protocol_12() {
     let app = TestApp::new();
-    {
-        let mut epoch = load_epoch::<dolos_testing::faults::FaultyToyDomain>(app.facade().state())
-            .expect("load epoch");
-        let updated = epoch
-            .pparams
-            .unwrap_live()
-            .clone()
-            .with(PParamValue::ProtocolVersion((12, 0)))
-            .with(PParamValue::MaxRefScriptSizePerBlock(1_048_576));
-        epoch.pparams.replace(updated, epoch.number);
-
-        let writer = app.facade().state().start_writer().unwrap();
-        writer.write_entity_typed(&(), &epoch).unwrap();
-        writer
-            .write_entity_typed(
-                &12u16.into(),
-                &EraState {
-                    start: EraBoundary {
-                        epoch: epoch.number,
-                        slot: 0,
-                        timestamp: 0,
-                    },
-                    end: None,
-                    epoch_length: 86_400,
-                    slot_length: 1,
-                    protocol: 12,
-                },
-            )
-            .unwrap();
-        writer.commit().unwrap();
-    }
+    set_protocol_12(&app);
 
     let conway_tx = app.vectors().tx_cbor.clone();
     let req = Request::post("/tx/submit")
@@ -611,6 +613,182 @@ async fn submit_accepts_conway_tx_and_rejects_dijkstra_tx_under_protocol_12() {
     let message = json["message"].as_str().unwrap_or_default();
     assert!(
         message.contains("not supported yet"),
+        "unexpected message: {message}"
+    );
+}
+
+#[tokio::test]
+async fn submit_accepts_conway_tx_spending_dijkstra_outputs_under_protocol_12() {
+    use dolos_core::{EraCbor, TxoRef, UtxoValue};
+    use pallas::ledger::traverse::{Era, MultiEraOutput};
+
+    let app = TestApp::new();
+    set_protocol_12(&app);
+
+    let conway_tx = app.vectors().tx_cbor.clone();
+    let decoded = MultiEraTx::decode(&conway_tx).unwrap();
+    let refs: Vec<TxoRef> = decoded.requires().iter().map(TxoRef::from).collect();
+    assert!(!refs.is_empty());
+
+    let writer = app.facade().state().start_writer().unwrap();
+    let existing = app.facade().state().get_utxos(refs).unwrap();
+    assert!(!existing.is_empty());
+    let mut delta = dolos_core::UtxoSetDelta::default();
+    for (txoref, utxo) in existing {
+        let dijkstra_out = EraCbor(u16::from(Era::Dijkstra), utxo.cbor().to_vec());
+        assert!(matches!(
+            MultiEraOutput::try_from(&dijkstra_out).expect("decodes as dijkstra output"),
+            MultiEraOutput::Dijkstra(_)
+        ));
+        let mut updated = (*utxo).clone();
+        updated.output = dijkstra_out;
+        let encoded = updated.encode_cbor();
+        delta
+            .produced_utxo
+            .insert(txoref, Arc::new(UtxoValue::decode_cbor(&encoded).unwrap()));
+    }
+    writer.apply_utxoset(&delta).unwrap();
+    writer.commit().unwrap();
+
+    let req = Request::post("/tx/submit")
+        .header(header::CONTENT_TYPE, "application/cbor")
+        .body(Body::from(conway_tx))
+        .unwrap();
+    let (status, _, body) = app.respond(req).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "conway tx spending dijkstra outputs rejected: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn submit_rejects_conway_tx_with_script_locked_dijkstra_collateral() {
+    use dolos_core::{EraCbor, TxoRef, UtxoValue};
+    use pallas::ledger::traverse::{Era, MultiEraOutput};
+
+    let app = TestApp::new();
+    set_protocol_12(&app);
+
+    let base_tx = app.vectors().tx_cbor.clone();
+    let mut conway_tx: conway::Tx<'_> = minicbor::decode(&base_tx).unwrap();
+    let collateral_ref = TxoRef(Hash::from([0x99; 32]), 0);
+    let mut script_addr = vec![0x70];
+    script_addr.extend_from_slice(&[0xbb; 28]);
+    let script_out = dijkstra::TransactionOutput::PostAlonzo(KeepRaw::from(
+        dijkstra::PostAlonzoTransactionOutput {
+            address: script_addr.into(),
+            value: dijkstra::Value::Coin(5_000_000),
+            datum_option: None,
+            script_ref: None,
+        },
+    ));
+    let eracbor = EraCbor(
+        u16::from(Era::Dijkstra),
+        minicbor::to_vec(&script_out).unwrap(),
+    );
+    assert!(matches!(
+        MultiEraOutput::try_from(&eracbor).unwrap(),
+        MultiEraOutput::Dijkstra(_)
+    ));
+
+    let writer = app.facade().state().start_writer().unwrap();
+    let mut delta = dolos_core::UtxoSetDelta::default();
+    delta.produced_utxo.insert(
+        collateral_ref.clone(),
+        Arc::new(UtxoValue::new(eracbor, None)),
+    );
+    writer.apply_utxoset(&delta).unwrap();
+    writer.commit().unwrap();
+
+    let mut body = conway_tx.transaction_body.unwrap();
+    body.collateral = conway::NonEmptySet::from_vec(vec![TransactionInput {
+        transaction_id: collateral_ref.0,
+        index: collateral_ref.1.into(),
+    }]);
+    body.fee = 2_000_000;
+    conway_tx.transaction_body = KeepRaw::from(body);
+    let mut wits = conway_tx.transaction_witness_set.unwrap();
+    wits.plutus_v3_script =
+        conway::NonEmptySet::from_vec(vec![pallas::ledger::primitives::PlutusScript::<3>(
+            vec![0x01].into(),
+        )]);
+    conway_tx.transaction_witness_set = KeepRaw::from(wits);
+
+    let encoded = minicbor::to_vec(&conway_tx).unwrap();
+    let req = Request::post("/tx/submit")
+        .header(header::CONTENT_TYPE, "application/cbor")
+        .body(Body::from(encoded))
+        .unwrap();
+    let (status, _, body) = app.respond(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let message = json["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("the collateral input is not VKey locked"),
+        "unexpected message: {message}"
+    );
+}
+
+#[tokio::test]
+async fn submit_rejects_conway_tx_referencing_dijkstra_plutus_v4_script_ref() {
+    use dolos_core::{EraCbor, TxoRef, UtxoValue};
+    use pallas::{
+        codec::utils::CborWrap,
+        ledger::traverse::{Era, MultiEraOutput},
+    };
+
+    let app = TestApp::new();
+    set_protocol_12(&app);
+
+    let base_tx = app.vectors().tx_cbor.clone();
+    let mut conway_tx: conway::Tx<'_> = minicbor::decode(&base_tx).unwrap();
+    let ref_input = TxoRef(Hash::from([0x88; 32]), 0);
+    let mut addr = vec![0x60];
+    addr.extend_from_slice(&[0xcc; 28]);
+    let v4_out = dijkstra::TransactionOutput::PostAlonzo(KeepRaw::from(
+        dijkstra::PostAlonzoTransactionOutput {
+            address: addr.into(),
+            value: dijkstra::Value::Coin(3_000_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(dijkstra::ScriptRef::PlutusV4Script(
+                pallas::ledger::primitives::PlutusScript::<4>(vec![0x04, 0x05].into()),
+            ))),
+        },
+    ));
+    let eracbor = EraCbor(u16::from(Era::Dijkstra), minicbor::to_vec(&v4_out).unwrap());
+    assert!(matches!(
+        MultiEraOutput::try_from(&eracbor).unwrap(),
+        MultiEraOutput::Dijkstra(_)
+    ));
+
+    let writer = app.facade().state().start_writer().unwrap();
+    let mut delta = dolos_core::UtxoSetDelta::default();
+    delta
+        .produced_utxo
+        .insert(ref_input.clone(), Arc::new(UtxoValue::new(eracbor, None)));
+    writer.apply_utxoset(&delta).unwrap();
+    writer.commit().unwrap();
+
+    let mut body = conway_tx.transaction_body.unwrap();
+    body.reference_inputs = conway::NonEmptySet::from_vec(vec![TransactionInput {
+        transaction_id: ref_input.0,
+        index: ref_input.1.into(),
+    }]);
+    conway_tx.transaction_body = KeepRaw::from(body);
+
+    let encoded = minicbor::to_vec(&conway_tx).unwrap();
+    let req = Request::post("/tx/submit")
+        .header(header::CONTENT_TYPE, "application/cbor")
+        .body(Body::from(encoded))
+        .unwrap();
+    let (status, _, body) = app.respond(req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let message = json["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Dijkstra") && message.contains("not supported yet"),
         "unexpected message: {message}"
     );
 }

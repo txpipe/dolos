@@ -299,3 +299,47 @@ fn the_active_era_covers_the_bumps_inside_it() {
 
     assert_eq!(active_era_index(&[], 10), None);
 }
+
+#[test]
+fn dijkstra_protocol_12_opens_era_index_7_while_protocol_11_stays_conway() {
+    let network = PublicNetwork::mainnet();
+    let conway = network.eras.last().unwrap().1.clone();
+    let conway_11 = EraState {
+        start: EraBoundary {
+            epoch: conway.start.epoch + 10,
+            slot: conway.start.slot + 10 * conway.epoch_length,
+            timestamp: conway.start.timestamp + 10 * conway.epoch_length * conway.slot_length,
+        },
+        end: None,
+        epoch_length: conway.epoch_length,
+        slot_length: conway.slot_length,
+        protocol: 11,
+    };
+    let dijkstra_12 = EraState {
+        start: EraBoundary {
+            epoch: conway_11.start.epoch + 5,
+            slot: conway_11.start.slot + 5 * conway.epoch_length,
+            timestamp: conway_11.start.timestamp + 5 * conway.epoch_length * conway.slot_length,
+        },
+        end: None,
+        epoch_length: conway.epoch_length,
+        slot_length: conway.slot_length,
+        protocol: 12,
+    };
+
+    let mut recorded = network.eras.clone();
+    recorded.push((11, conway_11));
+    recorded.push((12, dijkstra_12.clone()));
+
+    let table = era_table(&recorded, &network.genesis).unwrap();
+    assert_eq!(protocols(&table), [0, 2, 3, 4, 5, 7, 9, 12]);
+    assert_eq!(table[6].end.as_ref().unwrap().slot, dijkstra_12.start.slot);
+    assert_eq!(
+        table[6].end.as_ref().unwrap().epoch,
+        dijkstra_12.start.epoch
+    );
+    assert_eq!(table[7].start.slot, dijkstra_12.start.slot);
+    assert!(table[7].end.is_none());
+    assert_eq!(active_era_index(&table, 11), Some(6));
+    assert_eq!(active_era_index(&table, 12), Some(7));
+}
