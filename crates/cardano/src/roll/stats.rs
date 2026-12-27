@@ -17,10 +17,10 @@ use pallas::{
 
 use super::{BlockVisitor, WorkDeltas};
 use crate::{
-    model::stats::split_payment, owned::OwnedMultiEraOutput, periods::stats::tx_stats,
-    periods::GroupKey, AccountKey, AccountStats, AddressKey, AddressStats, Genesis, PParamsSet,
-    PaymentAddressSet, PaymentKey, PaymentStats, StageAccountStats, StageAddressStats,
-    StagePaymentAddress, StagePaymentStats,
+    model::stats::split_payment, owned::OwnedMultiEraOutput, pallas_extras,
+    periods::stats::tx_stats, periods::GroupKey, AccountKey, AccountStats, AddressKey,
+    AddressStats, Genesis, PParamsSet, PaymentAddressSet, PaymentKey, PaymentStats,
+    StageAccountStats, StageAddressStats, StagePaymentAddress, StagePaymentStats,
 };
 
 #[derive(Default)]
@@ -30,6 +30,12 @@ pub struct StatsVisitor {
     members: HashSet<(Hash<28>, Vec<u8>)>,
     payments: HashMap<Hash<28>, u64>,
     accounts: HashMap<AccountKey, u64>,
+    // Keys touched by the current top-level tx (sub-transactions plus parent),
+    // drained into the tx counters once the parent completes so each top-level
+    // tx counts at most once per address, payment and account.
+    tx_addresses: HashSet<AddressKey>,
+    tx_payments: HashSet<Hash<28>>,
+    tx_accounts: HashSet<AccountKey>,
 }
 
 impl BlockVisitor for StatsVisitor {
@@ -69,32 +75,39 @@ impl BlockVisitor for StatsVisitor {
             },
         )?;
 
-        let mut payments = HashSet::new();
-        let mut accounts = HashSet::new();
-
         for (address, stats) in moved {
             if let Some((payment, tail)) = split_payment(&address) {
-                payments.insert(payment);
+                self.tx_payments.insert(payment);
                 self.members.insert((payment, tail));
             }
 
             let key = AddressKey::of(&address);
 
             if let AddressKey::Staked { account, .. } = &key {
-                accounts.insert(account.clone());
+                self.tx_accounts.insert(account.clone());
             }
 
-            self.addresses.entry(key).or_default().add(&stats);
+            self.tx_addresses.insert(key.clone());
+            self.addresses.entry(key).or_default().add(&AddressStats {
+                tx_count: 0,
+                ..stats
+            });
         }
 
-        for payment in payments {
-            *self.payments.entry(payment).or_default() += 1;
-        }
+        if !pallas_extras::is_sub_tx(tx) {
+            for key in self.tx_addresses.drain() {
+                self.addresses.entry(key).or_default().tx_count += 1;
+            }
 
-        // a tx moving value through several of an account's addresses counts
-        // once for the account
-        for account in accounts {
-            *self.accounts.entry(account).or_default() += 1;
+            for payment in self.tx_payments.drain() {
+                *self.payments.entry(payment).or_default() += 1;
+            }
+
+            // a tx moving value through several of an account's addresses
+            // (or across its sub-transactions) counts once for the account
+            for account in self.tx_accounts.drain() {
+                *self.accounts.entry(account).or_default() += 1;
+            }
         }
 
         Ok(())

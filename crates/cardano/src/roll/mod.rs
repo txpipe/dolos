@@ -156,6 +156,20 @@ pub trait BlockVisitor {
         Ok(())
     }
 
+    /// Visit a direct deposit into a reward account. The crawl calls this only
+    /// for valid transactions, after withdrawals and certificates.
+    #[allow(unused_variables)]
+    fn visit_direct_deposit(
+        &mut self,
+        deltas: &mut WorkDeltas,
+        block: &MultiEraBlock,
+        tx: &MultiEraTx,
+        account: &[u8],
+        amount: u64,
+    ) -> Result<(), ChainError> {
+        Ok(())
+    }
+
     /// Visit a protocol-parameter update. The crawl calls the transaction-
     /// carried form (`tx: Some(_)`) only for valid transactions — UTXOS's
     /// invalid branch returns the PPUP state untouched. The block-level form
@@ -410,7 +424,8 @@ impl<'a> DeltaBuilder<'a> {
             self.protocol,
         )?;
 
-        for (order, tx) in block.txs().iter().enumerate() {
+        for (order, tx) in crate::pallas_extras::block_ledger_txs(block) {
+            let tx = &tx;
             self.account_state
                 .visit_tx(&mut deltas, block, tx, self.utxos)?;
             self.asset_mints
@@ -564,29 +579,10 @@ impl<'a> DeltaBuilder<'a> {
                         .visit_mint(&mut deltas, block, tx, &order, &mint)?;
                 }
 
-                for cert in tx.certs() {
-                    self.account_state
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.asset_mints
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.datum_state
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.drep_state
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.epoch_state
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.metadata_labels
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.pool_state
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.tx_logs
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.proposal_logs
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                    self.stats
-                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
-                }
-
+                // Ledger order (Dijkstra ENTITIES / SUBENTITIES): withdrawals
+                // drain before certificates run, and direct deposits credit
+                // after certificates so an account registered in this tx can
+                // receive a deposit in the same tx.
                 for (account, amount) in tx.withdrawals().collect::<Vec<_>>() {
                     self.account_state
                         .visit_withdrawal(&mut deltas, block, tx, account, amount)?;
@@ -613,6 +609,101 @@ impl<'a> DeltaBuilder<'a> {
                         .visit_withdrawal(&mut deltas, block, tx, account, amount)?;
                     self.stats
                         .visit_withdrawal(&mut deltas, block, tx, account, amount)?;
+                }
+
+                for cert in tx.certs() {
+                    self.account_state
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.asset_mints
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.datum_state
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.drep_state
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.epoch_state
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.metadata_labels
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.pool_state
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.tx_logs
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.proposal_logs
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                    self.stats
+                        .visit_cert(&mut deltas, block, tx, &order, &cert)?;
+                }
+
+                if let Some(direct_deposits) = tx.direct_deposits() {
+                    for (account, amount) in direct_deposits {
+                        let account = account.as_slice();
+                        let amount = *amount;
+                        self.account_state.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.asset_mints.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.datum_state.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.drep_state.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.epoch_state.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.metadata_labels.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.pool_state.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.tx_logs.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.proposal_logs.visit_direct_deposit(
+                            &mut deltas,
+                            block,
+                            tx,
+                            account,
+                            amount,
+                        )?;
+                        self.stats
+                            .visit_direct_deposit(&mut deltas, block, tx, account, amount)?;
+                    }
                 }
 
                 if let Some(update) = tx.update() {
@@ -1273,5 +1364,213 @@ mod tests {
         assert!(stats.proposal_deposits > 0);
         assert!(stats.withdrawals > 0);
         assert_eq!(stats.tx_count, 1);
+    }
+
+    #[test]
+    fn withdrawals_precede_certificates_in_crawl() {
+        use pallas::codec::utils::Bytes;
+
+        let cred = StakeCredential::AddrKeyhash(Hash::<28>::from([0x33u8; 28]));
+        let mut reward_account = vec![0xe0u8];
+        reward_account.extend_from_slice(&[0x33u8; 28]);
+
+        let body = TransactionBody {
+            certificates: Some(
+                NonEmptySet::try_from(vec![Certificate::UnReg(cred.clone(), 2_000_000)]).unwrap(),
+            ),
+            withdrawals: Some(BTreeMap::from([(Bytes::from(reward_account), 500_000)])),
+            ..bare_tx_body(200_000)
+        };
+
+        let (_, raw) = dolos_testing::blocks::make_conway_block_with_tx(SLOT, body, None, true);
+        let mut work = WorkBlock::new(OwnedMultiEraBlock::decode(raw).unwrap());
+        let genesis = Arc::new(crate::load_test_genesis("preview"));
+        let pparams = test_pparams();
+        let utxos = HashMap::new();
+
+        DeltaBuilder::new(
+            genesis,
+            10,
+            &pparams,
+            EPOCH,
+            EPOCH_START,
+            &mut work,
+            &utxos,
+            DormancyContext::default(),
+            ScriptRegistryVisitor::default(),
+            CalidusFloors::default(),
+        )
+        .crawl()
+        .unwrap();
+
+        let key = dolos_core::NsKey::of::<crate::AccountState>(&crate::AccountKey::from(&cred));
+        let account_deltas = work.deltas.entities.get(&key).expect("account deltas");
+        assert!(
+            matches!(
+                account_deltas.as_slice(),
+                [
+                    CardanoDelta::WithdrawalInc(_),
+                    CardanoDelta::StakeDeregistration(_)
+                ]
+            ),
+            "expected withdrawal before certificate, got {account_deltas:?}"
+        );
+    }
+
+    #[test]
+    fn dijkstra_sub_tx_dispatches_certs_and_orders_withdrawal_before_direct_deposit() {
+        use pallas::codec::minicbor;
+        use pallas::codec::utils::{Bytes, MaybeIndefArray, Nullable};
+        use pallas::ledger::primitives::dijkstra;
+
+        let cred = StakeCredential::AddrKeyhash(Hash::<28>::from([0x44u8; 28]));
+        let mut reward_account = vec![0xe0u8];
+        reward_account.extend_from_slice(&[0x44u8; 28]);
+
+        let empty_witness = || dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: None,
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let build_block = |success: bool| {
+            let sub = dijkstra::SubTransaction {
+                sub_transaction_body: KeepRaw::from(dijkstra::SubTransactionBody {
+                    inputs: dijkstra::Set::from(vec![]),
+                    outputs: MaybeIndefArray::Def(vec![]),
+                    ttl: None,
+                    certificates: Some(
+                        dijkstra::NonEmptySet::try_from(vec![dijkstra::Certificate::Reg(
+                            cred.clone(),
+                            2_000_000,
+                        )])
+                        .unwrap(),
+                    ),
+                    withdrawals: Some(BTreeMap::from([(
+                        Bytes::from(reward_account.clone()),
+                        100_000,
+                    )])),
+                    auxiliary_data_hash: None,
+                    validity_interval_start: None,
+                    mint: None,
+                    script_data_hash: None,
+                    guards: None,
+                    network_id: None,
+                    reference_inputs: None,
+                    voting_procedures: None,
+                    proposal_procedures: None,
+                    treasury_value: None,
+                    donation: None,
+                    required_top_level_guards: None,
+                    direct_deposits: Some(BTreeMap::from([(
+                        Bytes::from(reward_account.clone()),
+                        250_000,
+                    )])),
+                    account_balance_intervals: None,
+                }),
+                transaction_witness_set: KeepRaw::from(empty_witness()),
+                auxiliary_data: Nullable::Null,
+            };
+
+            let tx = dijkstra::BlockTransaction {
+                transaction_body: KeepRaw::from(dijkstra::TransactionBody {
+                    inputs: dijkstra::Set::from(vec![]),
+                    outputs: MaybeIndefArray::Def(vec![]),
+                    fee: 200_000,
+                    ttl: None,
+                    certificates: None,
+                    withdrawals: None,
+                    auxiliary_data_hash: None,
+                    validity_interval_start: None,
+                    mint: None,
+                    script_data_hash: None,
+                    collateral: None,
+                    guards: None,
+                    network_id: None,
+                    collateral_return: None,
+                    total_collateral: None,
+                    reference_inputs: None,
+                    voting_procedures: None,
+                    proposal_procedures: None,
+                    treasury_value: None,
+                    donation: None,
+                    sub_transactions: Some(dijkstra::NonEmptySet::try_from(vec![sub]).unwrap()),
+                    required_top_level_guards: None,
+                    direct_deposits: None,
+                    account_balance_intervals: None,
+                    starting_account_balance_intervals: None,
+                }),
+                transaction_witness_set: KeepRaw::from(empty_witness()),
+                auxiliary_data: Nullable::Null,
+                success,
+            };
+
+            let raw_tx = minicbor::to_vec(&tx).unwrap();
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(SLOT, 1, None, &[&raw_tx]).1
+        };
+
+        let genesis = Arc::new(crate::load_test_genesis("preview"));
+        let pparams = test_pparams();
+        let utxos = HashMap::new();
+        let key = dolos_core::NsKey::of::<crate::AccountState>(&crate::AccountKey::from(&cred));
+
+        let mut valid_work = WorkBlock::new(OwnedMultiEraBlock::decode(build_block(true)).unwrap());
+        let mut valid_builder = DeltaBuilder::new(
+            genesis.clone(),
+            12,
+            &pparams,
+            EPOCH,
+            EPOCH_START,
+            &mut valid_work,
+            &utxos,
+            DormancyContext::default(),
+            ScriptRegistryVisitor::default(),
+            CalidusFloors::default(),
+        );
+        valid_builder.crawl().unwrap();
+        assert_eq!(valid_builder.drep_state.cert_index_for_test(), 1);
+        let account_deltas = valid_work
+            .deltas
+            .entities
+            .get(&key)
+            .expect("account deltas");
+        assert!(
+            matches!(
+                account_deltas.as_slice(),
+                [
+                    CardanoDelta::WithdrawalInc(w),
+                    CardanoDelta::StakeRegistration(_),
+                    CardanoDelta::DirectDeposit(d),
+                ] if w.amount == 100_000 && d.amount == 250_000
+            ),
+            "expected withdrawal, registration, then direct deposit, got {account_deltas:?}"
+        );
+
+        let mut invalid_work =
+            WorkBlock::new(OwnedMultiEraBlock::decode(build_block(false)).unwrap());
+        let mut invalid_builder = DeltaBuilder::new(
+            genesis,
+            12,
+            &pparams,
+            EPOCH,
+            EPOCH_START,
+            &mut invalid_work,
+            &utxos,
+            DormancyContext::default(),
+            ScriptRegistryVisitor::default(),
+            CalidusFloors::default(),
+        );
+        invalid_builder.crawl().unwrap();
+        assert_eq!(invalid_builder.drep_state.cert_index_for_test(), 0);
+        assert!(
+            !invalid_work.deltas.entities.contains_key(&key),
+            "invalid parent's sub-tx must not emit account deltas"
+        );
     }
 }
