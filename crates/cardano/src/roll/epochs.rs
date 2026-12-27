@@ -158,15 +158,19 @@ impl BlockVisitor for EpochStateVisitor {
         tx: &MultiEraTx,
         utxos: &HashMap<TxoRef, OwnedMultiEraOutput>,
     ) -> Result<(), ChainError> {
-        let fees = define_tx_fees(tx, utxos)?;
+        let stats = self.stats_delta.as_mut().unwrap();
 
-        self.stats_delta.as_mut().unwrap().block_fees += fees;
-        self.stats_delta.as_mut().unwrap().tx_count += 1;
+        // Sub-transactions carry neither fees nor collateral, and epoch
+        // transaction counts stay top-level.
+        if !pallas_extras::is_sub_tx(tx) {
+            stats.block_fees += define_tx_fees(tx, utxos)?;
+            stats.tx_count += 1;
+        }
 
-        // Failed transactions contribute collateral, but no body donation.
         if tx.is_valid() {
-            let donation = pallas_extras::tx_treasury_donation(tx).unwrap_or_default();
-            self.stats_delta.as_mut().unwrap().treasury_donations += donation;
+            if let Some(donation) = pallas_extras::tx_treasury_donation(tx) {
+                stats.treasury_donations += donation;
+            }
         }
 
         Ok(())

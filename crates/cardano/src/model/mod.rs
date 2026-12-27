@@ -513,6 +513,7 @@ pub enum CardanoDelta {
     CommitteeDissolve(Box<CommitteeDissolve>),
     CommitteeReseat(Box<CommitteeReseat>),
     PoolCalidusUpdate(Box<PoolCalidusUpdate>),
+    DirectDeposit(Box<DirectDeposit>),
 }
 
 /// The payload of a retired delta variant, which holds the variant's index so
@@ -639,6 +640,7 @@ delta_from!(StageAssetMint);
 delta_from!(CommitteeDissolve);
 delta_from!(CommitteeReseat);
 delta_from!(PoolCalidusUpdate);
+delta_from!(DirectDeposit);
 
 #[allow(deprecated)]
 impl dolos_core::EntityDelta for CardanoDelta {
@@ -720,6 +722,7 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeDissolve(x) => x.key(),
             Self::CommitteeReseat(x) => x.key(),
             Self::PoolCalidusUpdate(x) => x.key(),
+            Self::DirectDeposit(x) => x.key(),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -804,6 +807,7 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeDissolve(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::CommitteeReseat(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::PoolCalidusUpdate(x) => Self::downcast_apply(x.as_mut(), entity),
+            Self::DirectDeposit(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -888,6 +892,7 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeDissolve(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::CommitteeReseat(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::PoolCalidusUpdate(x) => Self::downcast_undo(x.as_ref(), entity),
+            Self::DirectDeposit(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -1027,6 +1032,10 @@ mod wal_tests {
                     },
                 )
                 .into(),
+            ),
+            (
+                79,
+                DirectDeposit::new(StakeCredential::AddrKeyhash([0xbb; 28].into()), 500_000).into(),
             ),
         ];
 

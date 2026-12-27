@@ -490,7 +490,9 @@ impl BlockVisitor for ProposalVisitor {
         _: &HashMap<TxoRef, OwnedMultiEraOutput>,
     ) -> Result<(), ChainError> {
         let order = self.txs_seen;
-        self.txs_seen += 1;
+        if !pallas_extras::is_sub_tx(tx) {
+            self.txs_seen += 1;
+        }
 
         // Phase-2-invalid transactions contribute nothing to governance
         // state: CERTS / GOV only run for valid transactions.

@@ -352,7 +352,7 @@ fn latest_certs_in_slot(
         let block = MultiEraBlock::decode(body)
             .map_err(|source| AnchorsError::BlockDecode { slot, source })?;
 
-        for tx in block.txs() {
+        for (_, tx) in crate::pallas_extras::block_ledger_txs(&block) {
             if !tx.is_valid() {
                 continue;
             }
