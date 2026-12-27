@@ -6219,6 +6219,26 @@ mod tests {
         let gate = store.logs_only().unwrap();
         deleted_through(&store, &gate, 2);
     }
+    #[cfg(unix)]
+    fn make_wal_unclean(config: &RootConfig) {
+        let wal = config.wal_path().unwrap();
+        let copy = wal.with_extension("unclean");
+        let held = dolos_redb3::redb::Database::create(&wal).unwrap();
+        std::fs::copy(&wal, &copy).unwrap();
+        drop(held);
+        std::fs::rename(&copy, &wal).unwrap();
+
+        let err = dolos_redb3::wal::RedbWalStore::<dolos_cardano::CardanoDelta>::open_read_only(
+            &wal,
+            &RedbWalConfig::default(),
+        )
+        .unwrap_err();
+        assert!(
+            dolos_redb3::handle::needs_repair(&err),
+            "WAL fixture must require repair: {err}"
+        );
+    }
+
     #[test]
     fn kept_wal_leaves_format_1_stores_recoverable() {
         const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
@@ -6270,6 +6290,103 @@ mod tests {
                 assert!(old_state.is_ok(), "{case} {name}: {old_state:?}");
                 assert!(old_archive.is_ok(), "{case} {name}: {old_archive:?}");
             }
+        }
+
+        // Unclean WALs requiring repair behave identically across both writable
+        // dataset entry points.
+        #[cfg(unix)]
+        for (case, unreadable) in UNREADABLE {
+            for (name, open) in WRITABLE {
+                let temp = tempfile::tempdir().unwrap();
+                let config = config_over(&temp.path().join("data"));
+                written_at(&config, point_at(100), Some(90));
+                {
+                    let state = dolos_fjall::StateStore::open(
+                        config.storage.state_path().unwrap(),
+                        dolos_fjall::Preset::Standard,
+                    )
+                    .unwrap();
+                    state.record_identity("v2-beta.1", 1).unwrap();
+                    state.shutdown().unwrap();
+
+                    let archive = dolos_fjall::archive::ArchiveStore::open(
+                        StateSchema::default(),
+                        config.storage.archive_path().unwrap(),
+                        None,
+                        dolos_fjall::Preset::Standard,
+                    )
+                    .unwrap();
+                    archive.record_identity("v2-beta.1", 1).unwrap();
+                    archive.shutdown().unwrap();
+                }
+
+                unreadable(&config);
+                make_wal_unclean(&config);
+                let wal = config.wal_path().unwrap();
+                let before = std::fs::read(&wal).unwrap();
+
+                let error = match open(&config) {
+                    Err(e) => e,
+                    Ok(_) => panic!("unclean {case} {name}: opened instead of keeping WAL"),
+                };
+                assert!(
+                    error.contains("start that release once"),
+                    "unclean {case} {name}: {error}"
+                );
+                assert_eq!(
+                    std::fs::read(&wal).unwrap(),
+                    before,
+                    "unclean {case} {name}"
+                );
+                assert_eq!(
+                    view_formats(&config),
+                    (Some(1), Some(1)),
+                    "unclean {case} {name}: refused upgrade must preserve recovery release access"
+                );
+                let (old_state, old_archive) = admit_at_max_format(&config, 1);
+                assert!(old_state.is_ok(), "unclean {case} {name}: {old_state:?}");
+                assert!(
+                    old_archive.is_ok(),
+                    "unclean {case} {name}: {old_archive:?}"
+                );
+            }
+        }
+
+        // Unclean readable WAL with state ahead of archive repairs, opens, and
+        // raises both stores.
+        #[cfg(unix)]
+        for (name, open) in WRITABLE {
+            let temp = tempfile::tempdir().unwrap();
+            let config = config_over(&temp.path().join("data"));
+            written_at(&config, point_at(100), Some(90));
+            {
+                let state = dolos_fjall::StateStore::open(
+                    config.storage.state_path().unwrap(),
+                    dolos_fjall::Preset::Standard,
+                )
+                .unwrap();
+                state.record_identity("v2-beta.1", 1).unwrap();
+                state.shutdown().unwrap();
+
+                let archive = dolos_fjall::archive::ArchiveStore::open(
+                    StateSchema::default(),
+                    config.storage.archive_path().unwrap(),
+                    None,
+                    dolos_fjall::Preset::Standard,
+                )
+                .unwrap();
+                archive.record_identity("v2-beta.1", 1).unwrap();
+                archive.shutdown().unwrap();
+            }
+            make_wal_unclean(&config);
+
+            let wal = open(&config).unwrap_or_else(|e| panic!("unclean readable {name}: {e}"));
+            drop(wal);
+            assert_eq!(
+                view_formats(&config),
+                (Some(STORE_FORMAT), Some(STORE_FORMAT)),
+                "unclean readable {name}"
+            );
         }
 
         // Caught-up format-1 stores with an older WAL reset the WAL and raise both
