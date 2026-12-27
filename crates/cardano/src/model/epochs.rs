@@ -351,27 +351,11 @@ impl Default for EpochState {
     }
 }
 
-entity_boilerplate!(
-    EpochState,
-    "epochs",
-    state = (),
-    log = (),
-    format = EpochState::min_store_format
-);
+entity_boilerplate!(EpochState, "epochs", state = (), log = ());
 
 impl SingletonEntity for EpochState {}
 
 impl EpochState {
-    /// Minimum persistent store internal format required to decode this epoch
-    /// state (determined by any stored protocol parameter variants).
-    pub fn min_store_format(&self) -> u32 {
-        self.pparams
-            .iter_values()
-            .map(PParamsSet::required_store_format)
-            .max()
-            .unwrap_or(1)
-    }
-
     /// The names of the sync cursors that are set.
     pub fn set_sync_cursors(&self) -> Vec<&'static str> {
         [

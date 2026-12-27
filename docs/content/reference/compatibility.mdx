@@ -34,7 +34,7 @@ The identifier becomes `"v2"` at the 2.0.0 cut. The binary tagged 2.0.0 is the l
 
 ## Downgrades
 
-There is no downgrade guarantee. A 2.x release may change a store's internal format, as long as newer binaries still read the older one. Each store records the minimum internal format needed to read it, and an older binary that does not know that format refuses the store when it opens it, before it reads anything.
+There is no downgrade guarantee. A 2.x release may change a store's internal format, as long as newer binaries still read the older one. Each state and archive store records its internal format beside its identity. Once a newer binary opens a data directory for writing, it durably raises the stores' recorded format to its own before returning and before any store or the WAL takes a write — on every network, whatever the stores hold — and an older binary refuses them from then on, before reading anything. Read-only commands leave an older format as it is.
 
 Dolos 2.0.x ships no in-place migration. The first release that needs one will define, before it ships, how a migration interrupted by a crash recovers.
 

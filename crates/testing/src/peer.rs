@@ -123,6 +123,7 @@ fn header_variant(era: Era) -> u8 {
         Era::Alonzo => 4,
         Era::Babbage => 5,
         Era::Conway => 6,
+        Era::Dijkstra => 7,
         era => panic!("the fixture has no header variant for {era}"),
     }
 }
@@ -781,4 +782,26 @@ async fn request_offer(
     shared.record_tx_id_reply(number, ids.iter().map(|id| id.1.clone()).collect());
 
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_variant_maps_post_byron_eras() {
+        let expected = [
+            (Era::Shelley, 1),
+            (Era::Allegra, 2),
+            (Era::Mary, 3),
+            (Era::Alonzo, 4),
+            (Era::Babbage, 5),
+            (Era::Conway, 6),
+            (Era::Dijkstra, 7),
+        ];
+
+        for (era, variant) in expected {
+            assert_eq!(header_variant(era), variant, "{era}");
+        }
+    }
 }
