@@ -735,6 +735,11 @@ pub enum ChainError {
     #[error("cannot migrate protocol parameters from version {from} to {to}: no Dijkstra genesis is configured; set `chain.cardano.genesis.dijkstra_path` (for a custom network) or upgrade dolos to a release that embeds this network's Dijkstra genesis, then restart")]
     MissingDijkstraGenesis { from: u16, to: u16 },
 
+    #[error(
+        "block era {era} is not supported by this release of dolos; upgrade dolos and restart"
+    )]
+    UnsupportedEra { era: String },
+
     #[error("no active epoch")]
     NoActiveEpoch,
 

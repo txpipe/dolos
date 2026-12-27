@@ -1,4 +1,4 @@
-use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput};
+use pallas::ledger::traverse::{Era, MultiEraBlock, MultiEraOutput};
 use std::sync::Arc;
 use tracing::info;
 
@@ -300,6 +300,80 @@ pub struct CardanoLogic {
     needs_cache_refresh: bool,
 }
 
+/// Check that a decoded block era is supported by this release of Dolos.
+///
+/// Every era handled by the ledger is listed explicitly so a future Pallas
+/// upgrade that decodes a new era stops here with a typed error instead of
+/// skipping era-specific data downstream.
+pub fn check_supported_era(era: Era) -> Result<(), ChainError> {
+    match era {
+        Era::Byron
+        | Era::Shelley
+        | Era::Allegra
+        | Era::Mary
+        | Era::Alonzo
+        | Era::Babbage
+        | Era::Conway
+        | Era::Dijkstra => Ok(()),
+        other => Err(ChainError::UnsupportedEra {
+            era: other.to_string(),
+        }),
+    }
+}
+
+/// Inspect an HFC-wrapped block (`[era_tag, payload]`) and return its tag when
+/// it names an era Pallas does not decode.
+///
+/// Requires a complete two-element CBOR array so malformed or truncated bytes
+/// still surface as a decoding error.
+fn unknown_block_era_tag(raw: &[u8]) -> Option<u64> {
+    let mut d = pallas::codec::minicbor::Decoder::new(raw);
+    if d.array().ok()? != Some(2) {
+        return None;
+    }
+
+    let tag = d.u64().ok()?;
+    let known = tag == 0
+        || u16::try_from(tag)
+            .ok()
+            .and_then(|t| Era::try_from(t).ok())
+            .is_some();
+    if known {
+        return None;
+    }
+
+    d.skip().ok()?;
+    (d.position() == raw.len()).then_some(tag)
+}
+
+/// Decode a raw HFC-wrapped block and reject eras this release does not handle
+/// before any ledger state is touched.
+pub fn decode_supported_block(raw: RawBlock) -> Result<OwnedMultiEraBlock, ChainError> {
+    if let Some(tag) = unknown_block_era_tag(&raw) {
+        return Err(ChainError::UnsupportedEra {
+            era: format!("tag {tag}"),
+        });
+    }
+
+    let block = OwnedMultiEraBlock::decode(raw)?;
+    check_supported_era(block.view().era())?;
+
+    Ok(block)
+}
+
+fn decode_supported_block_view(raw: &[u8]) -> Result<MultiEraBlock<'_>, ChainError> {
+    if let Some(tag) = unknown_block_era_tag(raw) {
+        return Err(ChainError::UnsupportedEra {
+            era: format!("tag {tag}"),
+        });
+    }
+
+    let block = MultiEraBlock::decode(raw)?;
+    check_supported_era(block.era())?;
+
+    Ok(block)
+}
+
 impl CardanoLogic {
     /// Refresh the cached era summary from state.
     /// Called after work units that may change era information (like genesis).
@@ -416,7 +490,7 @@ impl dolos_core::ChainLogic for CardanoLogic {
             return Err(ChainError::CantReceiveBlock(raw));
         }
 
-        let block = OwnedMultiEraBlock::decode(raw)?;
+        let block = decode_supported_block(raw)?;
 
         let work = self.work.take().expect("work buffer is initialized");
 
@@ -493,7 +567,7 @@ impl dolos_core::ChainLogic for CardanoLogic {
         _point: ChainPoint,
     ) -> Result<dolos_core::UndoBlockData, ChainError> {
         let block_arc = Arc::new(block.clone());
-        let blockd = OwnedMultiEraBlock::decode(block_arc)?;
+        let blockd = decode_supported_block(block_arc)?;
         let blockv = blockd.view();
 
         let decoded_inputs: std::collections::HashMap<_, _> = inputs
@@ -536,7 +610,7 @@ impl dolos_core::ChainLogic for CardanoLogic {
         point: ChainPoint,
     ) -> Result<dolos_core::CatchUpBlockData, ChainError> {
         let block_arc = Arc::new(block.clone());
-        let blockd = OwnedMultiEraBlock::decode(block_arc)?;
+        let blockd = decode_supported_block(block_arc)?;
         let blockv = blockd.view();
         let decoded_point = ChainPoint::Specific(blockv.slot(), blockv.hash());
         if point.slot() != blockv.slot() || point.hash() != Some(blockv.hash()) {
@@ -593,7 +667,7 @@ impl dolos_core::ChainLogic for CardanoLogic {
             )
         });
         let epoch = if needs_mint_epoch || !has_transition {
-            let block = MultiEraBlock::decode(block)?;
+            let block = decode_supported_block_view(block)?;
             let summary = eras::load_chain_summary_from_state(state)?;
             if summary.is_empty() {
                 return Err(ChainError::EraNotFound);
