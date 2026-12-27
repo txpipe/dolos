@@ -392,15 +392,6 @@ impl PParamValue {
             Self::RefInputsCostPerDatumByte(_) => PParamKind::RefInputsCostPerDatumByte,
         }
     }
-
-    /// Minimum persistent store internal format required to decode this value.
-    pub fn required_store_format(&self) -> u32 {
-        if self.kind() >= PParamKind::CostModelsPlutusV4 {
-            dolos_core::compat::STORE_FORMAT_DIJKSTRA_PPARAMS
-        } else {
-            1
-        }
-    }
 }
 
 /// The protocol parameters set so far, one value per kind.
@@ -504,16 +495,6 @@ impl PParamsSet {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
-    }
-
-    /// Minimum persistent store internal format required to decode every value
-    /// in this set.
-    pub fn required_store_format(&self) -> u32 {
-        self.values
-            .iter()
-            .map(PParamValue::required_store_format)
-            .max()
-            .unwrap_or(1)
     }
 
     pub fn get(&self, kind: PParamKind) -> Option<&PParamValue> {

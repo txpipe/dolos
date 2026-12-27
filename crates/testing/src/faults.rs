@@ -391,13 +391,6 @@ impl StateStore for FaultyStateStore {
         }
         self.inner.persist()
     }
-
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        if self.should_fault() {
-            return Err(self.fault_err());
-        }
-        self.inner.require_format(format)
-    }
 }
 
 pub struct FaultyStateWriter {
@@ -439,10 +432,6 @@ impl StateWriter for FaultyStateWriter {
 
     fn undo_utxo_tags(&self, delta: &UtxoIndexDelta) -> Result<(), StateError> {
         self.inner.undo_utxo_tags(delta)
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), StateError> {
-        self.inner.require_format(format)
     }
 
     fn commit(self) -> Result<(), StateError> {
@@ -656,13 +645,6 @@ impl ArchiveStore for FaultyArchiveStore {
         self.inner.persist()
     }
 
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        if self.should_fault() {
-            return Err(self.fault_err());
-        }
-        self.inner.require_format(format)
-    }
-
     fn slot_by_block_hash(&self, hash: &[u8]) -> Result<Option<BlockSlot>, ArchiveError> {
         if self.should_fault() {
             return Err(self.fault_err());
@@ -815,10 +797,6 @@ impl ArchiveWriter for FaultyArchiveWriter {
         slot: BlockSlot,
     ) -> Result<(), ArchiveError> {
         self.inner.write_entity(kind, key, slot)
-    }
-
-    fn require_format(&self, format: u32) -> Result<(), ArchiveError> {
-        self.inner.require_format(format)
     }
 
     fn commit(self) -> Result<(), ArchiveError> {

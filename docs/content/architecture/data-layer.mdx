@@ -26,7 +26,7 @@ Under the configured `storage.path`, a running node maintains three on-disk stor
 
 ## Store identity
 
-Each on-disk state and archive store records, when it is created, the compatibility identifier of the contract the binary that created it writes: the current entry of the `compatibility` values the release reads (`v2-beta.6` for this release; `v2-beta.1` stores also open). Beside it, in the same write, the store records its internal format: the minimum internal format needed to read the store (for a new store, the newest one the binary writes; an older-format store raises its recorded format in the same commit whenever a typed write introduces values an older format cannot decode, and durably raises it before writing or resuming an opaque snapshot restore or bulk log ingestion). A binary reads every internal format up to its own. The state store keeps both under the keys `identity` and `format` in its `state-cursor` keyspace; the archive keeps them in the `archive-meta` keyspace of its index database.
+Each on-disk state and archive store records, when it is created, the compatibility identifier of the contract the binary that created it writes: the current entry of the `compatibility` values the release reads (`v2-beta.6` for this release; `v2-beta.1` stores also open). Beside it, in the same write, the store records its internal format: the newest one the binary writes. A binary reads every internal format up to its own. Once a binary opens an existing store with a supported identity and an older internal format for writing, it durably raises the recorded format to its own before returning and before any store or the WAL takes a write — on every network, whatever the store holds — so an older binary refuses it from then on. Read-only opens admit older formats without raising them. The state store keeps both under the keys `identity` and `format` in its `state-cursor` keyspace; the archive keeps them in the `archive-meta` keyspace of its index database.
 
 Every command that opens a state or archive store checks them before anything else:
 
@@ -96,7 +96,7 @@ The two fjall databases and their keyspaces:
 | state | `state-cursor`, `state-utxos`, `state-entities`, `state-tags` | entities + UTxO set + live-UTxO tags + cursor |
 | archive | `archive-blocks`, `archive-logs`, `archive-tags`, `index-exact`, `index-entity`, `archive-meta` | block locations + logs + archive tags + exact lookups + entity index entries |
 
-The [store identity](#store-identity) is written once, when the store is created, beside the cursor in `state-cursor` and alone in `archive-meta`.
+The [store identity](#store-identity) is written when the store is created, beside the cursor in `state-cursor` and alone in `archive-meta`, and a writable open raises an older format to the binary's own.
 
 Source: `crates/core/src/{state,archive,wal,indexes,mempool}.rs`, `crates/redb3/src/*`, `crates/fjall/src/*`, and storage configuration in `crates/core/src/config.rs`.
 
