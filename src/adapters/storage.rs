@@ -719,11 +719,11 @@ where
 /// start to report.
 fn replay_positions(
     state: &StateStoreBackend,
-    archive: &ArchiveStoreBackend,
+    archive: Option<&ArchiveStoreBackend>,
 ) -> [Option<BlockSlot>; 2] {
     [
         state.read_cursor().ok().flatten().map(|point| point.slot()),
-        archive.get_tip().ok().flatten().map(|(slot, _)| slot),
+        archive.and_then(|archive| archive.get_tip().ok().flatten().map(|(slot, _)| slot)),
     ]
 }
 
@@ -740,7 +740,7 @@ fn replay_positions(
 fn needed_blocks(
     config: &RootConfig,
     state: &StateStoreBackend,
-    archive: &ArchiveStoreBackend,
+    archive: Option<&ArchiveStoreBackend>,
 ) -> Vec<Needed> {
     let cursor = match state.read_cursor() {
         Ok(Some(cursor)) if cursor != ChainPoint::Origin => cursor,
@@ -772,10 +772,13 @@ fn needed_blocks(
         return needed;
     }
 
-    let (from, by) = match archive.get_tip() {
-        Ok(Some((tip, _))) if tip > slot => return needed,
-        Ok(Some((tip, _))) if tip == slot => {
-            match archive.find_intersect(std::slice::from_ref(&cursor)) {
+    let (from, by) = match archive.map(|archive| archive.get_tip()) {
+        Some(Ok(Some((tip, _)))) if tip > slot => return needed,
+        Some(Ok(Some((tip, _)))) if tip == slot => {
+            match archive
+                .expect("archive present")
+                .find_intersect(std::slice::from_ref(&cursor))
+            {
                 Ok(Some(_)) => return needed,
                 Ok(None) => (
                     slot,
@@ -787,16 +790,16 @@ fn needed_blocks(
                 ),
             }
         }
-        Ok(Some((tip, _))) => (
+        Some(Ok(Some((tip, _)))) => (
             tip.saturating_add(1),
             format!("the archive, at slot {tip}, is behind the state at slot {slot}"),
         ),
-        Ok(None) if refills => return needed,
-        Ok(None) => (
+        Some(Ok(None)) | None if refills => return needed,
+        Some(Ok(None)) | None => (
             0,
             format!("the archive, empty, is behind the state at slot {slot}"),
         ),
-        Err(error) => (0, format!("the archive tip fails to read ({error})")),
+        Some(Err(error)) => (0, format!("the archive tip fails to read ({error})")),
     };
 
     needed.push(Needed {
@@ -825,14 +828,24 @@ pub fn open_state_store(config: &RootConfig) -> Result<StateStoreBackend, Error>
 }
 
 /// [`open_archive_store`], with the archive there already admitted.
-fn open_admitted_archive_store(config: &RootConfig) -> Result<ArchiveStoreBackend, Error> {
+fn open_admitted_archive_store_with(
+    config: &RootConfig,
+    raise_format: impl FnOnce(
+        &dolos_fjall::archive::ArchiveStore,
+        u32,
+    ) -> Result<(), dolos_fjall::Error>,
+) -> Result<ArchiveStoreBackend, Error> {
     if !config.keeps_archive() {
         return Ok(ArchiveStoreBackend::noop());
     }
 
     let path = config.storage.archive_path().unwrap_or_default();
     ensure_store_path(&path)?;
-    open_archive_at(config, &path, Access::Mutate)
+    open_archive_at_with(config, &path, Access::Mutate, raise_format)
+}
+
+fn open_admitted_archive_store(config: &RootConfig) -> Result<ArchiveStoreBackend, Error> {
+    open_admitted_archive_store_with(config, |store, format| store.require_format(format))
 }
 
 /// [`open_state_store`], with the state there already admitted.
@@ -874,10 +887,14 @@ fn admit_state_at(config: &RootConfig, path: &Path) -> Result<(), Error> {
 /// [`Access::Observe`], with a lock another handle holds reported as
 /// [`Error::InUse`]. Under [`Access::Mutate`] the caller admits an archive
 /// already there first ([`admit_archive_at`]).
-fn open_archive_at(
+fn open_archive_at_with(
     config: &RootConfig,
     path: &Path,
     access: Access,
+    raise_format: impl FnOnce(
+        &dolos_fjall::archive::ArchiveStore,
+        u32,
+    ) -> Result<(), dolos_fjall::Error>,
 ) -> Result<ArchiveStoreBackend, Error> {
     let schema = dolos_cardano::model::build_log_schema();
 
@@ -899,7 +916,12 @@ fn open_archive_at(
             }
             .map_err(|error| fjall_failure(path, error, ArchiveError::from))?;
 
-            Ok(ArchiveStoreBackend::admitted_fjall(store, path, access)?)
+            Ok(ArchiveStoreBackend::admitted_fjall_with(
+                store,
+                path,
+                access,
+                raise_format,
+            )?)
         }
         StoreType::Ephemeral => Ok(ArchiveStoreBackend::in_memory(schema)?),
     }
@@ -1000,12 +1022,26 @@ pub fn open_data_stores<D>(config: &RootConfig) -> Result<Stores<D>, Error>
 where
     D: EntityDelta + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
-    admit_existing_stores(config)?;
+    open_data_stores_with(config, |store, format| store.require_format(format))
+}
+
+fn open_data_stores_with<D>(
+    config: &RootConfig,
+    raise_archive_format: impl FnOnce(
+        &dolos_fjall::archive::ArchiveStore,
+        u32,
+    ) -> Result<(), dolos_fjall::Error>,
+) -> Result<Stores<D>, Error>
+where
+    D: EntityDelta + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    let (state_view, archive_view) = admit_existing_store_views(config)?;
+    preflight_wal_from_views::<D>(config, state_view, archive_view)?;
 
     let state = open_admitted_state_store(config)?;
-    let archive = open_admitted_archive_store(config)?;
-    let positions = replay_positions(&state, &archive);
-    let needed = needed_blocks(config, &state, &archive);
+    let archive = open_admitted_archive_store_with(config, raise_archive_format)?;
+    let positions = replay_positions(&state, Some(&archive));
+    let needed = needed_blocks(config, &state, Some(&archive));
 
     // Fields open in order: the mempool, which may be recreated, after the
     // state and archive are admitted.
@@ -1019,13 +1055,97 @@ where
 
 /// [`admit`] the state and the archive that are there, each over a
 /// read-only view, before either opens writable: a writable open changes its
-/// store's files, which a refusal of the other store must not cost. Stores
-/// not there yet are left to the open that creates them.
-fn admit_existing_stores(config: &RootConfig) -> Result<(), Error> {
-    admit_state_at(config, &config.storage.state_path().unwrap_or_default())?;
+/// store's files, which a refusal of the other store or a kept WAL must not
+/// cost. Stores not there yet are left to the open that creates them.
+fn admit_existing_store_views(
+    config: &RootConfig,
+) -> Result<(Option<StateStoreBackend>, Option<ArchiveStoreBackend>), Error> {
+    let state_path = config.storage.state_path().unwrap_or_default();
+    let state_view = match config.storage.state.kind {
+        StoreType::Fjall { preset } => {
+            StateStoreBackend::admit_existing_view(&state_path, preset.into(), |e| {
+                fjall_failure(&state_path, e, StateError::from)
+            })?
+        }
+        StoreType::Ephemeral => None,
+    };
 
-    if config.keeps_archive() {
-        admit_archive_at(config, &config.storage.archive_path().unwrap_or_default())?;
+    let archive_view = if config.keeps_archive() {
+        let archive_path = config.storage.archive_path().unwrap_or_default();
+        match config.storage.archive.kind {
+            StoreType::Fjall { preset } => ArchiveStoreBackend::admit_existing_view(
+                &dolos_cardano::model::build_log_schema(),
+                &archive_path,
+                config.storage.blocks_path().as_deref(),
+                preset.into(),
+                |e| fjall_failure(&archive_path, e, ArchiveError::from),
+            )?,
+            StoreType::Ephemeral => None,
+        }
+    } else {
+        None
+    };
+
+    Ok((state_view, archive_view))
+}
+
+/// Check over the admitted read-only views whether a needed WAL is unreadable
+/// before any writable open raises a store's recorded format. The views are
+/// always dropped before WAL preflight or return so their locks are released
+/// before subsequent writable opens.
+fn preflight_wal_from_views<D>(
+    config: &RootConfig,
+    state_view: Option<StateStoreBackend>,
+    archive_view: Option<ArchiveStoreBackend>,
+) -> Result<(), Error>
+where
+    D: EntityDelta + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    let (positions, needed) = match state_view.as_ref() {
+        Some(state) => (
+            replay_positions(state, archive_view.as_ref()),
+            needed_blocks(config, state, archive_view.as_ref()),
+        ),
+        None => ([None, None], Vec::new()),
+    };
+    drop((state_view, archive_view));
+
+    if !needed.is_empty() {
+        if let Some(wal_path) = config.wal_path() {
+            redb_opened(
+                &wal_path,
+                dolos_redb3::wal::RedbWalStore::<D>::preflight_replaying(
+                    &wal_path,
+                    &RedbWalConfig::default(),
+                    &positions,
+                    &needed,
+                ),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn check_existing_paths(config: &RootConfig) -> Result<(), OpenError> {
+    if matches!(config.storage.state.kind, StoreType::Fjall { .. }) {
+        let state_path = config.storage.state_path().unwrap_or_default();
+        fjall_existing(&state_path)?;
+    }
+
+    if config.keeps_archive() && matches!(config.storage.archive.kind, StoreType::Fjall { .. }) {
+        let archive_path = config.storage.archive_path().unwrap_or_default();
+        fjall_existing(&archive_path.join("index"))?;
+        existing(
+            &config
+                .storage
+                .blocks_path()
+                .unwrap_or_else(|| archive_path.clone()),
+        )?;
+    }
+
+    if let Some(wal_path) = config.wal_path() {
+        existing(&wal_path)?;
     }
 
     Ok(())
@@ -1114,22 +1234,41 @@ pub fn open_existing_stores<D>(config: &RootConfig, access: Access) -> Result<St
 where
     D: EntityDelta + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
+    open_existing_stores_with(config, access, |store, format| store.require_format(format))
+}
+
+fn open_existing_stores_with<D>(
+    config: &RootConfig,
+    access: Access,
+    raise_archive_format: impl FnOnce(
+        &dolos_fjall::archive::ArchiveStore,
+        u32,
+    ) -> Result<(), dolos_fjall::Error>,
+) -> Result<Stores<D>, OpenError>
+where
+    D: EntityDelta + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
     existing(&config.storage.path)?;
 
     if access == Access::Mutate {
-        admit_existing_stores(config)?;
+        let (state_view, archive_view) = admit_existing_store_views(config)?;
+        if let Err(err) = check_existing_paths(config) {
+            drop((state_view, archive_view));
+            return Err(err);
+        }
+        preflight_wal_from_views::<D>(config, state_view, archive_view)?;
     }
 
     let state = existing_state(config, access)?;
 
-    let archive = existing_archive(config, access)?;
+    let archive = existing_archive_with(config, access, raise_archive_format)?;
 
     let wal = match config.wal_path() {
         Some(path) => {
             existing(&path)?;
 
-            let positions = replay_positions(&state, &archive);
-            let needed = needed_blocks(config, &state, &archive);
+            let positions = replay_positions(&state, Some(&archive));
+            let needed = needed_blocks(config, &state, Some(&archive));
 
             let opened = match access {
                 Access::Observe => dolos_redb3::wal::RedbWalStore::open_read_only_replaying(
@@ -1211,6 +1350,17 @@ fn existing_state(config: &RootConfig, access: Access) -> Result<StateStoreBacke
 
 /// The archive, admitted by the caller under [`Access::Mutate`].
 fn existing_archive(config: &RootConfig, access: Access) -> Result<ArchiveStoreBackend, OpenError> {
+    existing_archive_with(config, access, |store, format| store.require_format(format))
+}
+
+fn existing_archive_with(
+    config: &RootConfig,
+    access: Access,
+    raise_format: impl FnOnce(
+        &dolos_fjall::archive::ArchiveStore,
+        u32,
+    ) -> Result<(), dolos_fjall::Error>,
+) -> Result<ArchiveStoreBackend, OpenError> {
     if !config.keeps_archive() {
         return Ok(ArchiveStoreBackend::noop());
     }
@@ -1222,7 +1372,7 @@ fn existing_archive(config: &RootConfig, access: Access) -> Result<ArchiveStoreB
         existing(&config.storage.blocks_path().unwrap_or_else(|| path.clone()))?;
     }
 
-    Ok(open_archive_at(config, &path, access)?)
+    Ok(open_archive_at_with(config, &path, access, raise_format)?)
 }
 
 /// The mempool file at `path`. Observing, one this release does not read is
@@ -1726,14 +1876,25 @@ impl StateStoreBackend {
     where
         E: From<StateError>,
     {
+        Self::admit_existing_view(path, preset, failed).map(drop)
+    }
+
+    fn admit_existing_view<E>(
+        path: &Path,
+        preset: dolos_fjall::Preset,
+        failed: impl FnOnce(dolos_fjall::Error) -> E,
+    ) -> Result<Option<Self>, E>
+    where
+        E: From<StateError>,
+    {
         if !dolos_fjall::database_exists(path) {
-            return Ok(());
+            return Ok(None);
         }
 
         let view = dolos_fjall::StateStore::open_view(path, preset).map_err(failed)?;
-        Self::admitted_fjall(view, path, Access::Observe)?;
-
-        Ok(())
+        Self::admitted_fjall(view, path, Access::Observe)
+            .map(Some)
+            .map_err(Into::into)
     }
 
     /// The fjall store opened at `path`, through [`admit`]. Under
@@ -2151,8 +2312,21 @@ impl ArchiveStoreBackend {
     where
         E: From<ArchiveError>,
     {
+        Self::admit_existing_view(schema, path, blocks_path, preset, failed).map(drop)
+    }
+
+    fn admit_existing_view<E>(
+        schema: &StateSchema,
+        path: &Path,
+        blocks_path: Option<&Path>,
+        preset: dolos_fjall::Preset,
+        failed: impl FnOnce(dolos_fjall::Error) -> E,
+    ) -> Result<Option<Self>, E>
+    where
+        E: From<ArchiveError>,
+    {
         if !dolos_fjall::database_exists(&path.join("index")) {
-            return Ok(());
+            return Ok(None);
         }
 
         let blocks_path = blocks_path.filter(|blocks| blocks.is_dir());
@@ -2163,9 +2337,9 @@ impl ArchiveStoreBackend {
             preset,
         )
         .map_err(failed)?;
-        Self::admitted_fjall(view, path, Access::Observe)?;
-
-        Ok(())
+        Self::admitted_fjall(view, path, Access::Observe)
+            .map(Some)
+            .map_err(Into::into)
     }
 
     /// The fjall store opened at `path`, through [`admit`]. Under
@@ -2176,6 +2350,20 @@ impl ArchiveStoreBackend {
         store: dolos_fjall::archive::ArchiveStore,
         path: &Path,
         access: Access,
+    ) -> Result<Self, ArchiveError> {
+        Self::admitted_fjall_with(store, path, access, |store, format| {
+            store.require_format(format)
+        })
+    }
+
+    fn admitted_fjall_with(
+        store: dolos_fjall::archive::ArchiveStore,
+        path: &Path,
+        access: Access,
+        raise_format: impl FnOnce(
+            &dolos_fjall::archive::ArchiveStore,
+            u32,
+        ) -> Result<(), dolos_fjall::Error>,
     ) -> Result<Self, ArchiveError> {
         admit::<ArchiveError>(
             "archive",
@@ -2189,7 +2377,7 @@ impl ArchiveStoreBackend {
             },
             |format| match access {
                 Access::Observe => Ok(()),
-                Access::Mutate => store.require_format(format),
+                Access::Mutate => raise_format(&store, format),
             },
         )?;
 
@@ -6030,6 +6218,374 @@ mod tests {
 
         let gate = store.logs_only().unwrap();
         deleted_through(&store, &gate, 2);
+    }
+    #[test]
+    fn kept_wal_leaves_format_1_stores_recoverable() {
+        const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
+
+        for (case, unreadable) in UNREADABLE {
+            for (name, open) in WRITABLE {
+                let temp = tempfile::tempdir().unwrap();
+                let config = config_over(&temp.path().join("data"));
+                written_at(&config, point_at(100), Some(90));
+                {
+                    let state = dolos_fjall::StateStore::open(
+                        config.storage.state_path().unwrap(),
+                        dolos_fjall::Preset::Standard,
+                    )
+                    .unwrap();
+                    state.record_identity("v2-beta.1", 1).unwrap();
+                    state.shutdown().unwrap();
+
+                    let archive = dolos_fjall::archive::ArchiveStore::open(
+                        StateSchema::default(),
+                        config.storage.archive_path().unwrap(),
+                        None,
+                        dolos_fjall::Preset::Standard,
+                    )
+                    .unwrap();
+                    archive.record_identity("v2-beta.1", 1).unwrap();
+                    archive.shutdown().unwrap();
+                }
+
+                unreadable(&config);
+                let wal = config.wal_path().unwrap();
+                let before = std::fs::read(&wal).unwrap();
+
+                let error = match open(&config) {
+                    Err(e) => e,
+                    Ok(_) => panic!("{case} {name}: opened instead of keeping WAL"),
+                };
+                assert!(
+                    error.contains("start that release once"),
+                    "{case} {name}: {error}"
+                );
+                assert_eq!(std::fs::read(&wal).unwrap(), before, "{case} {name}");
+                assert_eq!(
+                    view_formats(&config),
+                    (Some(1), Some(1)),
+                    "{case} {name}: refused upgrade must preserve recovery release access"
+                );
+                let (old_state, old_archive) = admit_at_max_format(&config, 1);
+                assert!(old_state.is_ok(), "{case} {name}: {old_state:?}");
+                assert!(old_archive.is_ok(), "{case} {name}: {old_archive:?}");
+            }
+        }
+
+        // Caught-up format-1 stores with an older WAL reset the WAL and raise both
+        // stores.
+        for (name, open) in WRITABLE {
+            let temp = tempfile::tempdir().unwrap();
+            let config = config_over(&temp.path().join("data"));
+            written_at(&config, point_at(100), Some(100));
+            {
+                let state = dolos_fjall::StateStore::open(
+                    config.storage.state_path().unwrap(),
+                    dolos_fjall::Preset::Standard,
+                )
+                .unwrap();
+                state.record_identity("v2-beta.1", 1).unwrap();
+                state.shutdown().unwrap();
+
+                let archive = dolos_fjall::archive::ArchiveStore::open(
+                    StateSchema::default(),
+                    config.storage.archive_path().unwrap(),
+                    None,
+                    dolos_fjall::Preset::Standard,
+                )
+                .unwrap();
+                archive.record_identity("v2-beta.1", 1).unwrap();
+                archive.shutdown().unwrap();
+            }
+            stamp_wal(&config, dolos_redb3::wal::CURRENT_WAL_VERSION - 1);
+
+            let wal = open(&config).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(wal.is_empty().unwrap(), "{name}");
+            drop(wal);
+            assert_eq!(
+                view_formats(&config),
+                (Some(STORE_FORMAT), Some(STORE_FORMAT)),
+                "{name}"
+            );
+        }
+    }
+
+    fn fjall_persist_lines(run: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::{layer::SubscriberExt as _, Layer as _};
+
+        #[derive(Clone, Default)]
+        struct Logged(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Logged {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        tracing_log::LogTracer::builder()
+            .with_max_level(log::LevelFilter::Trace)
+            .init()
+            .ok();
+        log::set_max_level(log::LevelFilter::Trace);
+
+        let logged = Logged::default();
+        let writer = logged.clone();
+
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .with_filter(
+                    tracing_subscriber::filter::Targets::new()
+                        .with_target("fjall", tracing::Level::TRACE),
+                ),
+        );
+
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        tracing::subscriber::with_default(subscriber, run);
+
+        let text = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|line| line.contains("Persisting journal at"))
+            .map(String::from)
+            .collect()
+    }
+
+    #[test]
+    fn writable_open_syncs_format_raise_before_drop() {
+        const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
+
+        // Direct store-level require_format emits SyncAll before handle drop.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let config = config_over(&temp.path().join("data"));
+            written_with_formats(&config, "v2-beta.1", 1, 1);
+            let state_path = config.storage.state_path().unwrap();
+            let archive_path = config.storage.archive_path().unwrap();
+
+            let state =
+                dolos_fjall::StateStore::open(&state_path, dolos_fjall::Preset::Standard).unwrap();
+            let archive = dolos_fjall::archive::ArchiveStore::open(
+                StateSchema::default(),
+                &archive_path,
+                None,
+                dolos_fjall::Preset::Standard,
+            )
+            .unwrap();
+
+            let lines = fjall_persist_lines(|| {
+                state.require_format(STORE_FORMAT).unwrap();
+                archive.require_format(STORE_FORMAT).unwrap();
+            });
+            let state_key = state_path.display().to_string();
+            let archive_key = archive_path.display().to_string();
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&state_key) && l.contains("mode=SyncAll")),
+                "state require_format missing SyncAll before drop: {lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains(&archive_key) && l.contains("mode=SyncAll")),
+                "archive require_format missing SyncAll before drop: {lines:?}"
+            );
+            assert!(
+                lines.iter().all(|l| !l.contains("mode=Buffer")),
+                "unexpected Buffer persist: {lines:?}"
+            );
+            drop((state, archive));
+        }
+
+        // Dataset opens on format-1 emit an extra SyncAll per store compared to
+        // already-current stores, strictly before dropping the returned handles.
+        for existing_only in [false, true] {
+            let count_syncs = |format: u32| {
+                let temp = tempfile::tempdir().unwrap();
+                let config = config_over(&temp.path().join("data"));
+                written_with_formats(&config, "v2-beta.1", format, format);
+                if existing_only {
+                    written_wal(&config);
+                }
+                let state_key = config.storage.state_path().unwrap().display().to_string();
+                let archive_key = config.storage.archive_path().unwrap().display().to_string();
+
+                let mut stores_opt = None;
+                let lines = fjall_persist_lines(|| {
+                    stores_opt = Some(if existing_only {
+                        open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Mutate)
+                            .unwrap()
+                    } else {
+                        open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap()
+                    });
+                });
+                assert!(
+                    lines.iter().all(|l| !l.contains("mode=Buffer")),
+                    "existing_only={existing_only} format={format}: {lines:?}"
+                );
+                let state_syncs = lines
+                    .iter()
+                    .filter(|l| l.contains(&state_key) && l.contains("mode=SyncAll"))
+                    .count();
+                let archive_syncs = lines
+                    .iter()
+                    .filter(|l| l.contains(&archive_key) && l.contains("mode=SyncAll"))
+                    .count();
+                drop(stores_opt);
+                (state_syncs, archive_syncs)
+            };
+
+            let (s_old, a_old) = count_syncs(1);
+            let (s_cur, a_cur) = count_syncs(STORE_FORMAT);
+            assert!(
+                s_old > s_cur,
+                "existing_only={existing_only}: state SyncAll did not increase ({s_old} vs {s_cur})"
+            );
+            assert!(
+                a_old > a_cur,
+                "existing_only={existing_only}: archive SyncAll did not increase ({a_old} vs {a_cur})"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_propagates_format_raise_errors() {
+        let state_err = admit_with_max_format::<StateError>(
+            "state",
+            Path::new("/tmp/state"),
+            Some("v2-beta.1".to_string()),
+            || Ok(Some(1)),
+            || Ok(false),
+            |_, _| Ok(()),
+            |_| {
+                Err(dolos_fjall::Error::Io(
+                    "injected format raise failure".into(),
+                ))
+            },
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            state_err
+                .to_string()
+                .contains("injected format raise failure"),
+            "{state_err}"
+        );
+
+        let archive_err = admit_with_max_format::<ArchiveError>(
+            "archive",
+            Path::new("/tmp/archive"),
+            Some("v2-beta.1".to_string()),
+            || Ok(Some(1)),
+            || Ok(false),
+            |_, _| Ok(()),
+            |_| {
+                Err(dolos_fjall::Error::Io(
+                    "injected format raise failure".into(),
+                ))
+            },
+            2,
+        )
+        .unwrap_err();
+        assert!(
+            archive_err
+                .to_string()
+                .contains("injected format raise failure"),
+            "{archive_err}"
+        );
+
+        // Current format never invokes raise.
+        admit_with_max_format::<StateError>(
+            "state",
+            Path::new("/tmp/state"),
+            Some("v2-beta.1".to_string()),
+            || Ok(Some(2)),
+            || Ok(false),
+            |_, _| Ok(()),
+            |_| Err(dolos_fjall::Error::Io("must not be called".into())),
+            2,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn archive_raise_failure_prevents_wal_write() {
+        const { assert!(STORE_FORMAT > 1, "test requires a format newer than 1") };
+
+        for existing_only in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let config = config_over(&temp.path().join("data"));
+            written_at(&config, point_at(100), Some(100));
+            {
+                let state = dolos_fjall::StateStore::open(
+                    config.storage.state_path().unwrap(),
+                    dolos_fjall::Preset::Standard,
+                )
+                .unwrap();
+                state.record_identity("v2-beta.1", 1).unwrap();
+                state.shutdown().unwrap();
+
+                let archive = dolos_fjall::archive::ArchiveStore::open(
+                    StateSchema::default(),
+                    config.storage.archive_path().unwrap(),
+                    None,
+                    dolos_fjall::Preset::Standard,
+                )
+                .unwrap();
+                archive.record_identity("v2-beta.1", 1).unwrap();
+                archive.shutdown().unwrap();
+            }
+            stamp_wal(&config, dolos_redb3::wal::CURRENT_WAL_VERSION - 1);
+            let wal_path = config.wal_path().unwrap();
+            let wal_before = std::fs::read(&wal_path).unwrap();
+
+            let err_text = if existing_only {
+                open_existing_stores_with::<dolos_cardano::CardanoDelta>(
+                    &config,
+                    Access::Mutate,
+                    |_, _| Err(dolos_fjall::Error::Io("archive raise failed".into())),
+                )
+                .err()
+                .expect("expected archive raise error")
+                .to_string()
+            } else {
+                open_data_stores_with::<dolos_cardano::CardanoDelta>(&config, |_, _| {
+                    Err(dolos_fjall::Error::Io("archive raise failed".into()))
+                })
+                .err()
+                .expect("expected archive raise error")
+                .to_string()
+            };
+
+            assert!(err_text.contains("archive raise failed"), "{err_text}");
+            assert_eq!(
+                std::fs::read(&wal_path).unwrap(),
+                wal_before,
+                "existing_only={existing_only}: WAL changed despite archive raise failure"
+            );
+            assert_eq!(
+                view_formats(&config).1,
+                Some(1),
+                "existing_only={existing_only}: archive format should remain 1"
+            );
+
+            // Subsequent normal open completes raising the archive.
+            let stores = if existing_only {
+                open_existing_stores::<dolos_cardano::CardanoDelta>(&config, Access::Mutate)
+                    .unwrap()
+            } else {
+                open_data_stores::<dolos_cardano::CardanoDelta>(&config).unwrap()
+            };
+            assert_eq!(stores.state.format().unwrap(), Some(STORE_FORMAT));
+            assert_eq!(stores.archive.format().unwrap(), Some(STORE_FORMAT));
+            assert!(stores.wal.is_empty().unwrap());
+        }
     }
 }
 

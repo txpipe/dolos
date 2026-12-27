@@ -672,6 +672,79 @@ where
         Ok(out)
     }
 
+    /// Check without writing whether a WAL at `path` would be kept for `needed`
+    /// when opened writable with [`Self::open_replaying`].
+    ///
+    /// Returns [`WalError::Kept`] if this release can't read the WAL and it
+    /// holds (or may hold) a block among `needed`, leaving `path` untouched.
+    /// When a read-only open reports that the file needs repair, an unlinked
+    /// copy is repaired and inspected instead.
+    pub fn preflight_replaying(
+        path: impl AsRef<Path>,
+        config: &RedbWalConfig,
+        positions: &[Option<BlockSlot>],
+        needed: &[Needed],
+    ) -> Result<(), WalError> {
+        let path = path.as_ref();
+
+        if needed.is_empty() || !path.exists() || is_empty_file(path) {
+            return Ok(());
+        }
+
+        match Self::view(path, config, positions) {
+            Ok(Viewed::Readable(_) | Viewed::Empty) => Ok(()),
+            Ok(Viewed::Unreadable(view, unreadable)) => {
+                Self::keep_needed(view.as_ref(), path, needed, &unreadable)
+            }
+            Err(error) if crate::handle::needs_repair(&error) => {
+                Self::preflight_repaired(path, config, positions, needed)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn preflight_repaired(
+        path: &Path,
+        config: &RedbWalConfig,
+        positions: &[Option<BlockSlot>],
+        needed: &[Needed],
+    ) -> Result<(), WalError> {
+        let Some(mut held) = crate::layout::locked_shared(path).map_err(WalError::internal)? else {
+            return Ok(());
+        };
+
+        let mut copy = tempfile::tempfile().map_err(WalError::internal)?;
+        std::io::copy(&mut held.file, &mut copy).map_err(WalError::internal)?;
+        drop(held);
+
+        let db = match redb::Database::builder()
+            .set_cache_size(1024 * 1024 * config.cache.unwrap_or(DEFAULT_CACHE_SIZE_MB))
+            .create_file(copy)
+        {
+            Ok(db) => db,
+            Err(error) => {
+                let error = redb::Error::from(error);
+                return if is_corrupt(&error) {
+                    Self::keep_needed(None, path, needed, &error.to_string())
+                } else {
+                    Err(WalError::internal(error))
+                };
+            }
+        };
+
+        let store = Self::over(Handle::Writable(db));
+        match store.inspect(positions) {
+            Ok(Found::Current | Found::Empty) => Ok(()),
+            Ok(Found::OtherVersion(found)) => {
+                Self::keep_needed(Some(&store), path, needed, &other_version(found))
+            }
+            Err(error) if is_corrupt(&error) => {
+                Self::keep_needed(Some(&store), path, needed, &error.to_string())
+            }
+            Err(error) => Err(WalError::internal(error)),
+        }
+    }
+
     /// Open an existing WAL read-only (see [`Handle`]), writing nothing.
     ///
     /// A WAL this release can't read, as [`Self::open`] would reset it, is
@@ -2799,5 +2872,85 @@ mod tests {
         store.remove_before(30).unwrap();
 
         assert_eq!(slots(&store), vec![30, 40], "cutoff slot is retained");
+    }
+
+    #[test]
+    fn preflight_replaying_keeps_unreadable_wal_with_needed_block_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+
+        let point = ChainPoint::Specific(95, [9u8; 32].into());
+        let block_entry = LogValue {
+            block: vec![0x80],
+            ..LogValue::origin()
+        };
+
+        let store = TestStore::open(&path, &RedbWalConfig::default()).unwrap();
+        store.append_entries(&[(point, block_entry)]).unwrap();
+        drop(store);
+
+        // Stamp an older WAL version.
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let wx = db.begin_write().unwrap();
+            wx.open_table(WAL_METADATA)
+                .unwrap()
+                .insert(WAL_METADATA_VERSION_KEY, CURRENT_WAL_VERSION - 1)
+                .unwrap();
+            wx.commit().unwrap();
+        }
+
+        let before = std::fs::read(&path).unwrap();
+        let needed_hit = [Needed {
+            from: 91,
+            through: Some(100),
+            by: "archive behind state".into(),
+        }];
+        let needed_miss = [Needed {
+            from: 101,
+            through: Some(120),
+            by: "archive behind state".into(),
+        }];
+
+        // Empty needed list passes.
+        TestStore::preflight_replaying(
+            &path,
+            &RedbWalConfig::default(),
+            &[Some(100), Some(90)],
+            &[],
+        )
+        .unwrap();
+        // Needed range without blocks passes.
+        TestStore::preflight_replaying(
+            &path,
+            &RedbWalConfig::default(),
+            &[Some(120), Some(100)],
+            &needed_miss,
+        )
+        .unwrap();
+        // Needed range hitting a block returns Kept and leaves the file identical.
+        let err = TestStore::preflight_replaying(
+            &path,
+            &RedbWalConfig::default(),
+            &[Some(100), Some(90)],
+            &needed_hit,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WalError::Kept { .. }), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Corrupt WAL with non-empty needed returns Kept and leaves file identical.
+        let corrupt_path = dir.path().join("corrupt-wal");
+        let corrupt_bytes = b"not a valid redb file at all";
+        std::fs::write(&corrupt_path, corrupt_bytes).unwrap();
+        let err = TestStore::preflight_replaying(
+            &corrupt_path,
+            &RedbWalConfig::default(),
+            &[Some(100), Some(90)],
+            &needed_hit,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WalError::Kept { .. }), "{err:?}");
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
     }
 }
