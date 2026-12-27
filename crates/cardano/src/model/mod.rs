@@ -19,7 +19,7 @@ pub trait SingletonEntity: StateEntity<Key = ()> {
 /// stored under: `state = K` for a state entity, `log = K` for an archive
 /// log (the part after the slot).
 macro_rules! entity_boilerplate {
-    ($type:ident, $ns:literal $(, state = $state:ty)? $(, log = $log:ty)? $(, format = $format:path)?) => {
+    ($type:ident, $ns:literal $(, state = $state:ty)? $(, log = $log:ty)?) => {
         impl dolos_core::FixedNamespace for $type {
             const NS: &str = $ns;
         }
@@ -38,12 +38,6 @@ macro_rules! entity_boilerplate {
                 let value = pallas::codec::minicbor::to_vec(value).unwrap();
                 (<$type as dolos_core::FixedNamespace>::NS, value)
             }
-
-            $(
-                fn required_store_format(&self) -> u32 {
-                    $format(self)
-                }
-            )?
         }
 
         $(
@@ -320,14 +314,6 @@ impl dolos_core::Entity for CardanoEntity {
             Self::AssetMintSet(x) => AssetMintSet::encode_entity(x),
             Self::AssetMintChunk(x) => AssetMintChunk::encode_entity(x),
             Self::AccountHistoryState(x) => AccountHistoryState::encode_entity(x),
-        }
-    }
-
-    fn required_store_format(&self) -> u32 {
-        match self {
-            Self::EpochState(x) => x.required_store_format(),
-            Self::ProposalState(x) => x.required_store_format(),
-            _ => 1,
         }
     }
 }
