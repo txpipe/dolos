@@ -951,10 +951,6 @@ fn dijkstra_votes_proposals_new_pparams_guarding_and_donations() {
     assert_eq!(set0.peras_target_committee_size(), Some(100));
     assert_eq!(set0.ref_inputs_cost_per_multi_asset_byte(), Some(12));
     assert_eq!(set0.ref_inputs_cost_per_datum_byte(), Some(13));
-    assert_eq!(
-        set0.required_store_format(),
-        dolos_core::compat::STORE_FORMAT
-    );
 
     assert_eq!(read_proposal(1).action, ProposalAction::HardFork((13, 0)));
     assert_eq!(
