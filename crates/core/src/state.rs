@@ -96,18 +96,30 @@ pub trait Entity: Sized + Send {
 
 pub type KeyEntityPair<E> = (EntityKey, Option<E>);
 
+/// A reversible state mutation recorded in the WAL and applied to an entity.
+///
+/// # Infallibility rule
+///
+/// [`EntityDelta::apply`] returns nothing and cannot fail: a delta is a fact
+/// recorded in the WAL, and a durable WAL entry that refuses to replay must not
+/// exist. Anything that can fail — validation, configuration or genesis lookup,
+/// era parameter migration, or state preconditions — must be decided when the
+/// delta is built (where an error can be returned) and carried in the delta so
+/// that first apply and replay both only write the decided result.
 pub trait EntityDelta: Clone + std::fmt::Debug {
     type Entity: Entity;
 
     fn key(&self) -> NsKey;
 
-    /// Applies the change to the entity
+    /// Applies the change to the entity.
     ///
-    /// Implementing types will take an entity representing the latest known
-    /// state and apply any changes declared by the delta.
+    /// Implementing types take an entity representing the latest known state
+    /// and write the changes already decided by the delta. `apply` cannot fail:
+    /// fallible work (such as genesis lookups or protocol migrations) belongs
+    /// at the build site, not here.
     ///
-    /// Returning `Some` instructs the machinery to upsert the entity in the
-    /// database; returning `None` instructs the machinery to delete the record.
+    /// Leaving `Some` instructs the machinery to upsert the entity in the
+    /// database; leaving `None` instructs the machinery to delete the record.
     ///
     /// Implementors must also use this call to store any required data from the
     /// entity for a potential `undo` call at a later time. Eg: if the apply

@@ -136,7 +136,7 @@ where
         // When `is_complete()` holds, a prior run closed EWRAP but didn't
         // reach ESTART finalize (per `EpochWrapUpV3` semantics — both
         // fields stay set after EWRAP finalize and are cleared only by
-        // `EpochTransitionV2`). The runtime's shard loop will run zero
+        // `EpochTransitionV3`). The runtime's shard loop will run zero
         // iterations and `finalize()` will short-circuit on the same
         // predicate.
         if self.is_complete() {

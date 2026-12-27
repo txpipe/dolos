@@ -134,13 +134,7 @@ impl BoundaryWork {
             }
         }
 
-        if let Some(transition) = projected.era_transition() {
-            crate::forks::validate_pparams_transition(
-                transition.prev_version.into(),
-                transition.new_version.into(),
-                &genesis,
-            )?;
-        }
+        crate::forks::migrate_scheduled_pparams(&projected, &genesis)?;
 
         Ok(())
     }
@@ -1077,13 +1071,7 @@ impl BoundaryWork {
             .filter_map(|id| boundary.enacting_proposals.get(id).map(|(p, _)| &p.action));
         let projected =
             Self::apply_enacted_protocol_versions(&boundary.ending_state.pparams, enacted_actions);
-        if let Some(transition) = projected.era_transition() {
-            crate::forks::validate_pparams_transition(
-                transition.prev_version.into(),
-                transition.new_version.into(),
-                &boundary.genesis,
-            )?;
-        }
+        crate::forks::migrate_scheduled_pparams(&projected, &boundary.genesis)?;
 
         boundary.compute_ewrap_deltas::<D>(state)?;
 

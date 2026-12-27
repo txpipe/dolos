@@ -3,7 +3,7 @@ use dolos_core::ChainError;
 use crate::{
     estart::{PoolId, WorkContext},
     pots::{apply_delta, PotDelta, Pots},
-    EpochTransitionV2, PoolState, PoolTransition,
+    EpochTransitionV3, PoolState, PoolTransition,
 };
 
 pub fn define_new_pots(ctx: &super::WorkContext) -> Pots {
@@ -141,18 +141,22 @@ impl super::BoundaryVisitor for BoundaryVisitor {
     // state and the newly-defined pots.
 }
 
-/// Emit the closing `EpochTransition` delta — invoked from
+/// Emit the closing `EpochTransitionV3` delta — invoked from
 /// `WorkContext::compute_global_deltas` after all per-entity transitions
 /// have been emitted.
-pub fn emit_epoch_transition(ctx: &mut WorkContext) {
+///
+/// Any era parameter migration is computed here, where an unsupported bump or
+/// missing genesis returns a typed `ChainError`; the emitted delta carries the
+/// migrated `PParamsSet` so `apply` only writes the decided result.
+pub fn emit_epoch_transition(ctx: &mut WorkContext) -> Result<(), ChainError> {
     let new_pots = define_new_pots(ctx);
-    let era_transition = ctx.ended_state().pparams.era_transition();
-    let genesis = ctx.genesis.clone();
-    ctx.deltas.add_for_entity(EpochTransitionV2::new(
+    let migrated_pparams =
+        crate::forks::migrate_scheduled_pparams(&ctx.ended_state().pparams, &ctx.genesis)?;
+    ctx.deltas.add_for_entity(EpochTransitionV3::new(
         ctx.starting_epoch_no(),
         new_pots,
-        era_transition,
+        migrated_pparams,
         ctx.active_stake,
-        Some(genesis),
     ));
+    Ok(())
 }

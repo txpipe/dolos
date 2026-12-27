@@ -276,7 +276,7 @@ pub struct EpochState {
     /// state, set by `EpochTransition` during ESTART). `Some(p)` means
     /// shards `0..p.committed` have committed; `p.total` is the boundary's
     /// shard count, captured at the first shard's commit. Each
-    /// `EWrapProgress` (Ewrap) advances `committed`; `EpochTransitionV2`
+    /// `EWrapProgress` (Ewrap) advances `committed`; `EpochTransitionV3`
     /// (ESTART finalize) clears the field back to `None`. The persisted
     /// `total` guards against a config change mid-boundary breaking the
     /// in-flight pipeline.
@@ -321,7 +321,7 @@ pub struct EpochState {
 
     /// Whether Ewrap's finalize pass has committed in this boundary.
     /// `EpochWrapUpV3` sets it in finalize's own state commit and
-    /// `EpochTransitionV2` clears it. `ewrap_progress` at `committed ==
+    /// `EpochTransitionV3` clears it. `ewrap_progress` at `committed ==
     /// total` only says the shards are done: until this is set, finalize is
     /// still owed.
     #[n(14)]
@@ -873,7 +873,7 @@ impl dolos_core::EntityDelta for EpochWrapUpV2 {
 /// V3 commits, `ewrap_progress` is left at `Some(total, total)` from the
 /// last `EWrapProgress` shard delta, and `ewrap_finalized` is set: the
 /// two together are the "EWRAP done, ESTART pending finalize" marker.
-/// `EpochTransitionV2` (run at ESTART finalize) is the only writer that
+/// `EpochTransitionV3` (run at ESTART finalize) is the only writer that
 /// clears them; that single-writer invariant is what lets a crash
 /// between EWRAP finalize and ESTART finalize be recovered cleanly:
 /// the next boundary trigger sees both and short-circuits the
@@ -1370,8 +1370,8 @@ impl dolos_core::EntityDelta for NonceTransition {
 // WAL row will reference variant index 25 carrying this 8-field shape.
 /// Legacy variant of `EpochTransition`. Kept verbatim from pre-PR `main`
 /// so pre-upgrade WAL rows (variant index 25 in `CardanoDelta`) still
-/// decode. New commit paths must construct `EpochTransitionV2` instead.
-#[deprecated(note = "kept for WAL replay; emit `EpochTransitionV2` instead")]
+/// decode. New commit paths must construct `EpochTransitionV3` instead.
+#[deprecated(note = "kept for WAL replay; emit `EpochTransitionV3` instead")]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EpochTransition {
     pub(crate) new_epoch: Epoch,
@@ -1471,12 +1471,10 @@ impl dolos_core::EntityDelta for EpochTransition {
     }
 }
 
-/// V2 of `EpochTransition` — adds `prev_end` plus three `prev_*_progress`
-/// undo fields and reseeds `entity.end`/`entity.*_progress` on apply, all
-/// to support the new sharded ewrap/estart/rupd pipelines. It also sets the
-/// new epoch's `active_stake` and clears the boundary's `estart_tally`.
-/// Constructed by all post-cutover commit paths; the legacy
-/// `EpochTransition` is kept solely for replay of older WAL rows.
+/// Legacy V2 of `EpochTransition` — kept verbatim so WAL rows carrying variant
+/// index 43 still decode and replay. New commit paths must construct
+/// `EpochTransitionV3` instead.
+#[deprecated(note = "kept for WAL replay; emit `EpochTransitionV3` instead")]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EpochTransitionV2 {
     pub(crate) new_epoch: Epoch,
@@ -1501,6 +1499,7 @@ pub struct EpochTransitionV2 {
     pub(crate) prev_ewrap_finalized: bool,
 }
 
+#[allow(deprecated)]
 impl EpochTransitionV2 {
     pub fn new(
         new_epoch: Epoch,
@@ -1530,6 +1529,7 @@ impl EpochTransitionV2 {
     }
 }
 
+#[allow(deprecated)]
 impl std::fmt::Debug for EpochTransitionV2 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "EpochTransitionV2")?;
@@ -1537,6 +1537,7 @@ impl std::fmt::Debug for EpochTransitionV2 {
     }
 }
 
+#[allow(deprecated)]
 impl dolos_core::EntityDelta for EpochTransitionV2 {
     type Entity = EpochState;
 
@@ -1581,6 +1582,130 @@ impl dolos_core::EntityDelta for EpochTransitionV2 {
                 self.genesis.as_ref().expect("genesis not set"),
             )
             .expect("era transition validated before apply");
+        }
+
+        // Open the EndStats slot for the new epoch with zeroed defaults.
+        // Ewrap will overwrite this with the fully-populated EndStats at the
+        // end of this epoch; until then, downstream readers see a consistent
+        // empty container instead of the previous epoch's stale data.
+        entity.end = Some(EndStats::default());
+        entity.ewrap_progress = None;
+        entity.estart_progress = None;
+        entity.rupd_progress = None;
+        entity.active_stake = self.active_stake;
+        entity.estart_tally = None;
+        entity.ewrap_finalized = false;
+    }
+
+    fn undo(&self, entity: &mut Option<Self::Entity>) {
+        let entity = entity.as_mut().expect("existing epoch");
+
+        entity.rolling = self.prev_rolling.clone().expect("apply captured rolling");
+        entity.pparams = self.prev_pparams.clone().expect("apply captured pparams");
+        entity.number = self.prev_number;
+        entity.initial_pots = self
+            .prev_initial_pots
+            .clone()
+            .expect("apply captured initial_pots");
+        entity.end = self.prev_end.clone();
+        entity.ewrap_progress = self.prev_ewrap_progress.clone();
+        entity.estart_progress = self.prev_estart_progress.clone();
+        entity.rupd_progress = self.prev_rupd_progress.clone();
+        entity.active_stake = self.prev_active_stake;
+        entity.estart_tally = self.prev_estart_tally.clone();
+        entity.ewrap_finalized = self.prev_ewrap_finalized;
+    }
+}
+
+/// V3 of `EpochTransition` — carries the already-migrated parameter set when an
+/// era transition occurs and holds no genesis reference. Era migration is
+/// computed once at the build site (`estart::reset::emit_epoch_transition`), so
+/// `apply` only rotates and writes the decided result on first run and WAL
+/// replay alike. Legacy `EpochTransition` and `EpochTransitionV2` remain solely
+/// for replay of older WAL rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochTransitionV3 {
+    pub(crate) new_epoch: Epoch,
+    pub(crate) new_pots: Pots,
+    pub(crate) migrated_pparams: Option<PParamsSet>,
+    pub(crate) active_stake: Option<u64>,
+
+    // undo
+    pub(crate) prev_number: Epoch,
+    pub(crate) prev_initial_pots: Option<Pots>,
+    pub(crate) prev_rolling: Option<ShallowEpochValue<RollingStats>>,
+    pub(crate) prev_pparams: Option<ShallowEpochValue<PParamsSet>>,
+    pub(crate) prev_end: Option<EndStats>,
+    pub(crate) prev_ewrap_progress: Option<ShardProgress>,
+    pub(crate) prev_estart_progress: Option<ShardProgress>,
+    pub(crate) prev_rupd_progress: Option<ShardProgress>,
+    pub(crate) prev_active_stake: Option<u64>,
+    pub(crate) prev_estart_tally: Option<BTreeMap<PoolHash, PoolTally>>,
+    pub(crate) prev_ewrap_finalized: bool,
+}
+
+impl EpochTransitionV3 {
+    pub fn new(
+        new_epoch: Epoch,
+        new_pots: Pots,
+        migrated_pparams: Option<PParamsSet>,
+        active_stake: Option<u64>,
+    ) -> Self {
+        Self {
+            new_epoch,
+            new_pots,
+            migrated_pparams,
+            active_stake,
+            prev_number: 0,
+            prev_initial_pots: None,
+            prev_rolling: None,
+            prev_pparams: None,
+            prev_end: None,
+            prev_ewrap_progress: None,
+            prev_estart_progress: None,
+            prev_rupd_progress: None,
+            prev_active_stake: None,
+            prev_estart_tally: None,
+            prev_ewrap_finalized: false,
+        }
+    }
+}
+
+impl dolos_core::EntityDelta for EpochTransitionV3 {
+    type Entity = EpochState;
+
+    fn key(&self) -> NsKey {
+        EpochState::ns_key()
+    }
+
+    fn apply(&mut self, entity: &mut Option<Self::Entity>) {
+        let entity = entity.as_mut().expect("existing epoch");
+
+        debug_assert!(self
+            .new_pots
+            .is_consistent(entity.initial_pots.max_supply()));
+
+        // save undo info (snapshot whole EpochValues so rotation + any carried
+        // migrated pparams are both covered)
+        self.prev_number = entity.number;
+        self.prev_initial_pots = Some(entity.initial_pots.clone());
+        self.prev_rolling = Some(entity.rolling.clone());
+        self.prev_pparams = Some(entity.pparams.clone());
+        self.prev_end = entity.end.clone();
+        self.prev_ewrap_progress = entity.ewrap_progress.clone();
+        self.prev_estart_progress = entity.estart_progress.clone();
+        self.prev_rupd_progress = entity.rupd_progress.clone();
+        self.prev_active_stake = entity.active_stake;
+        self.prev_estart_tally = entity.estart_tally.clone();
+        self.prev_ewrap_finalized = entity.ewrap_finalized;
+
+        entity.number = self.new_epoch;
+        entity.initial_pots = self.new_pots.clone();
+        entity.rolling.default_transition(self.new_epoch);
+        entity.pparams.default_transition(self.new_epoch);
+
+        if let Some(migrated) = &self.migrated_pparams {
+            entity.pparams.replace(migrated.clone(), self.new_epoch);
         }
 
         // Open the EndStats slot for the new epoch with zeroed defaults.
@@ -1714,7 +1839,7 @@ mod tests {
 
         let mut wrap = EpochWrapUpV3::new(EndStats::default());
         wrap.apply(&mut entity);
-        let mut transition = EpochTransitionV2::new(1, Pots::default(), None, None, None);
+        let mut transition = EpochTransitionV3::new(1, Pots::default(), None, None);
         transition.apply(&mut entity);
 
         let rolling = &entity.as_ref().unwrap().rolling;
@@ -1744,6 +1869,175 @@ mod tests {
         transition.undo(&mut entity);
         wrap.undo(&mut entity);
         assert_eq!(entity, completed_epoch);
+    }
+
+    /// For every supported arm of `forks::migrate_pparams_version` (0 -> 1
+    /// through 11 -> 12) and for a boundary with no protocol bump,
+    /// `EpochTransitionV3` leaves the exact same `EpochState` as
+    /// `EpochTransitionV2` does and `undo` restores the previous state.
+    #[test]
+    #[allow(deprecated)]
+    fn epoch_transition_v3_matches_v2_for_every_migration_arm_and_undoes() {
+        use dolos_core::Entity as _;
+
+        // Preview embeds a real Dijkstra genesis so 11 -> 12 runs end-to-end;
+        // set Shelley's starting major to 2 (as mainnet does) so 1 -> 2 lands
+        // at protocol 2 and the loop walks every arm 0 -> 1 .. 11 -> 12 in order.
+        let mut preview = crate::include::preview::load();
+        preview.shelley.protocol_params.protocol_version.major = 2;
+        let genesis = Arc::new(preview);
+        let mut current = crate::forks::from_byron_genesis(&genesis.byron);
+
+        for from in 0u16..crate::forks::LATEST_PROTOCOL {
+            let to = from + 1;
+            let epoch = u64::from(from);
+            let next_epoch = epoch + 1;
+
+            // Include a scheduled parameter change alongside the version bump
+            // so the test proves V3 migrates the post-rotation live parameters.
+            let scheduled = current
+                .clone()
+                .with(crate::PParamValue::ProtocolVersion((u64::from(to), 0)))
+                .with(crate::PParamValue::MinFeeA(44 + u64::from(to)));
+
+            let mut pparams = ShallowEpochValue::with_live(epoch, current.clone());
+            pparams.schedule(epoch, Some(scheduled));
+
+            let before = EpochState {
+                number: epoch,
+                initial_pots: Pots {
+                    reserves: 1_000_000,
+                    utxos: 500_000,
+                    ..Default::default()
+                },
+                rolling: ShallowEpochValue::with_live(
+                    epoch,
+                    RollingStats {
+                        blocks_minted: 10 + u32::from(from),
+                        gathered_fees: 1_000,
+                        ..Default::default()
+                    },
+                ),
+                pparams,
+                end: Some(EndStats {
+                    effective_rewards: 42,
+                    ..Default::default()
+                }),
+                ewrap_progress: Some(ShardProgress {
+                    committed: 4,
+                    total: 4,
+                }),
+                estart_progress: Some(ShardProgress {
+                    committed: 4,
+                    total: 4,
+                }),
+                rupd_progress: Some(ShardProgress {
+                    committed: 4,
+                    total: 4,
+                }),
+                active_stake: Some(777),
+                estart_tally: Some(BTreeMap::from([(
+                    PoolHash::from([from as u8; 28]),
+                    PoolTally {
+                        stake: 100,
+                        delegators: 2,
+                        live_pledge: 50,
+                    },
+                )])),
+                ewrap_finalized: true,
+                ..Default::default()
+            };
+
+            let new_pots = before.initial_pots.clone();
+            let transition = before
+                .pparams
+                .era_transition()
+                .expect("version bump produces an era transition");
+            assert_eq!(u16::from(transition.prev_version), from);
+            assert_eq!(u16::from(transition.new_version), to);
+
+            let mut v2_entity = Some(before.clone());
+            let mut v2_delta = EpochTransitionV2::new(
+                next_epoch,
+                new_pots.clone(),
+                Some(transition),
+                Some(9_999),
+                Some(genesis.clone()),
+            );
+            v2_delta.apply(&mut v2_entity);
+
+            let migrated = crate::forks::migrate_scheduled_pparams(&before.pparams, &genesis)
+                .unwrap_or_else(|e| panic!("migration {from} -> {to} failed: {e}"));
+            assert!(migrated.is_some());
+
+            let mut v3_entity = Some(before.clone());
+            let mut v3_delta = EpochTransitionV3::new(next_epoch, new_pots, migrated, Some(9_999));
+            v3_delta.apply(&mut v3_entity);
+
+            let v2_applied = v2_entity.as_ref().unwrap();
+            let v3_applied = v3_entity.as_ref().unwrap();
+            assert_eq!(
+                EpochState::encode_entity(v3_applied).1,
+                EpochState::encode_entity(v2_applied).1,
+                "transition {from} -> {to} produced different EpochState bytes"
+            );
+            assert_eq!(v3_applied, v2_applied, "transition {from} -> {to}");
+            assert_eq!(
+                v3_applied.pparams.unwrap_live().protocol_major(),
+                Some(to),
+                "transition {from} -> {to} major version"
+            );
+
+            current = v3_applied.pparams.unwrap_live().clone();
+
+            v3_delta.undo(&mut v3_entity);
+            let undone = v3_entity.as_ref().unwrap();
+            assert_eq!(
+                EpochState::encode_entity(undone).1,
+                EpochState::encode_entity(&before).1,
+                "undo of {from} -> {to} must restore previous EpochState bytes"
+            );
+            assert_eq!(undone, &before, "undo of {from} -> {to}");
+        }
+
+        // Also check a boundary with no protocol transition (`migrated_pparams =
+        // None`).
+        let before = EpochState {
+            number: 12,
+            initial_pots: Pots {
+                reserves: 1_000_000,
+                utxos: 500_000,
+                ..Default::default()
+            },
+            rolling: ShallowEpochValue::with_live(12, RollingStats::default()),
+            pparams: ShallowEpochValue::with_live(12, current),
+            ewrap_finalized: true,
+            ..Default::default()
+        };
+        assert!(
+            crate::forks::migrate_scheduled_pparams(&before.pparams, &genesis)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut v2_entity = Some(before.clone());
+        let mut v2_delta =
+            EpochTransitionV2::new(13, before.initial_pots.clone(), None, Some(100), None);
+        v2_delta.apply(&mut v2_entity);
+
+        let mut v3_entity = Some(before.clone());
+        let mut v3_delta = EpochTransitionV3::new(13, before.initial_pots.clone(), None, Some(100));
+        v3_delta.apply(&mut v3_entity);
+
+        assert_eq!(
+            EpochState::encode_entity(v3_entity.as_ref().unwrap()).1,
+            EpochState::encode_entity(v2_entity.as_ref().unwrap()).1,
+        );
+        v3_delta.undo(&mut v3_entity);
+        assert_eq!(
+            EpochState::encode_entity(v3_entity.as_ref().unwrap()).1,
+            EpochState::encode_entity(&before).1,
+        );
     }
 }
 
@@ -1814,6 +2108,14 @@ pub(super) mod prop_tests {
                     },
                 ),
             ),
+            replay_case((any_epoch_state(), any_epoch_transition_v3()).prop_map(
+                |(entity, mut delta)| {
+                    delta.new_pots = entity.initial_pots.clone();
+                    delta.new_epoch =
+                        entity.rolling.epoch().expect("generated at epoch position") + 1;
+                    (Some(entity), delta)
+                },
+            )),
             replay_case((any_epoch_state().prop_map(Some), any_set_epoch_incentives())),
             replay_case((
                 any_epoch_state_for_accumulate().prop_map(Some),
@@ -2055,6 +2357,24 @@ pub(super) mod prop_tests {
     }
 
     prop_compose! {
+        fn any_epoch_transition_v3()(
+            new_epoch in root::any_epoch(),
+            migrated_pparams in prop::option::of(any_pparams_set()),
+            active_stake in prop::option::of(root::any_lovelace()),
+        ) -> EpochTransitionV3 {
+            // new_pots is filled in by the test harness from the entity's initial_pots
+            // so that `new_pots.max_supply() == entity.initial_pots.max_supply()` holds
+            // (which `apply`'s debug_assert requires).
+            EpochTransitionV3::new(
+                new_epoch,
+                crate::pots::Pots::default(),
+                migrated_pparams,
+                active_stake,
+            )
+        }
+    }
+
+    prop_compose! {
         fn any_set_epoch_incentives()(
             incentives in any_epoch_incentives(),
         ) -> SetEpochIncentives {
@@ -2142,6 +2462,18 @@ pub(super) mod prop_tests {
         fn epoch_transition_v2_roundtrip(
             entity in any_epoch_state(),
             mut delta in any_epoch_transition_v2(),
+        ) {
+            // align new_pots with the entity's initial_pots so apply's max_supply
+            // consistency debug_assert holds.
+            delta.new_pots = entity.initial_pots.clone();
+            delta.new_epoch = entity.rolling.epoch().expect("generated at epoch position") + 1;
+            assert_delta_roundtrip(Some(entity), delta);
+        }
+
+        #[test]
+        fn epoch_transition_v3_roundtrip(
+            entity in any_epoch_state(),
+            mut delta in any_epoch_transition_v3(),
         ) {
             // align new_pots with the entity's initial_pots so apply's max_supply
             // consistency debug_assert holds.
@@ -2259,7 +2591,7 @@ pub(super) mod prop_tests {
         let mut entity = Some(epoch);
         let new_pots = entity.as_ref().unwrap().initial_pots.clone();
 
-        EpochTransitionV2::new(1, new_pots, None, Some(42), None).apply(&mut entity);
+        EpochTransitionV3::new(1, new_pots, None, Some(42)).apply(&mut entity);
 
         let epoch = entity.unwrap();
         assert_eq!(epoch.active_stake, Some(42));
@@ -2284,7 +2616,7 @@ pub(super) mod prop_tests {
         assert!(finalized(&entity));
 
         let new_pots = entity.as_ref().unwrap().initial_pots.clone();
-        let mut transition = EpochTransitionV2::new(1, new_pots, None, None, None);
+        let mut transition = EpochTransitionV3::new(1, new_pots, None, None);
         transition.apply(&mut entity);
         assert!(!finalized(&entity));
 

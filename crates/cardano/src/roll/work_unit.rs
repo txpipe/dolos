@@ -78,6 +78,7 @@ where
         // this is what populates each delta's `prev_*` undo state in time for
         // `commit_wal` to capture it on the wire.
         self.batch.load_entities(domain)?;
+        self.batch.validate_entities()?;
 
         debug!("roll batch loaded and deltas computed");
         Ok(())

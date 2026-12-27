@@ -435,10 +435,10 @@ mod schema_tests {
 // variants by positional index (no name tags). The index of every variant
 // a released binary has written is frozen (0..=63 as of v1.7.0-alpha.0)
 // so existing WAL rows decode correctly. New variants must be appended to
-// the end. The `EpochTransition` and
-// `EpochWrapUp` variants point at the *legacy* (deprecated) struct
-// shapes for the same reason; `EpochTransitionV2` / `EpochWrapUpV2` are
-// the live shapes used by all new commit paths. A removed delta keeps its
+// the end. Legacy variants (`EpochTransition`, `EpochTransitionV2`,
+// `EpochWrapUp`, `EpochWrapUpV2`, `PoolDelegatorRetire`) stay in place so
+// older WAL rows decode; `EpochTransitionV3`, `EpochWrapUpV3`, and
+// `PoolDelegatorRetireV2` are the live shapes. A removed delta keeps its
 // index as a `Retired…` variant over [`RetiredDelta`].
 #[allow(deprecated)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -527,6 +527,8 @@ pub enum CardanoDelta {
     CommitteeDissolve(Box<CommitteeDissolve>),
     CommitteeReseat(Box<CommitteeReseat>),
     PoolCalidusUpdate(Box<PoolCalidusUpdate>),
+    EpochTransitionV3(Box<EpochTransitionV3>),
+    PoolDelegatorRetireV2(Box<PoolDelegatorRetireV2>),
 }
 
 /// The payload of a retired delta variant, which holds the variant's index so
@@ -603,11 +605,12 @@ delta_from!(PoolDepositRefund);
 mod legacy_delta_from {
     use super::*;
     delta_from!(EpochTransition);
+    delta_from!(EpochTransitionV2);
     delta_from!(EpochWrapUp);
     delta_from!(EpochWrapUpV2);
+    delta_from!(PoolDelegatorRetire);
 }
 delta_from!(DRepDelegatorDrop);
-delta_from!(PoolDelegatorRetire);
 delta_from!(PoolWrapUp);
 delta_from!(ProposalDepositRefund);
 delta_from!(TreasuryWithdrawal);
@@ -621,7 +624,6 @@ delta_from!(DequeueReward);
 delta_from!(EWrapProgress);
 delta_from!(EStartProgress);
 delta_from!(RupdProgress);
-delta_from!(EpochTransitionV2);
 delta_from!(EpochWrapUpV3);
 delta_from!(NewProposalV2);
 delta_from!(VoteCast);
@@ -653,6 +655,8 @@ delta_from!(StageAssetMint);
 delta_from!(CommitteeDissolve);
 delta_from!(CommitteeReseat);
 delta_from!(PoolCalidusUpdate);
+delta_from!(EpochTransitionV3);
+delta_from!(PoolDelegatorRetireV2);
 
 #[allow(deprecated)]
 impl dolos_core::EntityDelta for CardanoDelta {
@@ -734,6 +738,8 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeDissolve(x) => x.key(),
             Self::CommitteeReseat(x) => x.key(),
             Self::PoolCalidusUpdate(x) => x.key(),
+            Self::EpochTransitionV3(x) => x.key(),
+            Self::PoolDelegatorRetireV2(x) => x.key(),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -818,6 +824,8 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeDissolve(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::CommitteeReseat(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::PoolCalidusUpdate(x) => Self::downcast_apply(x.as_mut(), entity),
+            Self::EpochTransitionV3(x) => Self::downcast_apply(x.as_mut(), entity),
+            Self::PoolDelegatorRetireV2(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -902,6 +910,8 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeDissolve(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::CommitteeReseat(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::PoolCalidusUpdate(x) => Self::downcast_undo(x.as_ref(), entity),
+            Self::EpochTransitionV3(x) => Self::downcast_undo(x.as_ref(), entity),
+            Self::PoolDelegatorRetireV2(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -988,7 +998,7 @@ mod wal_tests {
             ),
             (
                 70,
-                StageAccountStats::new((7, account), AccountStats { tx_count: 1 }).into(),
+                StageAccountStats::new((7, account.clone()), AccountStats { tx_count: 1 }).into(),
             ),
             (71, MetadataLabelTxInc::new(674, 1).into()),
             (72, CardanoDelta::RetiredScriptFirstSeen(RetiredDelta)),
@@ -1041,6 +1051,20 @@ mod wal_tests {
                     },
                 )
                 .into(),
+            ),
+            (
+                79,
+                EpochTransitionV3::new(
+                    8,
+                    crate::pots::Pots::default(),
+                    Some(PParamsSet::default()),
+                    Some(42),
+                )
+                .into(),
+            ),
+            (
+                80,
+                PoolDelegatorRetireV2::new(account, [0xbb; 28].into(), 7).into(),
             ),
         ];
 

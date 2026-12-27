@@ -16,6 +16,7 @@ use pallas::{
     },
 };
 
+#[allow(deprecated)]
 use dolos_cardano::{
     estart::{EstartWorkUnit, WorkContext},
     ewrap::EwrapWorkUnit,
@@ -868,34 +869,37 @@ fn undo_of_protocol_11_to_12_boundary_restores_previous_parameters() {
         new_version: EraKey::from(12),
     });
 
-    // Current EpochTransitionV2
-    let mut entity = Some(before.clone());
-    let mut delta = EpochTransitionV2::new(
-        1,
-        before.initial_pots.clone(),
-        transition.clone(),
-        None,
-        Some(genesis.clone()),
-    );
-    delta.apply(&mut entity);
-
-    let applied = entity.as_ref().unwrap();
-    assert_eq!(applied.number, 1);
-    assert_matches_preview_dijkstra_json(applied.pparams.unwrap_live(), &raw_json);
-
-    delta.undo(&mut entity);
-    let undone = entity.as_ref().unwrap();
-    assert_eq!(
-        EpochState::encode_entity(undone).1,
-        EpochState::encode_entity(&before).1
-    );
-    assert_eq!(undone.pparams.unwrap_live().protocol_major(), Some(11));
-    for kind in DIJKSTRA_KINDS {
-        assert_eq!(
-            undone.pparams.unwrap_live().get(kind),
+    // Legacy EpochTransitionV2 kept for WAL replay
+    #[allow(deprecated)]
+    {
+        let mut entity = Some(before.clone());
+        let mut delta = EpochTransitionV2::new(
+            1,
+            before.initial_pots.clone(),
+            transition.clone(),
             None,
-            "{kind:?} removed by undo"
+            Some(genesis.clone()),
         );
+        delta.apply(&mut entity);
+
+        let applied = entity.as_ref().unwrap();
+        assert_eq!(applied.number, 1);
+        assert_matches_preview_dijkstra_json(applied.pparams.unwrap_live(), &raw_json);
+
+        delta.undo(&mut entity);
+        let undone = entity.as_ref().unwrap();
+        assert_eq!(
+            EpochState::encode_entity(undone).1,
+            EpochState::encode_entity(&before).1
+        );
+        assert_eq!(undone.pparams.unwrap_live().protocol_major(), Some(11));
+        for kind in DIJKSTRA_KINDS {
+            assert_eq!(
+                undone.pparams.unwrap_live().get(kind),
+                None,
+                "{kind:?} removed by undo"
+            );
+        }
     }
 
     // Legacy EpochTransition kept for WAL replay

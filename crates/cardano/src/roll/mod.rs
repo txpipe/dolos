@@ -771,6 +771,9 @@ pub(crate) fn compute_delta<D: Domain>(
     );
 
     let ledger = crate::load_epoch::<D>(state)?;
+    if ledger.rolling.next().is_some() {
+        return Err(dolos_core::BrokenInvariant::InvalidEpochState.into());
+    }
     let active_params = ledger.pparams.unwrap_live().clone();
 
     // Governance dormancy context for the DRep visitor: the dormant-epoch

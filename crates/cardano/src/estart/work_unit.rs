@@ -131,13 +131,7 @@ where
         // Validate any protocol transition before any shard rotates accounts or
         // writes progress, so an unsupported bump or missing genesis leaves the
         // store completely untouched.
-        if let Some(transition) = epoch.pparams.era_transition() {
-            crate::forks::validate_pparams_transition(
-                transition.prev_version.into(),
-                transition.new_version.into(),
-                &self.genesis,
-            )?;
-        }
+        crate::forks::migrate_scheduled_pparams(&epoch.pparams, &self.genesis)?;
 
         let progress = epoch.estart_progress.as_ref();
         self.total_shards = progress.map(|p| p.total).unwrap_or(ACCOUNT_SHARDS);

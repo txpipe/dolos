@@ -59,8 +59,9 @@ pub(super) struct EraTransitionData {
 impl super::WorkContext {
     /// Collect era transition data from state (reads only).
     ///
-    /// Validates that the transition is supported and has any required genesis
-    /// before reading or building anything else. Returns None if no era
+    /// Protocol-transition support and required genesis are checked by
+    /// `EstartWorkUnit::initialize` and `estart::reset::emit_epoch_transition`
+    /// via `forks::migrate_scheduled_pparams`. Returns None if no era
     /// transition is needed.
     pub(super) fn collect_era_transition(
         &self,
@@ -71,12 +72,6 @@ impl super::WorkContext {
         };
 
         tracing::info!(from=%transition.prev_version, to=%transition.new_version, "era transition detected");
-
-        forks::validate_pparams_transition(
-            transition.prev_version.into(),
-            transition.new_version.into(),
-            &self.genesis,
-        )?;
 
         let previous = state.read_entity_typed::<EraState>(&transition.prev_version)?;
 
@@ -265,8 +260,8 @@ impl super::WorkContext {
             .into());
         }
 
-        // Reuse the era transition validated during `compute_global_deltas`, or
-        // collect and validate it now if `commit_finalize` is called directly.
+        // Reuse the era transition collected during `compute_global_deltas`, or
+        // collect it now if `commit_finalize` is called directly.
         let era_transition = match self.era_transition.take() {
             Some(transition) => Some(transition),
             None => self.collect_era_transition(state)?,

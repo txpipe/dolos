@@ -16,9 +16,9 @@ use crate::{
 };
 use dolos_core::{
     save_entity_at, ArchiveIndexDelta, ArchiveStore, ArchiveWriter as _, Block as _, BlockSlot,
-    ChainError, ChainPoint, Domain, DomainError, EntityDelta, EntityMap, LogValue, NsKey, RawBlock,
-    RawUtxoMap, StateError, StateStore, StateWriter as _, TxoRef, UtxoIndexDelta, UtxoSetDelta,
-    WalStore as _,
+    BrokenInvariant, ChainError, ChainPoint, Domain, DomainError, EntityDelta, EntityMap,
+    InvariantViolation, LogValue, NsKey, RawBlock, RawUtxoMap, StateError, StateStore,
+    StateWriter as _, TxoRef, UtxoIndexDelta, UtxoSetDelta, WalStore as _,
 };
 
 /// Container for entity deltas computed during block processing.
@@ -322,6 +322,77 @@ impl WorkBatch {
         Ok(())
     }
 
+    /// Check entity preconditions for every queued roll delta before `apply`
+    /// runs, returning a typed error instead of panicking inside `apply`.
+    ///
+    /// Must be called after [`sort_by_slot`](Self::sort_by_slot) and
+    /// [`load_entities`](Self::load_entities).
+    pub fn validate_entities(&self) -> Result<(), ChainError> {
+        debug_assert!(
+            self.is_sorted,
+            "validate_entities must run after sort_by_slot"
+        );
+
+        for (key, loaded) in &self.entities {
+            let mut exists = loaded.is_some();
+
+            for block in &self.blocks {
+                let Some(deltas) = block.deltas.entities.get(key) else {
+                    continue;
+                };
+
+                for delta in deltas {
+                    match delta {
+                        CardanoDelta::ControlledAmountInc(_)
+                        | CardanoDelta::StakeRegistration(_)
+                        | CardanoDelta::DRepRegistration(_) => {
+                            exists = true;
+                        }
+                        CardanoDelta::ControlledAmountDec(_)
+                        | CardanoDelta::StakeDelegation(_)
+                        | CardanoDelta::VoteDelegation(_)
+                        | CardanoDelta::StakeDeregistration(_)
+                        | CardanoDelta::WithdrawalInc(_)
+                        | CardanoDelta::DRepUnRegistration(_)
+                        | CardanoDelta::CommitteeAuth(_)
+                        | CardanoDelta::CommitteeResign(_)
+                        | CardanoDelta::GovDormancyReset(_) => {
+                            if !exists {
+                                return Err(StateError::InvariantViolation(
+                                    InvariantViolation::EntityNotFound(key.clone()),
+                                )
+                                .into());
+                            }
+                        }
+                        CardanoDelta::MintedBlocksInc(d) => {
+                            if let Some(CardanoEntity::PoolState(pool)) = loaded {
+                                if !pool.snapshot.is_at_epoch(d.epoch) {
+                                    return Err(ChainError::PoolSnapshotLagging {
+                                        pool: hex::encode(d.operator),
+                                        pool_epoch: pool.snapshot.epoch(),
+                                        current_epoch: d.epoch,
+                                    });
+                                }
+                            }
+                        }
+                        CardanoDelta::EpochStatsUpdate(_) => match loaded {
+                            Some(CardanoEntity::EpochState(epoch)) => {
+                                if epoch.rolling.next().is_some() {
+                                    return Err(BrokenInvariant::InvalidEpochState.into());
+                                }
+                            }
+                            None => return Err(ChainError::NoActiveEpoch),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn apply_entities(&mut self) -> Result<(), StateError> {
         for block in self.blocks.iter_mut() {
             for (key, entity) in self.entities.iter_mut() {
@@ -433,5 +504,174 @@ impl WorkBatch {
 
         self.utxo_index_delta = Some(utxo);
         self.archive_index_deltas = Some(archive);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dolos_testing::blocks::make_conway_block;
+    use pallas::ledger::primitives::{
+        conway::{DRep, RationalNumber},
+        StakeCredential,
+    };
+
+    use super::*;
+    use crate::{
+        ControlledAmountDec, ControlledAmountInc, DRepExpiry, DRepRegistration, DRepUnRegistration,
+        EpochState, EpochStatsUpdate, EpochValue, MintedBlocksInc, PoolHash, PoolParams,
+        PoolSnapshot, PoolState, RollingStats, ShallowEpochValue, StakeDelegation,
+        StakeDeregistration, StakeRegistration, VoteDelegation, WithdrawalInc,
+    };
+
+    fn empty_batch_with_deltas(slot: u64, deltas: Vec<CardanoDelta>) -> WorkBatch {
+        let (_, raw) = make_conway_block(slot);
+        let mut block = WorkBlock::new(OwnedMultiEraBlock::decode(raw).unwrap());
+        for delta in deltas {
+            block.deltas.add_for_entity(delta);
+        }
+        WorkBatch::for_single_block(block)
+    }
+
+    #[test]
+    fn validate_entities_rejects_missing_account_and_drep_and_allows_intra_batch_creation() {
+        let cred = StakeCredential::AddrKeyhash([0x11; 28].into());
+        let drep = DRep::Key([0x22; 28].into());
+        let pool: PoolHash = [0x33; 28].into();
+
+        let missing_cases: Vec<CardanoDelta> = vec![
+            ControlledAmountDec::new(cred.clone(), false, 100).into(),
+            StakeDelegation::new(cred.clone(), pool, 1).into(),
+            VoteDelegation::new(cred.clone(), drep.clone(), 10, 0, 1).into(),
+            StakeDeregistration::new(cred.clone(), 10, 1).into(),
+            WithdrawalInc::new(cred.clone(), 50).into(),
+            DRepUnRegistration::new(drep.clone(), 10, 0).into(),
+        ];
+
+        for delta in missing_cases {
+            let key = delta.key();
+            let mut batch = empty_batch_with_deltas(10, vec![delta]);
+            batch.entities.insert(key.clone(), None);
+
+            let err = batch.validate_entities().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ChainError::StateError(StateError::InvariantViolation(
+                        InvariantViolation::EntityNotFound(ref k)
+                    )) if k == &key
+                ),
+                "expected EntityNotFound({key}), got {err:?}"
+            );
+        }
+
+        // Intra-batch registration before delegation/unregistration succeeds.
+        let mut batch = empty_batch_with_deltas(
+            10,
+            vec![
+                StakeRegistration::new(cred.clone(), 10, 1, 2_000_000).into(),
+                StakeDelegation::new(cred.clone(), pool, 1).into(),
+                ControlledAmountInc::new(cred.clone(), false, 100, 1).into(),
+                ControlledAmountDec::new(cred.clone(), false, 50).into(),
+                DRepRegistration::new(drep.clone(), 10, 0, 500_000_000, DRepExpiry::new(20, 1))
+                    .into(),
+                DRepUnRegistration::new(drep.clone(), 10, 1).into(),
+            ],
+        );
+        for key in batch.compile_all_entity_keys().cloned().collect::<Vec<_>>() {
+            batch.entities.insert(key, None);
+        }
+        batch.validate_entities().unwrap();
+    }
+
+    #[test]
+    fn validate_entities_rejects_lagging_pool_and_mid_boundary_epoch_state() {
+        let operator: PoolHash = [0x44; 28].into();
+        let mint = CardanoDelta::from(MintedBlocksInc {
+            operator,
+            count: 1,
+            epoch: 3,
+        });
+        let key = mint.key();
+        let mut batch = empty_batch_with_deltas(30, vec![mint]);
+        batch.entities.insert(
+            key,
+            Some(
+                PoolState {
+                    operator,
+                    snapshot: EpochValue::with_live(
+                        2,
+                        PoolSnapshot {
+                            is_retired: false,
+                            is_new: false,
+                            blocks_minted: 0,
+                            params: PoolParams {
+                                vrf_keyhash: [0u8; 32].into(),
+                                pledge: 0,
+                                cost: 0,
+                                margin: RationalNumber {
+                                    numerator: 0,
+                                    denominator: 1,
+                                },
+                                reward_account: vec![],
+                                pool_owners: vec![],
+                                relays: vec![],
+                                pool_metadata: None,
+                            },
+                            stake: None,
+                            delegators: None,
+                            live_pledge: None,
+                        },
+                    ),
+                    retiring_epoch: None,
+                    deposit: 0,
+                    calidus: None,
+                }
+                .into(),
+            ),
+        );
+        let err = batch.validate_entities().unwrap_err();
+        assert!(matches!(
+            err,
+            ChainError::PoolSnapshotLagging {
+                pool_epoch: Some(2),
+                current_epoch: 3,
+                ..
+            }
+        ));
+
+        let mut rolling = ShallowEpochValue::with_live(3, RollingStats::default());
+        rolling.schedule(3, Some(RollingStats::default()));
+        let stats = CardanoDelta::from(EpochStatsUpdate {
+            epoch: 3,
+            ..Default::default()
+        });
+        let key = stats.key();
+        let mut batch = empty_batch_with_deltas(30, vec![stats]);
+        batch.entities.insert(
+            key,
+            Some(
+                EpochState {
+                    number: 3,
+                    rolling,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        );
+        let err = batch.validate_entities().unwrap_err();
+        assert!(matches!(
+            err,
+            ChainError::BrokenInvariant(BrokenInvariant::InvalidEpochState)
+        ));
+
+        let stats = CardanoDelta::from(EpochStatsUpdate {
+            epoch: 3,
+            ..Default::default()
+        });
+        let key = stats.key();
+        let mut batch = empty_batch_with_deltas(30, vec![stats]);
+        batch.entities.insert(key, None);
+        let err = batch.validate_entities().unwrap_err();
+        assert!(matches!(err, ChainError::NoActiveEpoch));
     }
 }
