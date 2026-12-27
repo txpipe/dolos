@@ -164,9 +164,9 @@ pub fn sum_block_txs(
     mut consumed: impl Consumed,
     matches: impl Fn(&Address) -> bool,
 ) -> Result<(), ChainError> {
-    for tx in block.txs() {
-        let mut matched = false;
+    let mut matched = false;
 
+    for (_, tx) in pallas_extras::block_ledger_txs(block) {
         for (address, stats) in tx_stats(&tx, &mut consumed)? {
             if matches(&address) {
                 totals.add(&AddressStats {
@@ -177,8 +177,9 @@ pub fn sum_block_txs(
             }
         }
 
-        if matched {
+        if !pallas_extras::is_sub_tx(&tx) && matched {
             totals.tx_count += 1;
+            matched = false;
         }
     }
 

@@ -40,22 +40,30 @@ pub enum DRepCert {
 /// chain order.
 pub fn pool_certs_in(block: &MultiEraBlock, operator: &PoolHash) -> Vec<(CertPosition, PoolCert)> {
     let mut out = Vec::new();
+    let mut last_tx_index = None;
+    let mut cert_index = 0;
 
-    for (tx_index, tx) in block.txs().iter().enumerate() {
+    for (tx_index, tx) in pallas_extras::block_ledger_txs(block) {
+        if last_tx_index != Some(tx_index) {
+            last_tx_index = Some(tx_index);
+            cert_index = 0;
+        }
+
         if !tx.is_valid() {
             continue;
         }
 
-        for (cert_index, cert) in tx.certs().iter().enumerate() {
+        for cert in tx.certs() {
             let at = (block.slot(), tx_index, cert_index);
+            cert_index += 1;
 
-            if let Some(reg) = pallas_extras::cert_as_pool_registration(cert) {
+            if let Some(reg) = pallas_extras::cert_as_pool_registration(&cert) {
                 if reg.operator == *operator {
                     out.push((at, PoolCert::Registration));
                 }
             }
 
-            if let Some(retire) = pallas_extras::cert_as_pool_retirement(cert) {
+            if let Some(retire) = pallas_extras::cert_as_pool_retirement(&cert) {
                 if retire.operator == *operator {
                     out.push((at, PoolCert::Retirement(retire.epoch)));
                 }
@@ -70,19 +78,29 @@ pub fn pool_certs_in(block: &MultiEraBlock, operator: &PoolHash) -> Vec<(CertPos
 /// `drep` in the valid transactions of `block`, in chain order.
 pub fn drep_certs_in(block: &MultiEraBlock, drep: &DRep) -> Vec<(CertPosition, DRepCert)> {
     let mut out = Vec::new();
+    let mut last_tx_index = None;
+    let mut cert_index = 0;
 
-    for (tx_index, tx) in block.txs().iter().enumerate() {
+    for (tx_index, tx) in pallas_extras::block_ledger_txs(block) {
+        if last_tx_index != Some(tx_index) {
+            last_tx_index = Some(tx_index);
+            cert_index = 0;
+        }
+
         if !tx.is_valid() {
             continue;
         }
 
-        for (cert_index, cert) in tx.certs().iter().enumerate() {
-            let Some((subject, kind)) = drep_cert_of(cert) else {
+        for cert in tx.certs() {
+            let at = (block.slot(), tx_index, cert_index);
+            cert_index += 1;
+
+            let Some((subject, kind)) = drep_cert_of(&cert) else {
                 continue;
             };
 
             if subject == *drep {
-                out.push(((block.slot(), tx_index, cert_index), kind));
+                out.push((at, kind));
             }
         }
     }
