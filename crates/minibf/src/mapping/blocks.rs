@@ -10,7 +10,6 @@ use dolos_cardano::ChainSummary;
 use dolos_core::Genesis;
 use itertools::Itertools as _;
 use pallas::{
-    codec::minicbor,
     crypto::hash::{Hash, Hasher},
     ledger::traverse::{Era, MultiEraBlock, MultiEraHeader, MultiEraTx},
 };
@@ -216,6 +215,20 @@ impl<'a> BlockModelBuilder<'a> {
                         .to_string(),
                 ),
             ),
+            MultiEraHeader::Dijkstra(x) => (
+                Some(hex::encode(
+                    x.header_body
+                        .operational_cert
+                        .operational_cert_hot_vkey
+                        .as_slice(),
+                )),
+                Some(
+                    x.header_body
+                        .operational_cert
+                        .operational_cert_sequence_number
+                        .to_string(),
+                ),
+            ),
             _ => (None, None),
         }
     }
@@ -406,10 +419,6 @@ pub fn touched_addresses_model(
 /// Parses the header of a stored block without decoding the transactions.
 /// Returns `None` for Byron blocks (no issuer).
 pub fn decode_block_header(body: &[u8]) -> Result<Option<MultiEraHeader<'_>>, StatusCode> {
-    use std::borrow::Cow;
-
-    use pallas::codec::utils::KeepRaw;
-    use pallas::ledger::primitives::{alonzo, babbage};
     use pallas::ledger::traverse::{probe, Era};
 
     let era = match probe::block_era(body) {
@@ -424,32 +433,16 @@ pub fn decode_block_header(body: &[u8]) -> Result<Option<MultiEraHeader<'_>>, St
         return Ok(None);
     }
 
-    // `[era_tag, [header, tx_bodies, ...]]`: the header is the first item of
-    // the inner array.
-    let mut d = minicbor::Decoder::new(body);
-    let header = (|| -> Result<_, minicbor::decode::Error> {
-        d.array()?;
-        d.u8()?;
-        d.array()?;
-
-        match era {
-            Era::Shelley | Era::Allegra | Era::Mary | Era::Alonzo => {
-                let header: KeepRaw<alonzo::Header> = d.decode()?;
-                Ok(MultiEraHeader::ShelleyCompatible(Cow::Owned(header)))
-            }
-            _ => {
-                let header: KeepRaw<babbage::Header> = d.decode()?;
-                Ok(MultiEraHeader::BabbageCompatible(Cow::Owned(header)))
-            }
-        }
-    })()
-    .map_err(log_and_500("failed to decode block header"))?;
+    let header = MultiEraHeader::decode_from_block(body)
+        .map_err(log_and_500("failed to decode block header"))?;
 
     Ok(Some(header))
 }
 
 #[cfg(test)]
 mod tests {
+    use pallas::codec::minicbor;
+
     use super::*;
 
     #[test]
@@ -530,6 +523,52 @@ mod tests {
         // `[0, []]` = epoch boundary block, `[1, []]` = byron main block.
         assert!(decode_block_header(&[0x82, 0x00, 0x80]).unwrap().is_none());
         assert!(decode_block_header(&[0x82, 0x01, 0x80]).unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_block_header_reads_dijkstra_fixture() {
+        let raw =
+            hex::decode(include_str!("../../../cardano/test_data/dijkstra6.block").trim()).unwrap();
+
+        let header = decode_block_header(&raw).unwrap().expect("dijkstra header");
+        let block = MultiEraBlock::decode(&raw).unwrap();
+
+        assert!(matches!(header, MultiEraHeader::Dijkstra(_)));
+        assert_eq!(header.hash(), block.hash());
+        assert_eq!(header.issuer_vkey(), block.header().issuer_vkey());
+    }
+
+    #[test]
+    fn block_model_reports_dijkstra_operational_cert() {
+        let raw =
+            hex::decode(include_str!("../../../cardano/test_data/dijkstra6.block").trim()).unwrap();
+        let block = MultiEraBlock::decode(&raw).unwrap();
+        let header = block
+            .header()
+            .as_dijkstra()
+            .expect("dijkstra header")
+            .clone();
+        let expected_hot_vkey = hex::encode(
+            header
+                .header_body
+                .operational_cert
+                .operational_cert_hot_vkey
+                .as_slice(),
+        );
+        let expected_seq = header
+            .header_body
+            .operational_cert
+            .operational_cert_sequence_number
+            .to_string();
+
+        let model: BlockContent = BlockModelBuilder::new(&raw).unwrap().into_model().unwrap();
+
+        assert_eq!(model.tx_count, 4);
+        assert_eq!(model.op_cert.as_deref(), Some(expected_hot_vkey.as_str()));
+        assert_eq!(
+            model.op_cert_counter.as_deref(),
+            Some(expected_seq.as_str())
+        );
     }
 
     #[test]

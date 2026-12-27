@@ -1339,4 +1339,61 @@ mod tests {
         };
         assert_eq!(output.datum, None);
     }
+
+    #[tokio::test]
+    async fn read_tx_serves_dijkstra_parent_and_rejects_sub_tx() {
+        use dolos_core::indexes::ArchiveIndexDelta;
+        use dolos_core::{ArchiveWriter as _, StateWriter as _};
+        use dolos_testing::blocks::make_dijkstra_block_with_raw_txs;
+
+        let raw_tx = hex::decode(
+            include_str!("../../../../crates/cardano/test_data/dijkstra-subtx.tx").trim(),
+        )
+        .unwrap();
+        let (point, raw_block) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx]);
+        let block = MultiEraBlock::decode(&raw_block).unwrap();
+        let parent_hash = block.txs()[0].hash();
+        let sub_hash = block.txs()[0].sub_transactions()[0].hash();
+
+        let domain = ToyDomain::new(None, None);
+        let archive = domain.archive().start_writer().unwrap();
+        archive.apply(&point, &raw_block).unwrap();
+        archive
+            .apply_index(&[ArchiveIndexDelta {
+                slot: block.slot(),
+                block_hash: block.hash().to_vec(),
+                block_number: Some(block.number()),
+                tx_hashes: vec![parent_hash.to_vec(), sub_hash.to_vec()],
+                tags: vec![],
+            }])
+            .unwrap();
+        archive.commit().unwrap();
+
+        let state = domain.state().start_writer().unwrap();
+        state.set_cursor(point).unwrap();
+        state.commit().unwrap();
+
+        let service = QueryServiceImpl::new(domain);
+        let ok = QueryService::read_tx(
+            &service,
+            Request::new(u5c::query::ReadTxRequest {
+                hash: parent_hash.to_vec().into(),
+                field_mask: None,
+            }),
+        )
+        .await
+        .expect("top-level dijkstra tx");
+        assert!(ok.into_inner().tx.is_some());
+
+        let err = QueryService::read_tx(
+            &service,
+            Request::new(u5c::query::ReadTxRequest {
+                hash: sub_hash.to_vec().into(),
+                field_mask: None,
+            }),
+        )
+        .await
+        .expect_err("sub-tx must be not found");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
 }

@@ -83,6 +83,33 @@ impl WalkedOutputs {
                 .or_insert(at);
         };
 
+        // In Dijkstra, sub-transactions run before their parent. Track their
+        // produced and consumed outputs without noting them on the parent so
+        // child hashes stay hidden while later top-level spenders resolve.
+        for sub in tx.sub_transactions() {
+            let sub_hash = sub.hash();
+            let mut sub_produced = vec![];
+            for (index, output) in sub.produces() {
+                let candidate = output
+                    .address()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+                if address_belongs_to_account(&candidate, account) {
+                    sub_produced.push((
+                        TxoRef(sub_hash, index as _),
+                        (position, candidate.to_string()),
+                    ));
+                }
+            }
+
+            for input in sub.consumes() {
+                self.unspent.remove(&TxoRef::from(&input));
+            }
+
+            self.unspent.extend(sub_produced);
+            self.peak = self.peak.max(self.unspent.len());
+        }
+
         let hash = tx.hash();
         let mut produced = vec![];
         for (index, output) in tx.produces() {
@@ -1096,5 +1123,262 @@ mod tests {
         let stake_address = app.vectors().stake_address.as_str();
         let path = format!("/accounts/{stake_address}/transactions");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn accounts_by_stake_transactions_walk_tracks_sub_tx_outputs() {
+        use dolos_core::indexes::{ArchiveIndexDelta, Tag};
+        use dolos_testing::blocks::make_dijkstra_block_with_raw_txs;
+        use pallas::{
+            codec::{
+                minicbor,
+                utils::{MaybeIndefArray, Nullable},
+            },
+            ledger::primitives::dijkstra,
+        };
+
+        let app = TestApp::new();
+        let domain = app.facade();
+        let account = Address::from_bech32(&app.vectors().stake_address)
+            .unwrap()
+            .to_vec();
+        let stake_address = app.vectors().stake_address.as_str();
+        let owned = stake_address_accounts::base(&stake_address_accounts::primary(), 0xe1);
+        let owned_str = Address::from_bytes(&owned).unwrap().to_string();
+        let foreign = stake_address_accounts::base(&stake_address_accounts::other(), 0xe2);
+        let tip = app.tip_height().await;
+        let tip_slot = domain.get_tip_slot().unwrap();
+
+        let empty_witness = || dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: None,
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let dijkstra_out = |addr: &[u8]| -> dijkstra::TransactionOutput<'static> {
+            dijkstra::TransactionOutput::PostAlonzo(KeepRaw::from(
+                dijkstra::PostAlonzoTransactionOutput {
+                    address: addr.to_vec().into(),
+                    value: dijkstra::Value::Coin(1_000_000),
+                    datum_option: None,
+                    script_ref: None,
+                },
+            ))
+        };
+
+        let sub_with_output = |addr: &[u8], input_seed: u8| -> dijkstra::SubTransaction<'static> {
+            let body = dijkstra::SubTransactionBody {
+                inputs: dijkstra::Set::from(vec![TransactionInput {
+                    transaction_id: [input_seed; 32].into(),
+                    index: 0,
+                }]),
+                outputs: MaybeIndefArray::Def(vec![dijkstra_out(addr)]),
+                ttl: None,
+                certificates: None,
+                withdrawals: None,
+                auxiliary_data_hash: None,
+                validity_interval_start: None,
+                mint: None,
+                script_data_hash: None,
+                guards: None,
+                network_id: None,
+                reference_inputs: None,
+                voting_procedures: None,
+                proposal_procedures: None,
+                treasury_value: None,
+                donation: None,
+                required_top_level_guards: None,
+                direct_deposits: None,
+                account_balance_intervals: None,
+            };
+            dijkstra::SubTransaction {
+                sub_transaction_body: KeepRaw::from(body),
+                transaction_witness_set: KeepRaw::from(empty_witness()),
+                auxiliary_data: Nullable::Null,
+            }
+        };
+
+        let make_block = |slot: u64,
+                          height: u64,
+                          inputs: Vec<TransactionInput>,
+                          outputs: Vec<dijkstra::TransactionOutput<'static>>,
+                          subs: Option<Vec<dijkstra::SubTransaction<'static>>>,
+                          success: bool| {
+            let body = dijkstra::TransactionBody {
+                inputs: dijkstra::Set::from(inputs),
+                outputs: MaybeIndefArray::Def(outputs),
+                fee: 200_000,
+                ttl: None,
+                certificates: None,
+                withdrawals: None,
+                auxiliary_data_hash: None,
+                validity_interval_start: None,
+                mint: None,
+                script_data_hash: None,
+                collateral: None,
+                guards: None,
+                network_id: None,
+                collateral_return: None,
+                total_collateral: None,
+                reference_inputs: None,
+                voting_procedures: None,
+                proposal_procedures: None,
+                treasury_value: None,
+                donation: None,
+                sub_transactions: subs.and_then(dijkstra::NonEmptySet::from_vec),
+                required_top_level_guards: None,
+                direct_deposits: None,
+                account_balance_intervals: None,
+                starting_account_balance_intervals: None,
+            };
+            let tx = dijkstra::BlockTransaction {
+                transaction_body: KeepRaw::from(body),
+                transaction_witness_set: KeepRaw::from(empty_witness()),
+                auxiliary_data: Nullable::Null,
+                success,
+            };
+            let raw_tx = minicbor::to_vec(&tx).unwrap();
+            make_dijkstra_block_with_raw_txs(slot, height, None, &[&raw_tx])
+        };
+
+        // Block 1: valid parent pays only to foreign address; its child pays to
+        // `account`.
+        let (point1, raw1) = make_block(
+            tip_slot + 1_000,
+            tip + 1,
+            vec![input([0x10; 32].into(), 0)],
+            vec![dijkstra_out(&foreign)],
+            Some(vec![sub_with_output(&owned, 0x11)]),
+            true,
+        );
+        let block1 = MultiEraBlock::decode(&raw1).unwrap();
+        let parent1_hash = block1.txs()[0].hash();
+        let child1_hash = block1.txs()[0].sub_transactions()[0].hash();
+
+        // Block 2: invalid parent carries a child paying to `account`.
+        let (point2, raw2) = make_block(
+            tip_slot + 2_000,
+            tip + 2,
+            vec![input([0x20; 32].into(), 0)],
+            vec![dijkstra_out(&foreign)],
+            Some(vec![sub_with_output(&owned, 0x21)]),
+            false,
+        );
+        let block2 = MultiEraBlock::decode(&raw2).unwrap();
+        let parent2_hash = block2.txs()[0].hash();
+        let child2_hash = block2.txs()[0].sub_transactions()[0].hash();
+
+        // Block 3: top-level spender consumes valid child1 output and invalid child2
+        // output; pays only to foreign address.
+        let (point3, raw3) = make_block(
+            tip_slot + 3_000,
+            tip + 3,
+            vec![input(child1_hash, 0), input(child2_hash, 0)],
+            vec![dijkstra_out(&foreign)],
+            None,
+            true,
+        );
+        let block3 = MultiEraBlock::decode(&raw3).unwrap();
+        let spender_hash = block3.txs()[0].hash();
+
+        // Block 4: top-level tx referencing only invalid child2 output must not match.
+        let (point4, raw4) = make_block(
+            tip_slot + 4_000,
+            tip + 4,
+            vec![input(child2_hash, 0)],
+            vec![dijkstra_out(&foreign)],
+            None,
+            true,
+        );
+        let block4 = MultiEraBlock::decode(&raw4).unwrap();
+        let invalid_ref_hash = block4.txs()[0].hash();
+
+        let writer = domain.archive().start_writer().unwrap();
+        for (point, raw) in [
+            (&point1, &raw1),
+            (&point2, &raw2),
+            (&point3, &raw3),
+            (&point4, &raw4),
+        ] {
+            writer.apply(point, raw).unwrap();
+        }
+        let stake_tag = Tag::new(archive_dimensions::STAKE, account.clone());
+        let deltas = vec![
+            ArchiveIndexDelta {
+                slot: block1.slot(),
+                block_hash: block1.hash().to_vec(),
+                block_number: Some(block1.number()),
+                tx_hashes: vec![parent1_hash.to_vec(), child1_hash.to_vec()],
+                tags: vec![stake_tag.clone()],
+            },
+            ArchiveIndexDelta {
+                slot: block2.slot(),
+                block_hash: block2.hash().to_vec(),
+                block_number: Some(block2.number()),
+                tx_hashes: vec![parent2_hash.to_vec(), child2_hash.to_vec()],
+                tags: vec![stake_tag.clone()],
+            },
+            ArchiveIndexDelta {
+                slot: block3.slot(),
+                block_hash: block3.hash().to_vec(),
+                block_number: Some(block3.number()),
+                tx_hashes: vec![spender_hash.to_vec()],
+                tags: vec![stake_tag.clone()],
+            },
+            ArchiveIndexDelta {
+                slot: block4.slot(),
+                block_hash: block4.hash().to_vec(),
+                block_number: Some(block4.number()),
+                tx_hashes: vec![invalid_ref_hash.to_vec()],
+                tags: vec![stake_tag],
+            },
+        ];
+        writer.apply_index(&deltas).unwrap();
+        writer.commit().unwrap();
+
+        let fetch = |query: String| {
+            let app = &app;
+            async move {
+                let path = format!("/accounts/{stake_address}/transactions?count=100&{query}");
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::OK, "{query}");
+                serde_json::from_slice::<Vec<AccountTransactionsContentInner>>(&bytes).unwrap()
+            }
+        };
+
+        let last = block4.number();
+        let walked = fetch(format!("order=asc&to={last}")).await;
+        let tagged = fetch(format!("order=asc&from=0&to={last}")).await;
+        let mut desc = fetch(format!("order=desc&to={last}")).await;
+        desc.reverse();
+
+        assert_eq!(walked, tagged);
+        assert_eq!(desc, walked);
+
+        let spender_rows: Vec<_> = walked
+            .iter()
+            .filter(|row| row.tx_hash == spender_hash.to_string())
+            .collect();
+        assert_eq!(spender_rows.len(), 1);
+        assert_eq!(spender_rows[0].address, owned_str);
+
+        for excluded in [
+            parent1_hash,
+            child1_hash,
+            parent2_hash,
+            child2_hash,
+            invalid_ref_hash,
+        ] {
+            assert!(
+                walked.iter().all(|row| row.tx_hash != excluded.to_string()),
+                "unexpected row for {excluded}"
+            );
+        }
     }
 }

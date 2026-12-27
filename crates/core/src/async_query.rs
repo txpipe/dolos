@@ -508,6 +508,8 @@ where
 
         let block = MultiEraBlock::decode(raw.as_slice())
             .map_err(|e| DomainError::ChainError(ChainError::DecodingError(e)))?;
+        // Only top-level transactions are returned here; sub-transactions are
+        // intentionally omitted so transaction endpoints answer not-found for them.
         if let Some((idx, _)) = block
             .txs()
             .iter()
@@ -538,12 +540,13 @@ where
             };
             let block = MultiEraBlock::decode(raw.as_slice())
                 .map_err(|e| DomainError::ChainError(ChainError::DecodingError(e)))?;
-            let Some((tx_index, _)) = block
-                .txs()
-                .iter()
-                .enumerate()
-                .find(|(_, tx)| tx.hash().as_slice() == tx_hash.as_slice())
-            else {
+            let Some((tx_index, _)) = block.txs().iter().enumerate().find(|(_, tx)| {
+                tx.hash().as_slice() == tx_hash.as_slice()
+                    || tx
+                        .sub_transactions()
+                        .iter()
+                        .any(|sub| sub.hash().as_slice() == tx_hash.as_slice())
+            }) else {
                 return Ok(None);
             };
             Ok(Some(BlockRefMeta {
@@ -617,9 +620,15 @@ where
 
                             for (tx_hash, tx_index) in &txs {
                                 let index = usize::from(*tx_index);
-                                let carried = block_txs.get(index).map(MultiEraTx::hash);
+                                let carried = block_txs.get(index).is_some_and(|tx| {
+                                    tx.hash() == *tx_hash
+                                        || tx
+                                            .sub_transactions()
+                                            .iter()
+                                            .any(|sub| sub.hash() == *tx_hash)
+                                });
 
-                                if carried == Some(*tx_hash) {
+                                if carried {
                                     found.push(BlockRefMeta {
                                         slot: block.slot(),
                                         hash: block.hash(),
@@ -820,6 +829,16 @@ where
                                         .entry(tx_hash)
                                         .or_insert_with(|| extract(&block, tx_index, tx_hash, tx));
                                 }
+                                // Pass the enclosing top-level tx so callers keep a
+                                // decodable `EraCbor` and the parent's validity/plutus data.
+                                for sub in tx.sub_transactions() {
+                                    let sub_hash = sub.hash();
+                                    if requested.contains(&sub_hash) {
+                                        found.entry(sub_hash).or_insert_with(|| {
+                                            extract(&block, tx_index, sub_hash, tx)
+                                        });
+                                    }
+                                }
                             }
                         }
 
@@ -886,7 +905,12 @@ where
 
         let block = MultiEraBlock::decode(raw.as_slice())
             .map_err(|e| DomainError::ChainError(ChainError::DecodingError(e)))?;
-        if let Some(tx) = block.txs().iter().find(|x| x.hash().to_vec() == tx_hash) {
+        if let Some(tx) = block.txs().iter().find(|x| {
+            x.hash().to_vec() == tx_hash
+                || x.sub_transactions()
+                    .iter()
+                    .any(|sub| sub.hash().to_vec() == tx_hash)
+        }) {
             return Ok(Some(EraCbor(block.era().into(), tx.encode())));
         }
 
@@ -964,6 +988,24 @@ where
         self.run_blocking(move |domain| Ok(domain.archive().find_intersect(&intersect)?))
             .await
     }
+}
+
+/// Decode `cbor` for `era`, returning the top-level transaction when its
+/// hash matches `tx_hash`, or the matching Dijkstra sub-transaction carried
+/// inside it.
+pub fn decode_tx_for_hash<'a>(
+    era: pallas::ledger::traverse::Era,
+    cbor: &'a [u8],
+    tx_hash: &TxHash,
+) -> Result<Option<MultiEraTx<'a>>, pallas::codec::minicbor::decode::Error> {
+    let tx = MultiEraTx::decode_for_era(era, cbor)?;
+    if era != pallas::ledger::traverse::Era::Dijkstra || tx.hash() == *tx_hash {
+        return Ok(Some(tx));
+    }
+    Ok(tx
+        .into_sub_transactions()
+        .into_iter()
+        .find(|sub| sub.hash() == *tx_hash))
 }
 
 /// The archive slot of each hash in `chunk`, in order.
