@@ -14,8 +14,8 @@ use pallas::codec::minicbor;
 use pallas::crypto::hash::Hash;
 use pallas::ledger::{
     addresses::{Address, StakeAddress},
-    primitives::{conway::DatumOption, conway::ScriptRef, StakeCredential},
-    traverse::{ComputeHash, Era, MultiEraOutput, MultiEraValue, OriginalHash},
+    primitives::{conway::DatumOption, StakeCredential},
+    traverse::{Era, MultiEraOutput, MultiEraScriptRef, MultiEraTx, MultiEraValue, OriginalHash},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
@@ -798,16 +798,11 @@ fn output_datum_info(output: &MultiEraOutput<'_>) -> (Option<String>, Option<Str
     }
 }
 
-#[allow(
-    deprecated,
-    reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-)]
 fn output_script_hash(output: &MultiEraOutput<'_>) -> Option<pallas::crypto::hash::Hash<28>> {
-    output.script_ref().map(|script| match script {
-        ScriptRef::NativeScript(x) => x.original_hash(),
-        ScriptRef::PlutusV1Script(x) => x.compute_hash(),
-        ScriptRef::PlutusV2Script(x) => x.compute_hash(),
-        ScriptRef::PlutusV3Script(x) => x.compute_hash(),
+    output.multi_era_script_ref().map(|script| match script {
+        MultiEraScriptRef::Conway(_) | MultiEraScriptRef::Dijkstra(_) => script.hash(),
+        // `MultiEraScriptRef` is `#[non_exhaustive]`; no later era is defined yet.
+        _ => script.hash(),
     })
 }
 
@@ -1549,5 +1544,62 @@ mod tests {
         assert_eq!(matches[0].created_at.slot_no, block.slot());
         assert_eq!(matches[0].created_at.header_hash, block.hash().to_string());
         assert_eq!(matches[0].transaction_index, 0);
+    }
+
+    #[test]
+    fn output_script_hash_reads_conway_and_dijkstra_reference_scripts() {
+        use super::{minicbor, output_script_hash, Era, MultiEraOutput};
+        use pallas::{
+            codec::utils::{Bytes, CborWrap, KeepRaw},
+            ledger::{
+                primitives::{
+                    alonzo::NativeScript,
+                    conway::{self, PostAlonzoTransactionOutput, Value},
+                    dijkstra, PlutusScript,
+                },
+                traverse::ComputeHash,
+            },
+        };
+
+        let native = NativeScript::InvalidBefore(7);
+        let conway_native_bytes = minicbor::to_vec(PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(conway::ScriptRef::NativeScript(KeepRaw::from(
+                native.clone(),
+            )))),
+        })
+        .unwrap();
+        let conway_native_out = MultiEraOutput::decode(Era::Conway, &conway_native_bytes).unwrap();
+        assert_eq!(
+            output_script_hash(&conway_native_out),
+            Some(native.compute_hash())
+        );
+
+        let v2 = PlutusScript::<2>(Bytes::from(vec![0x4d, 0x01, 0x00]));
+        let conway_plutus_bytes = minicbor::to_vec(PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(conway::ScriptRef::PlutusV2Script(v2.clone()))),
+        })
+        .unwrap();
+        let conway_plutus_out = MultiEraOutput::decode(Era::Conway, &conway_plutus_bytes).unwrap();
+        assert_eq!(
+            output_script_hash(&conway_plutus_out),
+            Some(v2.compute_hash())
+        );
+
+        let v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80]));
+        let dijkstra_bytes = minicbor::to_vec(dijkstra::PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: dijkstra::Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(dijkstra::ScriptRef::PlutusV4Script(v4.clone()))),
+        })
+        .unwrap();
+        let dijkstra_out = MultiEraOutput::decode(Era::Dijkstra, &dijkstra_bytes).unwrap();
+        assert_eq!(output_script_hash(&dijkstra_out), Some(v4.compute_hash()));
     }
 }

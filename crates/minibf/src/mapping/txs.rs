@@ -11,12 +11,13 @@ use pallas::{
         addresses::{Address, Network},
         primitives::{
             alonzo,
-            conway::{DatumOption, RedeemerTag},
+            conway::DatumOption,
             Epoch, ExUnitPrices, StakeCredential,
         },
         traverse::{
             ComputeHash, Era, MultiEraBlock, MultiEraCert, MultiEraCertKind, MultiEraInput,
-            MultiEraOutput, MultiEraPoolRegistration, MultiEraRedeemer, MultiEraTx, OriginalHash,
+            MultiEraOutput, MultiEraPoolRegistration, MultiEraRedeemer, MultiEraRedeemerTag,
+            MultiEraTx, OriginalHash,
         },
     },
 };
@@ -75,11 +76,7 @@ impl<'a> IntoModel<TxContentUtxoInputsInner> for UtxoInputModelBuilder<'a> {
         };
 
         if let Some(o) = self.as_output {
-            #[allow(
-                deprecated,
-                reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-            )]
-            let script_ref = o.script_ref();
+            let script_ref = o.multi_era_script_ref();
 
             out = TxContentUtxoInputsInner {
                 address: o.address().into_model()?,
@@ -805,14 +802,18 @@ impl IntoModel<Vec<TxContentMetadataCborInner>> for TxModelBuilder<'_> {
 }
 
 /// The Blockfrost purpose of a tx-content redeemer.
-pub fn tx_redeemer_purpose(tag: RedeemerTag) -> Purpose {
+pub fn tx_redeemer_purpose(tag: MultiEraRedeemerTag) -> Option<Purpose> {
     match tag {
-        RedeemerTag::Spend => Purpose::Spend,
-        RedeemerTag::Mint => Purpose::Mint,
-        RedeemerTag::Cert => Purpose::Cert,
-        RedeemerTag::Reward => Purpose::Reward,
-        RedeemerTag::Vote => Purpose::Vote,
-        RedeemerTag::Propose => Purpose::Propose,
+        MultiEraRedeemerTag::Spend => Some(Purpose::Spend),
+        MultiEraRedeemerTag::Mint => Some(Purpose::Mint),
+        MultiEraRedeemerTag::Cert => Some(Purpose::Cert),
+        MultiEraRedeemerTag::Reward => Some(Purpose::Reward),
+        MultiEraRedeemerTag::Vote => Some(Purpose::Vote),
+        MultiEraRedeemerTag::Propose => Some(Purpose::Propose),
+        // Blockfrost has no purpose value for Dijkstra's Guarding tag; leave it out.
+        MultiEraRedeemerTag::Guarding => None,
+        // `MultiEraRedeemerTag` is `#[non_exhaustive]`; leave unknown future tags out.
+        _ => None,
     }
 }
 
@@ -851,19 +852,17 @@ impl TxModelBuilder<'_> {
         &self,
         redeemer: &MultiEraRedeemer<'_>,
         prices: &ExUnitPrices,
-    ) -> Result<TxContentRedeemersInner, StatusCode> {
+    ) -> Result<Option<TxContentRedeemersInner>, StatusCode> {
+        let Some(purpose) = tx_redeemer_purpose(redeemer.multi_era_tag()) else {
+            return Ok(None);
+        };
+
         let units = redeemer.ex_units();
 
         let fee = redeemer_fee(&units, prices)?;
 
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-        )]
-        let tag = redeemer.tag();
-
         let out = TxContentRedeemersInner {
-            purpose: tx_redeemer_purpose(tag),
+            purpose,
             tx_index: redeemer.index() as i32,
             // TODO: we should change this in Pallas to ensure that we have a KeepRaw wrapping the
             // redeemer data
@@ -881,7 +880,7 @@ impl TxModelBuilder<'_> {
             datum_hash: redeemer.data().compute_hash().to_string(),
         };
 
-        Ok(out)
+        Ok(Some(out))
     }
 }
 
@@ -905,11 +904,15 @@ impl IntoModel<Vec<TxContentRedeemersInner>> for TxModelBuilder<'_> {
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-        let items = redeemers
-            .into_iter()
-            .map(|x| self.build_redeemer_inner(&x, &prices))
-            .try_collect()
-            .map_err(|_: StatusCode| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut items = Vec::with_capacity(redeemers.len());
+        for redeemer in redeemers {
+            if let Some(item) = self
+                .build_redeemer_inner(&redeemer, &prices)
+                .map_err(|_: StatusCode| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                items.push(item);
+            }
+        }
 
         Ok(items)
     }
@@ -1650,5 +1653,196 @@ pub(crate) mod tx_cbor_tests {
 
         assert_eq!(cbor[0], 0x84);
         assert_eq!(cbor, tx.encode());
+    }
+
+    #[test]
+    fn tx_redeemer_purpose_maps_conway_and_omits_guarding() {
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Spend),
+            Some(Purpose::Spend)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Mint),
+            Some(Purpose::Mint)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Cert),
+            Some(Purpose::Cert)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Reward),
+            Some(Purpose::Reward)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Vote),
+            Some(Purpose::Vote)
+        );
+        assert_eq!(
+            tx_redeemer_purpose(MultiEraRedeemerTag::Propose),
+            Some(Purpose::Propose)
+        );
+        assert_eq!(tx_redeemer_purpose(MultiEraRedeemerTag::Guarding), None);
+    }
+
+    #[test]
+    fn utxo_input_model_preserves_conway_reference_script_hash() {
+        use pallas::{
+            codec::utils::CborWrap,
+            ledger::primitives::{
+                alonzo::TransactionInput,
+                conway::{PostAlonzoTransactionOutput, ScriptRef, Value},
+                PlutusScript,
+            },
+        };
+
+        let script = PlutusScript::<2>(Bytes::from(vec![0x4d, 0x01, 0x00]));
+        let output_cbor = minicbor::to_vec(PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(ScriptRef::PlutusV2Script(script.clone()))),
+        })
+        .unwrap();
+        let output = MultiEraOutput::decode(Era::Conway, &output_cbor).unwrap();
+
+        let input_struct = TransactionInput {
+            transaction_id: Hash::from([0x11; 32]),
+            index: 0,
+        };
+        let input =
+            MultiEraInput::AlonzoCompatible(Box::new(std::borrow::Cow::Borrowed(&input_struct)));
+
+        let model: TxContentUtxoInputsInner = UtxoInputModelBuilder {
+            input,
+            as_output: Some(output),
+            is_reference: true,
+            is_collateral: false,
+        }
+        .into_model()
+        .unwrap();
+
+        assert_eq!(
+            model.reference_script_hash.as_deref(),
+            Some(script.compute_hash().to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn tx_redeemers_model_omits_dijkstra_guarding_redeemer() {
+        use dolos_cardano::model::PParamValue;
+        use pallas::{
+            codec::utils::{Int, KeepRaw, MaybeIndefArray, NonZeroInt},
+            ledger::primitives::{
+                alonzo::RationalNumber, dijkstra, BigInt, ExUnitPrices, ExUnits, PlutusData,
+            },
+        };
+        use std::collections::BTreeMap;
+
+        let script = Hash::from([0xCCu8; 28]);
+        let mint = BTreeMap::from_iter([(
+            script,
+            BTreeMap::from_iter([(
+                Bytes::from(b"TOK".to_vec()),
+                NonZeroInt::try_from(1).unwrap(),
+            )]),
+        )]);
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: Some(mint),
+            script_data_hash: None,
+            collateral: None,
+            guards: Some(dijkstra::Guards::Credentials(
+                dijkstra::NonEmptySet::from_vec(vec![StakeCredential::ScriptHash(script)]).unwrap(),
+            )),
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let redeemer_val = |mem, steps| dijkstra::RedeemersValue {
+            data: PlutusData::BigInt(BigInt::Int(Int::from(0))),
+            ex_units: ExUnits { mem, steps },
+        };
+        let redeemers = BTreeMap::from_iter([
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Mint,
+                    index: 0,
+                },
+                redeemer_val(100, 1000),
+            ),
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Guarding,
+                    index: 0,
+                },
+                redeemer_val(200, 2000),
+            ),
+        ]);
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(dijkstra::Redeemers(redeemers))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let body_cbor = minicbor::to_vec(&body).unwrap();
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .unwrap()
+            .to_owned();
+        let tx_cbor = minicbor::to_vec(dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        })
+        .unwrap();
+
+        let (_, block_cbor) =
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(100, 1, None, &[&tx_cbor]);
+
+        let mut pparams = PParamsSet::default();
+        pparams.set(PParamValue::ExecutionCosts(ExUnitPrices {
+            mem_price: RationalNumber {
+                numerator: 1,
+                denominator: 100,
+            },
+            step_price: RationalNumber {
+                numerator: 1,
+                denominator: 1000,
+            },
+        }));
+
+        let items: Vec<TxContentRedeemersInner> = TxModelBuilder::new(&block_cbor, 0)
+            .unwrap()
+            .with_pparams(pparams)
+            .into_model()
+            .unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].purpose, Purpose::Mint);
+        assert_eq!(items[0].script_hash, script.to_string());
     }
 }

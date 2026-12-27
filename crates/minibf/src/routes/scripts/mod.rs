@@ -72,4 +72,101 @@ pub(super) mod testing {
     pub fn missing_datum_hash() -> &'static str {
         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     }
+
+    /// A `TestApp` whose archive also indexes a Dijkstra block carrying a
+    /// PlutusV4 witness script and a Dijkstra `ScriptRequireGuard` native
+    /// witness script. Returns `(app, plutus_v4_hash, dijkstra_native_hash)`.
+    pub fn dijkstra_scripts_app() -> (TestApp, String, String) {
+        use dolos_cardano::indexes::entities;
+        use dolos_core::{ArchiveStore as _, ArchiveWriter as _, Domain as _};
+        use dolos_testing::synthetic::SyntheticBlockConfig;
+        use pallas::{
+            codec::{
+                minicbor,
+                utils::{Bytes, KeepRaw, MaybeIndefArray, Nullable},
+            },
+            crypto::hash::Hash,
+            ledger::{
+                primitives::{dijkstra, PlutusScript, StakeCredential},
+                traverse::ComputeHash,
+            },
+        };
+
+        let v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x42]));
+        let native = dijkstra::NativeScript::ScriptRequireGuard(StakeCredential::AddrKeyhash(
+            Hash::from([0x11; 28]),
+        ));
+        let v4_hash = v4.compute_hash();
+        let native_hash = native.compute_hash();
+
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            guards: None,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: dijkstra::NonEmptySet::from_vec(vec![KeepRaw::from(native)]),
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: None,
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: dijkstra::NonEmptySet::from_vec(vec![v4]),
+        };
+
+        let body_cbor = minicbor::to_vec(&body).unwrap();
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .unwrap()
+            .to_owned();
+        let tx_cbor = minicbor::to_vec(dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        })
+        .unwrap();
+
+        let slot = 900_000;
+        let (point, block_cbor) =
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(slot, 100, None, &[&tx_cbor]);
+
+        let app = TestApp::new_with_cfg_and_setup(SyntheticBlockConfig::default(), |domain, _| {
+            let writer = domain.archive().start_writer().unwrap();
+            writer.apply(&point, &block_cbor).unwrap();
+            writer
+                .write_entity(entities::SCRIPT, v4_hash.as_slice(), slot)
+                .unwrap();
+            writer
+                .write_entity(entities::SCRIPT, native_hash.as_slice(), slot)
+                .unwrap();
+            writer.commit().unwrap();
+        });
+
+        (app, v4_hash.to_string(), native_hash.to_string())
+    }
 }
