@@ -523,10 +523,8 @@ impl CardanoIndexDeltaBuilder {
             }
 
             // Votes in phase-2-invalid txs are tagged too; readers skip them.
-            if let MultiEraTx::Conway(tx) = &tx {
-                if let Some(procedures) = &tx.transaction_body.voting_procedures {
-                    self.add_votes(procedures);
-                }
+            if let Some(procedures) = tx.voting_procedures() {
+                self.add_votes(procedures);
             }
         }
     }
