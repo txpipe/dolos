@@ -15,7 +15,7 @@ use pallas::crypto::hash::Hash;
 use pallas::ledger::{
     addresses::{Address, StakeAddress},
     primitives::{conway::DatumOption, StakeCredential},
-    traverse::{Era, MultiEraOutput, MultiEraScriptRef, MultiEraTx, MultiEraValue, OriginalHash},
+    traverse::{Era, MultiEraOutput, MultiEraScriptRef, MultiEraValue, OriginalHash},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
@@ -544,7 +544,11 @@ async fn refs_for_output_ref_pattern<D: Domain>(
             };
 
             let era = Era::try_from(era).map_err(|_| MatchError::Internal)?;
-            let tx = MultiEraTx::decode_for_era(era, &cbor).map_err(|_| MatchError::Internal)?;
+            let Some(tx) = dolos_core::async_query::decode_tx_for_hash(era, &cbor, &tx_hash)
+                .map_err(|_| MatchError::Internal)?
+            else {
+                return Ok((UtxoSet::new(), OutputFilter::None));
+            };
             let mut refs = UtxoSet::new();
             for (index, _) in tx.outputs().iter().enumerate() {
                 refs.insert(TxoRef(tx_hash, index as u32));
@@ -1443,6 +1447,103 @@ mod tests {
             assert!(whole.len() > 2, "too few candidates to split into chunks");
             assert_eq!(chunked, whole);
         }
+    }
+
+    #[tokio::test]
+    async fn serves_dijkstra_block_and_sub_tx_output_ref() {
+        use axum::{
+            body::Body,
+            http::{Method, Request, StatusCode},
+        };
+        use dolos_core::{
+            config::MinikupoConfig,
+            indexes::{ArchiveIndexDelta, Tag},
+            ArchiveStore as _, ArchiveWriter as _, Domain as _, EraCbor, StateStore as _,
+            StateWriter as _, TxoRef, UtxoPosition, UtxoValue,
+        };
+        use dolos_testing::{blocks::make_dijkstra_block_with_raw_txs, toy_domain::ToyDomain};
+        use http_body_util::BodyExt as _;
+        use pallas::ledger::traverse::MultiEraBlock;
+        use tower::util::ServiceExt as _;
+
+        let raw_tx =
+            hex::decode(include_str!("../../../cardano/test_data/dijkstra-subtx.tx").trim())
+                .unwrap();
+        let (point, raw_block) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx]);
+        let block = MultiEraBlock::decode(&raw_block).unwrap();
+        let parent_tx = &block.txs()[0];
+        let sub_tx = parent_tx.sub_transactions()[0].clone();
+        let sub_hash = sub_tx.hash();
+        let output = sub_tx.outputs()[0].clone();
+        let txo_ref = TxoRef(sub_hash, 0);
+
+        let domain = ToyDomain::new(None, None);
+        let archive = domain.archive().start_writer().unwrap();
+        archive.apply(&point, &raw_block).unwrap();
+        archive
+            .apply_index(&[ArchiveIndexDelta {
+                slot: block.slot(),
+                block_hash: block.hash().to_vec(),
+                block_number: Some(block.number()),
+                tx_hashes: vec![parent_tx.hash().to_vec(), sub_hash.to_vec()],
+                tags: vec![],
+            }])
+            .unwrap();
+        archive.commit().unwrap();
+
+        let state = domain.state().start_writer().unwrap();
+        let value = UtxoValue::new(
+            EraCbor(block.era().into(), output.encode()),
+            Some(UtxoPosition::of_tx(block.slot(), 0)),
+        );
+        state
+            .apply_utxoset(&dolos_core::UtxoSetDelta {
+                produced_utxo: [(txo_ref.clone(), Arc::new(value))].into_iter().collect(),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .apply_utxo_tags(&dolos_core::UtxoIndexDelta {
+                produced: vec![(
+                    txo_ref.clone(),
+                    Some(UtxoPosition::of_tx(block.slot(), 0)),
+                    vec![Tag::new(
+                        dolos_cardano::indexes::utxo_dimensions::ADDRESS,
+                        output.address().unwrap().to_vec(),
+                    )],
+                )],
+                ..Default::default()
+            })
+            .unwrap();
+        state.set_cursor(point).unwrap();
+        state.commit().unwrap();
+
+        let metrics = dolos_testing::metrics::MetricsRecorder::default();
+        let router = crate::test_support::router(
+            domain,
+            MinikupoConfig::new("[::]:0".parse().unwrap()),
+            &metrics,
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/matches/*@{sub_hash}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let matches: Vec<MatchResponseTest> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].transaction_id, sub_hash.to_string());
+        assert_eq!(matches[0].created_at.slot_no, block.slot());
+        assert_eq!(matches[0].created_at.header_hash, block.hash().to_string());
+        assert_eq!(matches[0].transaction_index, 0);
     }
 
     #[test]

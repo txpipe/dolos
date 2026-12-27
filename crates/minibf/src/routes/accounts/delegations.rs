@@ -1,5 +1,3 @@
-use std::ops::Deref;
-
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -10,8 +8,7 @@ use dolos_cardano::model::{AccountState, ProposalState};
 use dolos_core::Domain;
 use pallas::ledger::{
     addresses::StakeAddress,
-    primitives::{alonzo::Certificate as AlonzoCert, conway::Certificate as ConwayCert},
-    traverse::{MultiEraCert, MultiEraTx},
+    traverse::{MultiEraCert, MultiEraCertKind, MultiEraTx},
 };
 
 use crate::{
@@ -29,16 +26,8 @@ fn build_delegation<D: Domain>(
     tx: &MultiEraTx,
     cert: &MultiEraCert,
 ) -> Result<Option<AccountDelegationContentInner>, StatusCode> {
-    let (cred, pool) = match cert {
-        MultiEraCert::AlonzoCompatible(cert) => match cert.deref().deref() {
-            AlonzoCert::StakeDelegation(cred, pool) => (cred, pool),
-            _ => return Ok(None),
-        },
-        MultiEraCert::Conway(cert) => match cert.deref().deref() {
-            ConwayCert::StakeDelegation(cred, pool) => (cred, pool),
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
+    let Some(MultiEraCertKind::StakeDelegation(cred, pool)) = cert.kind() else {
+        return Ok(None);
     };
 
     let address = mapping::stake_cred_to_address(cred, ctx.network);
