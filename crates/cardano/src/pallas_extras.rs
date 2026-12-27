@@ -1,8 +1,6 @@
-use std::borrow::Cow;
 use std::ops::Deref as _;
 
 use dolos_core::BlockSlot;
-use pallas::codec::{minicbor, utils::Nullable};
 use pallas::crypto::hash::{Hash, Hasher};
 use pallas::ledger::addresses::{
     Address, Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart, StakeAddress,
@@ -10,16 +8,16 @@ use pallas::ledger::addresses::{
 };
 use pallas::ledger::primitives::alonzo::MoveInstantaneousReward;
 use pallas::ledger::primitives::conway::{
-    CostModels, DRep, DRepVotingThresholds, GovAction, PoolVotingThresholds, RedeemerTag,
-    ScriptRef, Voter,
+    CostModels, DRep, DRepVotingThresholds, GovAction, PoolVotingThresholds, Voter,
 };
+use pallas::ledger::primitives::dijkstra;
 use pallas::ledger::primitives::{
     alonzo::Certificate as AlonzoCert, conway::Certificate as ConwayCert, PoolMetadata,
     RationalNumber, Relay, StakeCredential,
 };
 use pallas::ledger::primitives::{Epoch, ExUnitPrices, ExUnits, Nonce, NonceVariant};
 use pallas::ledger::traverse::{
-    ComputeHash, MultiEraCert, MultiEraInput, MultiEraRedeemer, MultiEraTx, OriginalHash,
+    MultiEraCert, MultiEraInput, MultiEraRedeemer, MultiEraRedeemerTag, MultiEraSigners, MultiEraTx,
 };
 use serde::{Deserialize, Serialize};
 
@@ -444,6 +442,26 @@ fn propose_script_hash(tx: &MultiEraTx<'_>, index: usize) -> Option<Hash<28>> {
     }
 }
 
+/// The script credential guarded at the given redeemer index in a Dijkstra
+/// transaction's `guards` set (body key 14), if the entry is a script
+/// credential.
+fn guard_script_hash(tx: &MultiEraTx<'_>, index: usize) -> Option<Hash<28>> {
+    match tx.required_signers() {
+        MultiEraSigners::Dijkstra(dijkstra::Guards::Credentials(creds)) => {
+            match creds.get(index)? {
+                StakeCredential::ScriptHash(hash) => Some(*hash),
+                StakeCredential::AddrKeyhash(_) => None,
+            }
+        }
+        MultiEraSigners::Dijkstra(dijkstra::Guards::AddrKeyhashes(_))
+        | MultiEraSigners::AlonzoCompatible(_)
+        | MultiEraSigners::Empty
+        | MultiEraSigners::NotApplicable => None,
+        // `MultiEraSigners` is `#[non_exhaustive]`; no later era is defined yet.
+        _ => None,
+    }
+}
+
 /// The hash of the script that a redeemer points at.
 ///
 /// The redeemer's tag and index select an entity in the tx. A spend redeemer
@@ -460,14 +478,9 @@ where
     F: FnMut(&MultiEraInput<'_>) -> Result<Option<Address>, E>,
 {
     let index = redeemer.index() as usize;
-    #[allow(
-        deprecated,
-        reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-    )]
-    let tag = redeemer.tag();
 
-    match tag {
-        RedeemerTag::Spend => {
+    match redeemer.multi_era_tag() {
+        MultiEraRedeemerTag::Spend => {
             let inputs = tx.inputs_sorted_set();
             let Some(input) = inputs.get(index) else {
                 return Ok(None);
@@ -485,12 +498,12 @@ where
                 _ => Ok(None),
             }
         }
-        RedeemerTag::Mint => {
+        MultiEraRedeemerTag::Mint => {
             let mints = tx.mints_sorted_set();
             Ok(mints.get(index).map(|x| x.policy()).cloned())
         }
-        RedeemerTag::Cert => Ok(tx.certs().get(index).and_then(cert_script_hash)),
-        RedeemerTag::Reward => {
+        MultiEraRedeemerTag::Cert => Ok(tx.certs().get(index).and_then(cert_script_hash)),
+        MultiEraRedeemerTag::Reward => {
             let withdrawals = tx.withdrawals_sorted_set();
             let Some((account, _)) = withdrawals.get(index) else {
                 return Ok(None);
@@ -504,8 +517,11 @@ where
                 _ => Ok(None),
             }
         }
-        RedeemerTag::Vote => Ok(vote_script_hash(tx, index)),
-        RedeemerTag::Propose => Ok(propose_script_hash(tx, index)),
+        MultiEraRedeemerTag::Vote => Ok(vote_script_hash(tx, index)),
+        MultiEraRedeemerTag::Propose => Ok(propose_script_hash(tx, index)),
+        MultiEraRedeemerTag::Guarding => Ok(guard_script_hash(tx, index)),
+        // `MultiEraRedeemerTag` is `#[non_exhaustive]`; no later era is defined yet.
+        _ => Ok(None),
     }
 }
 
@@ -600,131 +616,6 @@ pub fn default_cost_models() -> CostModels {
         plutus_v2: None,
         plutus_v3: None,
         unknown: Default::default(),
-    }
-}
-
-/// Compute the on-chain script hash of a reference script.
-///
-/// Each language hashes its own tagged serialization, so the match must stay
-/// per-variant instead of hashing the raw bytes once.
-pub fn script_ref_hash(script_ref: &ScriptRef) -> Hash<28> {
-    match script_ref {
-        ScriptRef::NativeScript(x) => x.original_hash(),
-        ScriptRef::PlutusV1Script(x) => x.compute_hash(),
-        ScriptRef::PlutusV2Script(x) => x.compute_hash(),
-        ScriptRef::PlutusV3Script(x) => x.compute_hash(),
-    }
-}
-
-/// The auxiliary data of `tx` as written, if it carries any.
-fn aux_data_cbor<'a>(tx: &'a MultiEraTx<'_>) -> Option<&'a [u8]> {
-    let aux = if let Some(x) = tx.as_conway() {
-        &x.auxiliary_data
-    } else if let Some(x) = tx.as_babbage() {
-        &x.auxiliary_data
-    } else if let Some(x) = tx.as_alonzo() {
-        &x.auxiliary_data
-    } else {
-        return None;
-    };
-
-    match aux {
-        Nullable::Some(x) => Some(x.raw_cbor()),
-        _ => None,
-    }
-}
-
-/// Each item of the CBOR array `decoder` stands at, as written in `raw`.
-fn array_items<'a>(
-    decoder: &mut minicbor::Decoder<'a>,
-    raw: &'a [u8],
-) -> Result<Vec<&'a [u8]>, minicbor::decode::Error> {
-    let len = decoder.array()?;
-    let mut items = Vec::new();
-
-    let mut next = |decoder: &mut minicbor::Decoder<'a>| {
-        let start = decoder.position();
-        decoder.skip()?;
-        items.push(&raw[start..decoder.position()]);
-        Ok::<_, minicbor::decode::Error>(())
-    };
-
-    match len {
-        Some(len) => {
-            for _ in 0..len {
-                next(decoder)?;
-            }
-        }
-        None => {
-            while decoder.datatype()? != minicbor::data::Type::Break {
-                next(decoder)?;
-            }
-
-            decoder.set_position(decoder.position() + 1);
-        }
-    }
-
-    Ok(items)
-}
-
-/// The native scripts of a raw auxiliary data, each as written: none in the
-/// Shelley map, the second item of the Allegra array, and key 1 of the
-/// tagged Alonzo map.
-fn native_scripts_as_written(raw: &[u8]) -> Result<Vec<&[u8]>, minicbor::decode::Error> {
-    use minicbor::data::Type;
-
-    let mut decoder = minicbor::Decoder::new(raw);
-
-    match decoder.datatype()? {
-        Type::Array | Type::ArrayIndef => {
-            decoder.array()?;
-            decoder.skip()?;
-            array_items(&mut decoder, raw)
-        }
-        Type::Tag => {
-            decoder.tag()?;
-            let len = decoder.map()?;
-            let mut read = 0;
-
-            loop {
-                match len {
-                    Some(len) if read == len => return Ok(vec![]),
-                    None if decoder.datatype()? == Type::Break => return Ok(vec![]),
-                    _ => read += 1,
-                }
-
-                if decoder.u64()? == 1 {
-                    return array_items(&mut decoder, raw);
-                }
-
-                decoder.skip()?;
-            }
-        }
-        _ => Ok(vec![]),
-    }
-}
-
-/// The native scripts `tx` carries in its auxiliary data, each as written.
-///
-/// A native script hashes over its bytes as written, and pallas decodes the
-/// auxiliary ones without keeping theirs, so they are read off the auxiliary
-/// data's own bytes. Those are what pallas decoded, so reading them does not
-/// fail; were it to, the re-encoded scripts stand in.
-pub fn aux_native_scripts<'a>(tx: &'a MultiEraTx<'_>) -> Vec<Cow<'a, [u8]>> {
-    let written = aux_data_cbor(tx).map(native_scripts_as_written);
-
-    match written {
-        None => vec![],
-        Some(Ok(scripts)) => scripts.into_iter().map(Cow::Borrowed).collect(),
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates aux_native_scripts; moving to multi_era_aux_native_scripts is a separate change"
-        )]
-        Some(Err(_)) => tx
-            .aux_native_scripts()
-            .iter()
-            .map(|x| Cow::Owned(minicbor::to_vec(x).expect("encoding a native script cannot fail")))
-            .collect(),
     }
 }
 
@@ -864,8 +755,8 @@ mod tests {
         ledger::{
             primitives::{
                 conway::{
-                    Anchor, GovActionId, ProposalProcedure, Redeemer, Redeemers, TransactionBody,
-                    TransactionInput, Tx, Vote, VotingProcedure, WitnessSet,
+                    Anchor, GovActionId, ProposalProcedure, Redeemer, RedeemerTag, Redeemers,
+                    TransactionBody, TransactionInput, Tx, Vote, VotingProcedure, WitnessSet,
                 },
                 BigInt, PlutusData,
             },
@@ -1084,12 +975,12 @@ mod tests {
             })
             .expect("resolution failed");
 
-            #[allow(
-                deprecated,
-                reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-            )]
-            let tag = redeemer.tag();
-            assert_eq!(resolved, Some(script), "purpose {:?}", tag);
+            assert_eq!(
+                resolved,
+                Some(script),
+                "purpose {:?}",
+                redeemer.multi_era_tag()
+            );
         }
     }
 
@@ -1099,13 +990,9 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Conway, &bytes).expect("decodable tx");
 
         let redeemers = tx.redeemers();
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates tag; moving to multi_era_tag is a separate change"
-        )]
         let spend = redeemers
             .iter()
-            .find(|x| matches!(x.tag(), RedeemerTag::Spend))
+            .find(|x| matches!(x.multi_era_tag(), MultiEraRedeemerTag::Spend))
             .expect("spend redeemer");
 
         let resolved = redeemer_script_hash(&tx, spend, &mut |_| {
@@ -1121,6 +1008,116 @@ mod tests {
             redeemer_script_hash(&tx, spend, &mut |_| Ok::<_, ()>(None)).expect("resolution");
 
         assert_eq!(resolved, None, "an unresolvable input names no script");
+    }
+
+    fn dijkstra_tx_with_guards(guards: dijkstra::Guards, indices: &[u32]) -> Vec<u8> {
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: pallas::codec::utils::MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            guards: Some(guards),
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let redeemers_map = BTreeMap::from_iter(indices.iter().map(|&index| {
+            (
+                dijkstra::RedeemersKey {
+                    tag: dijkstra::RedeemerTag::Guarding,
+                    index,
+                },
+                dijkstra::RedeemersValue {
+                    data: PlutusData::BigInt(BigInt::Int(Int::from(0))),
+                    ex_units: ExUnits {
+                        mem: 10,
+                        steps: 100,
+                    },
+                },
+            )
+        }));
+
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(dijkstra::Redeemers(redeemers_map))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let body_cbor = minicbor::to_vec(&body).expect("encode dijkstra body");
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .expect("decode dijkstra body")
+            .to_owned();
+
+        let tx = dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        };
+
+        minicbor::to_vec(tx).expect("encode dijkstra tx")
+    }
+
+    #[test]
+    fn redeemer_script_hash_resolves_dijkstra_guarding() {
+        let key = Hash::from([0x11u8; 28]);
+        let script = Hash::from(SCRIPT_HASH);
+
+        let cred_guards = dijkstra::Guards::Credentials(
+            dijkstra::NonEmptySet::from_vec(vec![
+                StakeCredential::AddrKeyhash(key),
+                StakeCredential::ScriptHash(script),
+            ])
+            .expect("non-empty credentials"),
+        );
+        let bytes = dijkstra_tx_with_guards(cred_guards, &[0, 1, 2]);
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decode dijkstra tx");
+        let redeemers = tx.redeemers();
+        assert_eq!(redeemers.len(), 3);
+
+        let resolve = |r: &MultiEraRedeemer<'_>| {
+            redeemer_script_hash(&tx, r, &mut |_| Ok::<_, ()>(None)).expect("resolution")
+        };
+
+        assert_eq!(
+            resolve(&redeemers[0]),
+            None,
+            "key credential guard names no script"
+        );
+        assert_eq!(resolve(&redeemers[1]), Some(script));
+        assert_eq!(resolve(&redeemers[2]), None, "out-of-range guard index");
+
+        let key_guards = dijkstra::Guards::AddrKeyhashes(
+            dijkstra::NonEmptySet::from_vec(vec![key]).expect("non-empty keys"),
+        );
+        let bytes = dijkstra_tx_with_guards(key_guards, &[0]);
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).expect("decode dijkstra tx");
+        let redeemers = tx.redeemers();
+        assert_eq!(resolve(&redeemers[0]), None);
     }
 
     #[test]
