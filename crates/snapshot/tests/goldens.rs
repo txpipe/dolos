@@ -317,7 +317,7 @@ const GOLDEN_LAYERS: [(&str, &str, u64, u64); 45] = [
 
 /// The snapshot's identity: sha256 of the canonical inscription.
 const GOLDEN_INSCRIPTION: &str =
-    "sha256:aa516d6e2e165af5add28943c687249e0f267a6348a7a8a6917a7a121c0dc73e";
+    "sha256:cbbe39c49c4b2210b7917dc35f89e15d12aa901b053ac3d0ac69b52363a3cf1c";
 
 /// The snapshot the fixture follows.
 fn previous() -> Link {
@@ -333,7 +333,7 @@ const BLOCKS_INSCRIPTION: [u8; 32] = [0x77; 32];
 /// The identity of the same snapshot when its `position` names
 /// [`BLOCKS_INSCRIPTION`].
 const GOLDEN_INSCRIPTION_WITH_BLOCKS: &str =
-    "sha256:36ed809939600d529888ea2955d8ad72b10b2cbc1add0db3e7d7fd5b37906439";
+    "sha256:0dd9c4068f93fe1e1c1713fbb5d5651d946c1e7e7f694c15be79c4a112651e6e";
 
 /// Write the whole fixture snapshot into `root`: its layers and an inscription.
 ///
@@ -655,7 +655,7 @@ const CANONICAL_INSCRIPTION: &str = concat!(
     r#"],"parameters":{"#,
     r#""entities":{"asset":32,"script":28,"stake":29},"#,
     r#""indexKeyHash":"xxh3-64","#,
-    r#""schemas":{"account-address-epochs":1,"account-addresses":1,"account-epochs":1,"account-history":1,"account-stats":1,"accounts":1,"address-stats":1,"asset-mint-chunks":1,"asset-mints":1,"datums":1,"drep-epochs":1,"drep-observations":1,"dreps":1,"epochs":1,"eras":1,"first-mint-chunks":1,"first-mints":1,"first-script-chunks":1,"first-scripts":1,"gov":1,"metadata-labels":1,"payment-address-epochs":1,"payment-addresses":1,"payment-stats":1,"pending-mirs":1,"pending-rewards":1,"policy-first-mint-chunks":1,"pool-epochs":1,"pools":1,"proposals":1,"utxos":1},"#,
+    r#""schemas":{"account-address-epochs":1,"account-addresses":1,"account-epochs":1,"account-history":1,"account-stats":1,"accounts":1,"address-stats":1,"asset-mint-chunks":1,"asset-mints":1,"datums":1,"drep-epochs":1,"drep-observations":1,"dreps":1,"epochs":2,"eras":1,"first-mint-chunks":1,"first-mints":1,"first-script-chunks":1,"first-scripts":1,"gov":1,"metadata-labels":1,"payment-address-epochs":1,"payment-addresses":1,"payment-stats":1,"pending-mirs":1,"pending-rewards":1,"policy-first-mint-chunks":1,"pool-epochs":1,"pools":1,"proposals":1,"utxos":1},"#,
     r#""shards":{"account-addresses":1,"account-history":1,"account-stats":1,"accounts":16,"address-stats":1,"asset-mints":1,"datums":16,"drep-observations":1,"dreps":1,"epochs":1,"eras":1,"first-mints":1,"first-scripts":1,"gov":1,"metadata-labels":1,"payment-addresses":1,"payment-stats":1,"pending-mirs":1,"pending-rewards":1,"pools":1,"proposals":1,"utxos":16}"#,
     r#"},"position":{"#,
     r#""epoch":7,"network":{"magic":764824073,"name":"mainnet"},"#,

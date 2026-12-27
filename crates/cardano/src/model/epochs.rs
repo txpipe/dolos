@@ -155,6 +155,12 @@ pub struct RollingStats {
     #[n(15)]
     #[cbor(default)]
     pub last_block_slot: u64,
+
+    /// Total lovelace deposited directly into reward accounts this epoch
+    /// (Dijkstra+).
+    #[n(16)]
+    #[cbor(default)]
+    pub direct_deposits: Lovelace,
 }
 
 impl TransitionDefault for RollingStats {
@@ -413,6 +419,7 @@ pub(crate) mod testing {
             output in 0u128..u128::from(u64::MAX),
             first_block_slot in root::any_slot(),
             last_block_slot in root::any_slot(),
+            direct_deposits in root::any_lovelace(),
         ) -> RollingStats {
             RollingStats {
                 produced_utxos,
@@ -423,6 +430,7 @@ pub(crate) mod testing {
                 output: cbor::U128(output),
                 first_block_slot,
                 last_block_slot,
+                direct_deposits,
                 ..Default::default()
             }
         }
@@ -513,6 +521,10 @@ pub(crate) mod testing {
 
 // --- Deltas ---
 
+/// Legacy variant of `EpochStatsUpdate`. Kept verbatim so pre-upgrade WAL
+/// rows (variant index 10 in `CardanoDelta`) still decode. New commit paths
+/// must construct `EpochStatsUpdateV2` instead.
+#[deprecated(note = "kept for WAL replay; emit `EpochStatsUpdateV2` instead")]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EpochStatsUpdate {
     pub(crate) epoch: Epoch,
@@ -540,6 +552,7 @@ pub struct EpochStatsUpdate {
     pub(crate) prev_last_block_slot: u64,
 }
 
+#[allow(deprecated)]
 impl dolos_core::EntityDelta for EpochStatsUpdate {
     type Entity = EpochState;
 
@@ -619,6 +632,123 @@ impl dolos_core::EntityDelta for EpochStatsUpdate {
         stats.non_overlay_blocks_minted -= self.non_overlay_blocks_minted;
         stats.tx_count -= self.tx_count;
         stats.output -= self.output;
+
+        stats.first_block_slot = self.prev_first_block_slot;
+        stats.last_block_slot = self.prev_last_block_slot;
+    }
+}
+
+/// Epoch rolling stats delta including Dijkstra direct deposits.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EpochStatsUpdateV2 {
+    pub(crate) epoch: Epoch,
+    pub(crate) block_fees: u64,
+    pub(crate) utxo_delta: i64,
+    pub(crate) new_accounts: u64,
+    pub(crate) removed_accounts: u64,
+    pub(crate) withdrawals: u64,
+    pub(crate) drep_deposits: Lovelace,
+    pub(crate) proposal_deposits: Lovelace,
+    pub(crate) drep_refunds: Lovelace,
+    pub(crate) treasury_donations: Lovelace,
+    pub(crate) non_overlay_blocks_minted: u32,
+    pub(crate) tx_count: u64,
+    pub(crate) output: cbor::U128,
+    pub(crate) block_slot: u64,
+
+    // undo: did apply create rolling.live from default?
+    pub(crate) was_new: bool,
+
+    // Undo data for the first and last block slots. A min or max operation is
+    // not reversible by arithmetic. So `apply` keeps the earlier values here,
+    // and `undo` restores them.
+    pub(crate) prev_first_block_slot: u64,
+    pub(crate) prev_last_block_slot: u64,
+
+    pub(crate) direct_deposits: Lovelace,
+}
+
+impl dolos_core::EntityDelta for EpochStatsUpdateV2 {
+    type Entity = EpochState;
+
+    fn key(&self) -> NsKey {
+        EpochState::ns_key()
+    }
+
+    fn apply(&mut self, entity: &mut Option<EpochState>) {
+        let entity = entity.as_mut().expect("existing epoch");
+
+        let live_slot = entity.rolling.live_mut(self.epoch);
+        self.was_new = live_slot.is_none();
+        let stats = live_slot.get_or_insert_default();
+
+        stats.blocks_minted += 1;
+
+        if self.utxo_delta > 0 {
+            stats.produced_utxos += self.utxo_delta.unsigned_abs();
+        } else {
+            stats.consumed_utxos += self.utxo_delta.unsigned_abs();
+        }
+
+        stats.gathered_fees += self.block_fees;
+        stats.new_accounts += self.new_accounts;
+        stats.removed_accounts += self.removed_accounts;
+        stats.withdrawals += self.withdrawals;
+        stats.proposal_deposits += self.proposal_deposits;
+        stats.drep_deposits += self.drep_deposits;
+        stats.drep_refunds += self.drep_refunds;
+        stats.treasury_donations += self.treasury_donations;
+        stats.non_overlay_blocks_minted += self.non_overlay_blocks_minted;
+        stats.tx_count += self.tx_count;
+        stats.output += self.output;
+        stats.direct_deposits += self.direct_deposits;
+
+        // Keep the earlier slots so `undo` can restore them. The first and last
+        // slots are a min and a max, which arithmetic cannot reverse.
+        self.prev_first_block_slot = stats.first_block_slot;
+        self.prev_last_block_slot = stats.last_block_slot;
+
+        // `first_block_slot` gets a value only once, at the earliest block of
+        // the epoch. `last_block_slot` moves forward to the most recent block.
+        // Blocks roll in slot order, so these values are the correct min and
+        // max.
+        if stats.blocks_minted == 1 {
+            stats.first_block_slot = self.block_slot;
+        }
+        stats.last_block_slot = self.block_slot;
+    }
+
+    fn undo(&self, entity: &mut Option<EpochState>) {
+        let entity = entity.as_mut().expect("existing epoch");
+
+        if self.was_new {
+            *entity.rolling.live_mut(self.epoch) = None;
+            return;
+        }
+
+        let live_slot = entity.rolling.live_mut(self.epoch);
+        let stats = live_slot.as_mut().expect("rolling.live populated");
+
+        stats.blocks_minted -= 1;
+
+        if self.utxo_delta > 0 {
+            stats.produced_utxos -= self.utxo_delta.unsigned_abs();
+        } else {
+            stats.consumed_utxos -= self.utxo_delta.unsigned_abs();
+        }
+
+        stats.gathered_fees -= self.block_fees;
+        stats.new_accounts -= self.new_accounts;
+        stats.removed_accounts -= self.removed_accounts;
+        stats.withdrawals -= self.withdrawals;
+        stats.proposal_deposits -= self.proposal_deposits;
+        stats.drep_deposits -= self.drep_deposits;
+        stats.drep_refunds -= self.drep_refunds;
+        stats.treasury_donations -= self.treasury_donations;
+        stats.non_overlay_blocks_minted -= self.non_overlay_blocks_minted;
+        stats.tx_count -= self.tx_count;
+        stats.output -= self.output;
+        stats.direct_deposits -= self.direct_deposits;
 
         stats.first_block_slot = self.prev_first_block_slot;
         stats.last_block_slot = self.prev_last_block_slot;
@@ -1654,7 +1784,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mut states = vec![entity.clone()];
-                let mut deltas = slots.map(|block_slot| EpochStatsUpdate {
+                let mut deltas = slots.map(|block_slot| EpochStatsUpdateV2 {
                     block_slot,
                     ..Default::default()
                 });
@@ -1692,7 +1822,7 @@ mod tests {
             pparams: ShallowEpochValue::with_live(0, PParamsSet::default()),
             ..Default::default()
         });
-        let mut first_block = EpochStatsUpdate::default();
+        let mut first_block = EpochStatsUpdateV2::default();
         first_block.apply(&mut entity);
         let completed_epoch = entity.clone();
 
@@ -1708,7 +1838,7 @@ mod tests {
         );
         assert_eq!(rolling.unwrap_live(), &RollingStats::default());
 
-        let mut next_block = EpochStatsUpdate {
+        let mut next_block = EpochStatsUpdateV2 {
             epoch: 1,
             block_slot: 100,
             ..Default::default()
@@ -1728,6 +1858,103 @@ mod tests {
         transition.undo(&mut entity);
         wrap.undo(&mut entity);
         assert_eq!(entity, completed_epoch);
+    }
+
+    #[test]
+    fn rolling_stats_decodes_pre_direct_deposits_cbor() {
+        let mut enc = minicbor::Encoder::new(Vec::new());
+        enc.array(16).unwrap();
+        enc.u64(1).unwrap(); // produced_utxos
+        enc.u64(2).unwrap(); // consumed_utxos
+        enc.u64(3).unwrap(); // gathered_fees
+        enc.u64(4).unwrap(); // new_accounts
+        enc.u64(5).unwrap(); // removed_accounts
+        enc.u64(6).unwrap(); // withdrawals
+        enc.u32(7).unwrap(); // blocks_minted
+        enc.u64(8).unwrap(); // drep_deposits
+        enc.u64(9).unwrap(); // proposal_deposits
+        enc.u64(10).unwrap(); // drep_refunds
+        enc.u64(11).unwrap(); // treasury_donations
+        enc.u32(12).unwrap(); // non_overlay_blocks_minted
+        enc.u64(13).unwrap(); // tx_count
+        enc.encode(cbor::U128::new(14)).unwrap(); // output
+        enc.u64(15).unwrap(); // first_block_slot
+        enc.u64(16).unwrap(); // last_block_slot
+
+        let decoded: RollingStats = minicbor::decode(enc.writer()).unwrap();
+        assert_eq!(
+            decoded,
+            RollingStats {
+                produced_utxos: 1,
+                consumed_utxos: 2,
+                gathered_fees: 3,
+                new_accounts: 4,
+                removed_accounts: 5,
+                withdrawals: 6,
+                blocks_minted: 7,
+                drep_deposits: 8,
+                proposal_deposits: 9,
+                drep_refunds: 10,
+                treasury_donations: 11,
+                non_overlay_blocks_minted: 12,
+                tx_count: 13,
+                output: cbor::U128::new(14),
+                first_block_slot: 15,
+                last_block_slot: 16,
+                direct_deposits: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn epoch_stats_v2_tracks_direct_deposits_across_apply_and_undo() {
+        let mut entity = Some(EpochState {
+            rolling: ShallowEpochValue::new(0),
+            ..Default::default()
+        });
+        let initial = entity.clone();
+
+        let mut first = EpochStatsUpdateV2 {
+            epoch: 0,
+            block_slot: 10,
+            direct_deposits: 250_000,
+            ..Default::default()
+        };
+        first.apply(&mut entity);
+        assert!(first.was_new);
+        assert_eq!(
+            entity
+                .as_ref()
+                .unwrap()
+                .rolling
+                .unwrap_live()
+                .direct_deposits,
+            250_000
+        );
+        let after_first = entity.clone();
+
+        let mut second = EpochStatsUpdateV2 {
+            epoch: 0,
+            block_slot: 20,
+            direct_deposits: 750_000,
+            ..Default::default()
+        };
+        second.apply(&mut entity);
+        assert!(!second.was_new);
+        assert_eq!(
+            entity
+                .as_ref()
+                .unwrap()
+                .rolling
+                .unwrap_live()
+                .direct_deposits,
+            1_000_000
+        );
+
+        second.undo(&mut entity);
+        assert_eq!(entity, after_first);
+        first.undo(&mut entity);
+        assert_eq!(entity, initial);
     }
 }
 
@@ -1767,6 +1994,16 @@ pub(super) mod prop_tests {
                         (Some(entity), delta)
                     },
                 ),
+            ),
+            replay_case(
+                (
+                    any_epoch_state_no_rolling_next(),
+                    any_epoch_stats_update_v2(),
+                )
+                    .prop_map(|(entity, mut delta)| {
+                        delta.epoch = entity.rolling.epoch().expect("generated at epoch position");
+                        (Some(entity), delta)
+                    }),
             ),
             replay_case((prop::option::of(any_epoch_state()), any_nonces_update())),
             replay_case((any_epoch_state().prop_map(Some), any_pparams_update())),
@@ -1868,6 +2105,29 @@ pub(super) mod prop_tests {
                 new_accounts, removed_accounts, withdrawals,
                 tx_count, output: cbor::U128(output), block_slot,
                 ..EpochStatsUpdate::default()
+            }
+        }
+    }
+
+    prop_compose! {
+        fn any_epoch_stats_update_v2()(
+            epoch in root::any_epoch(),
+            block_fees in root::any_lovelace(),
+            utxo_delta in -1_000_000i64..1_000_000i64,
+            new_accounts in 0u64..100u64,
+            removed_accounts in 0u64..100u64,
+            withdrawals in root::any_lovelace(),
+            tx_count in 0u64..1000u64,
+            output in 0u128..u128::from(u64::MAX),
+            block_slot in root::any_slot(),
+            direct_deposits in root::any_lovelace(),
+        ) -> EpochStatsUpdateV2 {
+            EpochStatsUpdateV2 {
+                epoch, block_fees, utxo_delta,
+                new_accounts, removed_accounts, withdrawals,
+                tx_count, output: cbor::U128(output), block_slot,
+                direct_deposits,
+                ..EpochStatsUpdateV2::default()
             }
         }
     }
@@ -2055,6 +2315,15 @@ pub(super) mod prop_tests {
             // `apply` mutates `rolling` through `live_mut`, which asserts
             // alignment under `strict`, so the delta carries the entity's
             // epoch.
+            delta.epoch = entity.rolling.epoch().expect("generated at epoch position");
+            assert_delta_roundtrip(Some(entity), delta);
+        }
+
+        #[test]
+        fn epoch_stats_update_v2_roundtrip(
+            entity in any_epoch_state_no_rolling_next(),
+            mut delta in any_epoch_stats_update_v2(),
+        ) {
             delta.epoch = entity.rolling.epoch().expect("generated at epoch position");
             assert_delta_roundtrip(Some(entity), delta);
         }
