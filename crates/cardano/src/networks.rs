@@ -48,6 +48,8 @@ pub struct KnownNetwork {
     load_genesis: fn() -> Genesis,
     /// The embedded Byron, Shelley, Alonzo and Conway files.
     genesis_files: [&'static [u8]; 4],
+    /// The embedded Dijkstra genesis file, when published for this network.
+    dijkstra_genesis: Option<&'static [u8]>,
 }
 
 const OFFICIAL_STELAE_USER: &str = "stelae";
@@ -91,6 +93,7 @@ pub static MAINNET: KnownNetwork = KnownNetwork {
         include::mainnet::ALONZO,
         include::mainnet::CONWAY,
     ],
+    dijkstra_genesis: None,
 };
 
 pub static PREPROD: KnownNetwork = KnownNetwork {
@@ -125,6 +128,7 @@ pub static PREPROD: KnownNetwork = KnownNetwork {
         include::preprod::ALONZO,
         include::preprod::CONWAY,
     ],
+    dijkstra_genesis: None,
 };
 
 pub static PREVIEW: KnownNetwork = KnownNetwork {
@@ -159,6 +163,7 @@ pub static PREVIEW: KnownNetwork = KnownNetwork {
         include::preview::ALONZO,
         include::preview::CONWAY,
     ],
+    dijkstra_genesis: Some(include::preview::DIJKSTRA),
 };
 
 static ALL: [&KnownNetwork; 3] = [&MAINNET, &PREPROD, &PREVIEW];
@@ -194,9 +199,19 @@ impl KnownNetwork {
         Hasher::<256>::hash(shelley) == genesis.shelley_hash
     }
 
+    /// The genesis file paths in `root` for every genesis file this network
+    /// embeds.
+    pub fn genesis_paths_in(&self, root: &Path) -> GenesisConfig {
+        let mut files = GenesisConfig::in_dir(root);
+        if self.dijkstra_genesis.is_some() {
+            files.dijkstra_path = Some(root.join("dijkstra.json"));
+        }
+        files
+    }
+
     /// Writes the embedded genesis files into `root`.
     pub fn save_genesis(&self, root: &Path) -> std::io::Result<()> {
-        self.save_genesis_to(&GenesisConfig::in_dir(root))
+        self.save_genesis_to(&self.genesis_paths_in(root))
     }
 
     /// Writes the embedded genesis files to `files`' paths, creating their
@@ -216,12 +231,20 @@ impl KnownNetwork {
             }
         };
 
-        for (path, bytes) in paths.into_iter().zip(self.genesis_files) {
+        let write_one = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
             if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).map_err(named(dir))?;
             }
 
-            std::fs::write(path, bytes).map_err(named(path))?;
+            std::fs::write(path, bytes).map_err(named(path))
+        };
+
+        for (path, bytes) in paths.into_iter().zip(self.genesis_files) {
+            write_one(path, bytes)?;
+        }
+
+        if let (Some(path), Some(bytes)) = (files.dijkstra_path.as_deref(), self.dijkstra_genesis) {
+            write_one(path, bytes)?;
         }
 
         Ok(())
@@ -322,6 +345,7 @@ impl<'a> ResolvedNetwork<'a> {
                     &files.shelley_path,
                     &files.alonzo_path,
                     &files.conway_path,
+                    files.dijkstra_path.as_deref(),
                     files.force_protocol,
                 )
                 .map_err(ChainError::GenesisFiles)?;

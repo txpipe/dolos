@@ -13,9 +13,9 @@ use dolos_cardano::networks::{KnownNetwork, ResolvedNetwork};
 use dolos_core::compat::SUPPORTED_CONTRACTS;
 use dolos_core::config::{
     load, load_checked, override_variables, ArchiveStoreConfig, CacheConfig, ChainConfig,
-    ConfigError, CustomUtxo, FjallPreset, GenesisConfig, HealthConfig, HistoryConfig, HistoryMode,
-    HistoryWindow, LoggingConfig, MempoolConfig, Protocol, RetryConfig, RootConfig,
-    StateStoreConfig, StoreType, SyncConfig, TelemetryConfig, UpstreamConfig, MIGRATION_GUIDE_URL,
+    ConfigError, CustomUtxo, FjallPreset, HealthConfig, HistoryConfig, HistoryMode, HistoryWindow,
+    LoggingConfig, MempoolConfig, Protocol, RetryConfig, RootConfig, StateStoreConfig, StoreType,
+    SyncConfig, TelemetryConfig, UpstreamConfig, MIGRATION_GUIDE_URL,
 };
 use dolos_core::Genesis;
 use serial_test::serial;
@@ -606,40 +606,32 @@ fn an_invalid_log_filter_stops_every_command_before_its_stores() {
     assert!(!output.status.success());
 }
 
-/// The embedded Byron, Shelley, Alonzo and Conway files of a known network.
-fn embedded_genesis(network: &str) -> [(&'static str, &'static [u8]); 4] {
+/// The embedded genesis files of a known network.
+fn embedded_genesis(network: &str) -> Vec<(&'static str, &'static [u8])> {
     use dolos_cardano::include::{mainnet, preprod, preview};
 
-    let files = match network {
-        "mainnet" => [
-            mainnet::BYRON,
-            mainnet::SHELLEY,
-            mainnet::ALONZO,
-            mainnet::CONWAY,
+    match network {
+        "mainnet" => vec![
+            ("byron.json", mainnet::BYRON),
+            ("shelley.json", mainnet::SHELLEY),
+            ("alonzo.json", mainnet::ALONZO),
+            ("conway.json", mainnet::CONWAY),
         ],
-        "preprod" => [
-            preprod::BYRON,
-            preprod::SHELLEY,
-            preprod::ALONZO,
-            preprod::CONWAY,
+        "preprod" => vec![
+            ("byron.json", preprod::BYRON),
+            ("shelley.json", preprod::SHELLEY),
+            ("alonzo.json", preprod::ALONZO),
+            ("conway.json", preprod::CONWAY),
         ],
-        "preview" => [
-            preview::BYRON,
-            preview::SHELLEY,
-            preview::ALONZO,
-            preview::CONWAY,
+        "preview" => vec![
+            ("byron.json", preview::BYRON),
+            ("shelley.json", preview::SHELLEY),
+            ("alonzo.json", preview::ALONZO),
+            ("conway.json", preview::CONWAY),
+            ("dijkstra.json", preview::DIJKSTRA),
         ],
         other => panic!("no embedded genesis for {other}"),
-    };
-
-    let [byron, shelley, alonzo, conway] = files;
-
-    [
-        ("byron.json", byron),
-        ("shelley.json", shelley),
-        ("alonzo.json", alonzo),
-        ("conway.json", conway),
-    ]
+    }
 }
 
 fn assert_embedded_genesis(dir: &Path, network: &str) {
@@ -737,7 +729,7 @@ fn write_genesis_refuses_naming_only_the_existing_files() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("conway.json"), "{stderr}");
 
-    for name in ["byron.json", "shelley.json", "alonzo.json"] {
+    for name in ["byron.json", "shelley.json", "alonzo.json", "dijkstra.json"] {
         assert!(!stderr.contains(name), "{name}: {stderr}");
     }
 
@@ -825,6 +817,7 @@ fn fingerprint(genesis: &Genesis) -> impl PartialEq + std::fmt::Debug {
         genesis.shelley_hash,
         genesis.conway.committee_min_size,
         committee,
+        genesis.dijkstra.clone(),
     )
 }
 
@@ -834,7 +827,7 @@ fn fingerprint(genesis: &Genesis) -> impl PartialEq + std::fmt::Debug {
 fn every_known_network_saves_the_genesis_it_embeds() {
     for network in KnownNetwork::all() {
         let dir = tempfile::tempdir().unwrap();
-        let files = GenesisConfig::in_dir(&dir.path().join("genesis"));
+        let files = network.genesis_paths_in(&dir.path().join("genesis"));
 
         network.save_genesis_to(&files).unwrap();
 
@@ -843,6 +836,7 @@ fn every_known_network_saves_the_genesis_it_embeds() {
             &files.shelley_path,
             &files.alonzo_path,
             &files.conway_path,
+            files.dijkstra_path.as_deref(),
             None,
         )
         .unwrap();
@@ -866,6 +860,53 @@ fn a_missing_genesis_file_is_named() {
 
     let shelley = dir.path().join("./genesis/shelley.json");
     assert!(found.contains(&shelley.display().to_string()), "{found}");
+}
+
+#[test]
+#[serial]
+fn custom_config_loads_optional_dijkstra_genesis_and_names_it_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let genesis_dir = dir.path().join("genesis");
+    dolos_cardano::networks::PREVIEW
+        .save_genesis(&genesis_dir)
+        .unwrap();
+
+    // Without dijkstra_path: existing configuration shape stays valid.
+    let base_toml = std::fs::read_to_string(fixture("custom.toml"))
+        .unwrap()
+        .replace("magic = 42", "magic = 2");
+    let config_path = dir.path().join("dolos.toml");
+    std::fs::write(&config_path, &base_toml).unwrap();
+
+    let loaded = load(Some(&config_path)).unwrap();
+    let genesis = ResolvedNetwork::resolve(&loaded.chain)
+        .unwrap()
+        .genesis()
+        .unwrap();
+    assert!(genesis.dijkstra.is_none());
+
+    // With dijkstra_path pointing to the saved Preview file: loads identically.
+    let with_dijkstra = base_toml.replace(
+        "conway_path = \"./genesis/conway.json\"",
+        "conway_path = \"./genesis/conway.json\"\ndijkstra_path = \"./genesis/dijkstra.json\"",
+    );
+    std::fs::write(&config_path, &with_dijkstra).unwrap();
+
+    let loaded = load(Some(&config_path)).unwrap();
+    let genesis = ResolvedNetwork::resolve(&loaded.chain)
+        .unwrap()
+        .genesis()
+        .unwrap();
+    assert_eq!(
+        genesis.dijkstra,
+        dolos_cardano::networks::PREVIEW.genesis().dijkstra
+    );
+
+    // When the configured dijkstra_path file is missing, the error names it.
+    std::fs::remove_file(genesis_dir.join("dijkstra.json")).unwrap();
+    let found = rejection(&config_path);
+    let dijkstra = dir.path().join("./genesis/dijkstra.json");
+    assert!(found.contains(&dijkstra.display().to_string()), "{found}");
 }
 
 #[test]

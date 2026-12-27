@@ -337,6 +337,7 @@ fn sync_across_sealed_epochs_from(
         &files.shelley_path,
         &files.alonzo_path,
         &files.conway_path,
+        files.dijkstra_path.as_deref(),
         files.force_protocol,
     )
     .unwrap();

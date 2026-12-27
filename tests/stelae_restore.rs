@@ -1984,3 +1984,60 @@ fn bootstrap_refuses_stores_another_writer_touched() {
     assert_eq!(wal_tip(&node), None);
     refused("the state's cursor is at");
 }
+
+/// Restoring into pre-existing empty `v2-beta.1` format-1 stores (as an older
+/// bootstrap that failed before writing leaves behind) succeeds and raises both
+/// stores' recorded format to `STORE_FORMAT`.
+#[test]
+fn bootstrap_into_empty_format_1_stores_raises_recorded_format() {
+    use dolos_core::compat::STORE_FORMAT;
+
+    let origin = Node::new();
+    origin.sync();
+    origin.stand_at_boundary();
+    let before = Contents::read(&origin);
+    before.assert_populated();
+
+    let snapshot = origin.root.path().join("snapshot");
+    origin.write_snapshot(&snapshot);
+
+    let restored = Node::new();
+    let state_path = restored.config.storage.state_path().unwrap();
+    let archive_path = restored.config.storage.archive_path().unwrap();
+    std::fs::create_dir_all(&state_path).unwrap();
+    std::fs::create_dir_all(&archive_path).unwrap();
+
+    {
+        let state =
+            dolos_fjall::StateStore::open(&state_path, dolos_fjall::Preset::Standard).unwrap();
+        state.record_identity("v2-beta.1", 1).unwrap();
+        state.shutdown().unwrap();
+
+        let archive = dolos_fjall::archive::ArchiveStore::open(
+            dolos_cardano::model::build_log_schema(),
+            &archive_path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        archive.record_identity("v2-beta.1", 1).unwrap();
+        archive.shutdown().unwrap();
+    }
+
+    assert_ok(&restored.bootstrap_from(&format!("file://{}", snapshot.display())));
+    assert_eq!(Contents::read(&restored), before);
+    assert_ok(&restored.run(&["data", "status"]));
+
+    let stores =
+        dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&restored.config).unwrap();
+    assert_eq!(
+        stores.state.identity().unwrap().as_deref(),
+        Some("v2-beta.1")
+    );
+    assert_eq!(stores.state.format().unwrap(), Some(STORE_FORMAT));
+    assert_eq!(
+        stores.archive.identity().unwrap().as_deref(),
+        Some("v2-beta.1")
+    );
+    assert_eq!(stores.archive.format().unwrap(), Some(STORE_FORMAT));
+}

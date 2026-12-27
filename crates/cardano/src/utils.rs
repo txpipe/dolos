@@ -86,11 +86,14 @@ pub fn gcd(mut a: u64, mut b: u64) -> u64 {
 }
 
 pub fn load_genesis(path: &std::path::Path) -> Genesis {
+    let dijkstra = path.join("dijkstra.json");
+
     Genesis::from_file_paths(
         path.join("byron.json"),
         path.join("shelley.json"),
         path.join("alonzo.json"),
         path.join("conway.json"),
+        dijkstra.exists().then_some(dijkstra.as_path()),
         None,
     )
     .unwrap()

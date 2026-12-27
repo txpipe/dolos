@@ -2843,3 +2843,273 @@ fn a_whole_restore_reports_every_record_the_document_carries() {
         "records reported, against what the document says the layers hold"
     );
 }
+
+/// Restoring a snapshot that holds Dijkstra protocol parameter variants into
+/// existing `v2-beta.1` format-1 stores raises both stores' recorded format to
+/// `STORE_FORMAT` before opaque bytes become durable — on an empty target, on
+/// an interrupted restore before completion, and on a resumed restore whose
+/// epoch layers were already checkpointed by an older format-1 binary.
+#[test]
+fn restoring_new_parameter_values_into_format_1_stores_raises_format() {
+    use dolos_cardano::{EpochState, PParamValue};
+    use dolos_core::compat::STORE_FORMAT;
+
+    let domain: ToyDomain<MemoryStores> = harness();
+    let magic = magic_of(&domain);
+
+    let mut epoch = domain
+        .state()
+        .read_entity_typed::<EpochState>(&())
+        .unwrap()
+        .unwrap();
+    let updated = epoch
+        .pparams
+        .unwrap_live()
+        .clone()
+        .with(PParamValue::MaxRefScriptSizePerBlock(1_048_576))
+        .with(PParamValue::CostModelsPlutusV4(vec![10, 20, 30]));
+    epoch.pparams.replace(updated, epoch.number);
+
+    let sw = domain.state().start_writer().unwrap();
+    sw.write_entity_typed(&(), &epoch).unwrap();
+    sw.commit().unwrap();
+
+    let summary = dolos_cardano::eras::load_chain_summary_from_state(domain.state()).unwrap();
+    let aw = domain.archive().start_writer().unwrap();
+    aw.write_log_typed(summary.epoch_start(0), &(), &epoch)
+        .unwrap();
+    aw.commit().unwrap();
+
+    let snapshot_dir = tempfile::tempdir().unwrap();
+    export_to(snapshot_dir.path(), &domain);
+
+    // 1. Empty existing `v2-beta.1` format-1 stores (as a failed older bootstrap
+    //    leaves them) raise to `STORE_FORMAT` on restore and survive reopen without
+    //    shutdown.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state");
+        let archive_path = dir.path().join("archive");
+
+        {
+            let state =
+                dolos_fjall::StateStore::open(&state_path, dolos_fjall::Preset::Standard).unwrap();
+            let archive = dolos_fjall::archive::ArchiveStore::open(
+                dolos_cardano::model::build_log_schema(),
+                &archive_path,
+                None,
+                dolos_fjall::Preset::Standard,
+            )
+            .unwrap();
+            state.record_identity("v2-beta.1", 1).unwrap();
+            archive.record_identity("v2-beta.1", 1).unwrap();
+            assert!(!state.holds_data().unwrap());
+            assert!(!archive.holds_data().unwrap());
+
+            let snap = resolved(snapshot_dir.path());
+            let blocks = beside(snapshot_dir.path());
+            let plan = restore::plan(chain(&snap), blocks_chain(&blocks), magic, None).unwrap();
+            let index = snap.blob_index().unwrap();
+            restore::restore(
+                &snap,
+                &index,
+                paired(&blocks),
+                &plan,
+                restore::Target::new(&archive, &state),
+                default_budget(),
+                restore::DEFAULT_READ_AHEAD,
+                &mut Checkpoint::none(),
+                &Observer::silent(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                (state.format().unwrap(), archive.format().unwrap()),
+                (Some(STORE_FORMAT), Some(STORE_FORMAT))
+            );
+            assert_eq!(
+                (
+                    state.identity().unwrap().as_deref(),
+                    archive.identity().unwrap().as_deref(),
+                ),
+                (Some("v2-beta.1"), Some("v2-beta.1"))
+            );
+        }
+
+        // Reopen without shutdown to verify format markers and Dijkstra values
+        // are durable on disk.
+        let state =
+            dolos_fjall::StateStore::open(&state_path, dolos_fjall::Preset::Standard).unwrap();
+        let archive = dolos_fjall::archive::ArchiveStore::open(
+            dolos_cardano::model::build_log_schema(),
+            &archive_path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (state.format().unwrap(), archive.format().unwrap()),
+            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+        );
+        assert_eq!(
+            (
+                state.identity().unwrap().as_deref(),
+                archive.identity().unwrap().as_deref(),
+            ),
+            (Some("v2-beta.1"), Some("v2-beta.1"))
+        );
+
+        let restored_state = state.read_entity_typed::<EpochState>(&()).unwrap().unwrap();
+        assert_eq!(
+            restored_state
+                .pparams
+                .unwrap_live()
+                .max_ref_script_size_per_block(),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            restored_state.pparams.unwrap_live().cost_models_plutus_v4(),
+            Some(vec![10, 20, 30])
+        );
+        let restored_logs: Vec<_> = archive
+            .iter_logs_typed::<EpochState>(None)
+            .unwrap()
+            .map(|r| r.unwrap().2)
+            .collect();
+        assert!(restored_logs.iter().any(|e| e
+            .pparams
+            .unwrap_live()
+            .max_ref_script_size_per_block()
+            == Some(1_048_576)));
+    }
+
+    // 2. Interrupted restore (fails at state-epochs after archive logs landed):
+    //    both stores already carry `STORE_FORMAT` before completion, and resume
+    //    finishes cleanly.
+    {
+        let storage = tempfile::tempdir().unwrap();
+        let blank = Blank::<FjallStores>::open();
+        blank.state().record_identity("v2-beta.1", 1).unwrap();
+        blank.archive.record_identity("v2-beta.1", 1).unwrap();
+
+        let snap = resolved(snapshot_dir.path());
+        let blocks = beside(snapshot_dir.path());
+        let plan = restore::plan(chain(&snap), blocks_chain(&blocks), magic, None).unwrap();
+        let stop_at = plan
+            .tip_layers()
+            .find(|layer| layer.kind == "state-epochs")
+            .unwrap()
+            .diff_id;
+
+        let err = restore_checkpointed(
+            snapshot_dir.path(),
+            storage.path(),
+            magic,
+            &blank,
+            false,
+            Some(stop_at),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("the machine went away"), "{err}");
+        assert_eq!(blank.state().read_cursor().unwrap(), None);
+        assert_eq!(
+            (
+                blank.state().format().unwrap(),
+                blank.archive.format().unwrap(),
+            ),
+            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+        );
+
+        restore_checkpointed(
+            snapshot_dir.path(),
+            storage.path(),
+            magic,
+            &blank,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                blank.state().format().unwrap(),
+                blank.archive.format().unwrap(),
+            ),
+            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+        );
+    }
+
+    // 3. Resumed restore where an older format-1 binary already wrote and
+    //    checkpointed every epoch layer: resuming skips all archive layers yet
+    //    still raises both archive and state to `STORE_FORMAT`.
+    {
+        let storage = tempfile::tempdir().unwrap();
+        let blank = Blank::<FjallStores>::open();
+        blank.state().record_identity("v2-beta.1", 1).unwrap();
+        blank.archive.record_identity("v2-beta.1", 1).unwrap();
+
+        let snap = resolved(snapshot_dir.path());
+        let blocks = beside(snapshot_dir.path());
+        let plan = restore::plan(chain(&snap), blocks_chain(&blocks), magic, None).unwrap();
+        let stop_at = plan.tip_layers().next().unwrap().diff_id;
+
+        let _ = restore_checkpointed(
+            snapshot_dir.path(),
+            storage.path(),
+            magic,
+            &blank,
+            false,
+            Some(stop_at),
+        )
+        .unwrap_err();
+
+        // Simulate an older format-1 binary having left both stores at format 1
+        // with every epoch layer already recorded in the progress file.
+        let epoch_layer_count = plan.immutable_layers().count();
+        assert!(epoch_layer_count > 0);
+        let progress = RestoreProgress::load(&progress_path_in(storage.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.completed.len(), epoch_layer_count);
+
+        blank.state().record_identity("v2-beta.1", 1).unwrap();
+        blank.archive.record_identity("v2-beta.1", 1).unwrap();
+        assert_eq!(
+            (
+                blank.state().format().unwrap(),
+                blank.archive.format().unwrap(),
+            ),
+            (Some(1), Some(1))
+        );
+
+        let resumed = restore_checkpointed(
+            snapshot_dir.path(),
+            storage.path(),
+            magic,
+            &blank,
+            true,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(resumed.layers_skipped, epoch_layer_count);
+        assert_eq!(
+            (
+                blank.state().format().unwrap(),
+                blank.archive.format().unwrap(),
+            ),
+            (Some(STORE_FORMAT), Some(STORE_FORMAT))
+        );
+        let restored_logs: Vec<_> = blank
+            .archive
+            .iter_logs_typed::<EpochState>(None)
+            .unwrap()
+            .map(|r| r.unwrap().2)
+            .collect();
+        assert!(restored_logs.iter().any(|e| e
+            .pparams
+            .unwrap_live()
+            .max_ref_script_size_per_block()
+            == Some(1_048_576)));
+    }
+}

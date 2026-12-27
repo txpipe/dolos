@@ -190,6 +190,7 @@ mod tests {
             deltas: Default::default(),
             active_stake: None,
             finals: Default::default(),
+            era_transition: None,
         }
     }
 

@@ -30,6 +30,15 @@ use crate::{
     ProposalOutcome, ProposalState,
 };
 
+/// Whether a proposal action can change the active protocol version.
+fn carries_protocol_version(action: &ProposalAction) -> bool {
+    match action {
+        ProposalAction::HardFork(_) => true,
+        ProposalAction::ParamChange(set) => set.protocol_version().is_some(),
+        _ => false,
+    }
+}
+
 /// DRep votes standing at `cutoff` that the ledger still held when the
 /// snapshot was taken: only DReps in the snapshot, and only votes cast
 /// strictly after the DRep's newest deregistration. Deregistering removes a
@@ -55,6 +64,87 @@ fn snapshot_drep_votes(
 }
 
 impl BoundaryWork {
+    /// Apply protocol-version updates from `enacted` onto a copy of `base` in
+    /// enactment order, matching `enactment_deltas` + `PParamsUpdate::apply`.
+    fn apply_enacted_protocol_versions<'a>(
+        base: &crate::ShallowEpochValue<crate::PParamsSet>,
+        enacted: impl IntoIterator<Item = &'a ProposalAction>,
+    ) -> crate::ShallowEpochValue<crate::PParamsSet> {
+        let mut projected = base.clone();
+
+        for action in enacted {
+            match action {
+                ProposalAction::HardFork(version) => {
+                    projected
+                        .scheduled_or_default()
+                        .set(crate::PParamValue::ProtocolVersion(*version));
+                }
+                ProposalAction::ParamChange(pparams) => {
+                    if let Some(version) = pparams.protocol_version() {
+                        projected
+                            .scheduled_or_default()
+                            .set(crate::PParamValue::ProtocolVersion(version));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        projected
+    }
+
+    /// Read-only preflight run before EWRAP writes anything to state or
+    /// archive: project any protocol transition already scheduled on
+    /// `EpochState` or enacted by this boundary's ratification, and reject an
+    /// unsupported bump or missing Dijkstra genesis before the first shard
+    /// mutates storage.
+    pub fn validate_protocol_transition<D: Domain>(
+        state: &D::State,
+        genesis: Arc<Genesis>,
+    ) -> Result<(), ChainError> {
+        let epoch = crate::load_epoch::<D>(state)?;
+        let mut projected = epoch.pparams.clone();
+
+        if !epoch.ewrap_finalized {
+            let mut pending_version_change = false;
+
+            for record in state.iter_entities_typed::<ProposalState>(None)? {
+                let (_, proposal) = record?;
+                if proposal.is_unresolved_at_close(epoch.number)
+                    && carries_protocol_version(&proposal.action)
+                {
+                    pending_version_change = true;
+                    break;
+                }
+            }
+
+            if pending_version_change {
+                let mut boundary = Self::new_empty::<D>(state, genesis.clone())?;
+                boundary.run_ratification::<D>(state)?;
+
+                let mut enacted_actions = Vec::new();
+                for id in &boundary.ratification().enactment_order {
+                    if let Some(proposal) = state.read_entity_typed::<ProposalState>(id)? {
+                        enacted_actions.push(proposal.action);
+                    }
+                }
+
+                projected =
+                    Self::apply_enacted_protocol_versions(&epoch.pparams, enacted_actions.iter());
+            }
+        }
+
+        if let Some(transition) = projected.era_transition() {
+            crate::forks::validate_pparams_transition(
+                transition.prev_version.into(),
+                transition.new_version.into(),
+                &genesis,
+            )?;
+        }
+
+        Ok(())
+    }
+
     /// Construct an empty `BoundaryWork` with the small globals every phase
     /// needs (ending_state, chain summary, active protocol, genesis,
     /// incentives).
@@ -979,6 +1069,21 @@ impl BoundaryWork {
         // `reDRepState` is the map it populates.
         boundary.run_ratification::<D>(state)?;
         boundary.load_proposal_data::<D>(state)?;
+
+        let enacted_actions = boundary
+            .ratification()
+            .enactment_order
+            .iter()
+            .filter_map(|id| boundary.enacting_proposals.get(id).map(|(p, _)| &p.action));
+        let projected =
+            Self::apply_enacted_protocol_versions(&boundary.ending_state.pparams, enacted_actions);
+        if let Some(transition) = projected.era_transition() {
+            crate::forks::validate_pparams_transition(
+                transition.prev_version.into(),
+                transition.new_version.into(),
+                &boundary.genesis,
+            )?;
+        }
 
         boundary.compute_ewrap_deltas::<D>(state)?;
 

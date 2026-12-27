@@ -291,8 +291,20 @@ entity_boilerplate!(
     ProposalState,
     "proposals",
     state = ProposalKey,
-    log = ProposalKey
+    log = ProposalKey,
+    format = ProposalState::min_store_format
 );
+
+impl ProposalState {
+    /// Minimum persistent store internal format required to decode this
+    /// proposal (determined by any parameter-change variants it carries).
+    pub fn min_store_format(&self) -> u32 {
+        match &self.action {
+            ProposalAction::ParamChange(set) => set.required_store_format(),
+            _ => 1,
+        }
+    }
+}
 
 /// A resolved proposal's final row drops its vote maps: the ledger stops
 /// reading them at resolution, and the votes route reads the votes from the
