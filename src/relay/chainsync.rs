@@ -222,8 +222,14 @@ pub async fn handle_session<D: Domain, C: CancelToken>(
     };
 
     tokio::select! {
-        _ = session.process_requests() => {
-            info!("peer ended protocol");
+        res = session.process_requests() => {
+            match res {
+                Ok(()) => info!("peer ended protocol"),
+                Err(err) => {
+                    warn!(%err, "chainsync session ended with error");
+                    return Err(ServeError::Internal(err.into()));
+                }
+            }
         },
         _ = cancel.cancelled() => {
             info!("protocol was cancelled");
