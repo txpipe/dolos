@@ -7,14 +7,13 @@ use blockfrost_openapi::models::{
     asset_utxo_content_inner::AssetUtxoContentInner, script_utxos_inner::ScriptUtxosInner,
     tx_content_utxo_outputs_inner::TxContentUtxoOutputsInner,
 };
-use dolos_cardano::pallas_extras;
 use dolos_core::{async_query::BlockRefMeta, TxHash, TxoIdx, TxoRef};
 use pallas::{
     codec::minicbor,
     ledger::{
         addresses::Address,
-        primitives::conway::{DatumOption, ScriptRef},
-        traverse::{MultiEraOutput, OriginalHash},
+        primitives::conway::DatumOption,
+        traverse::{MultiEraOutput, MultiEraScriptRef, OriginalHash},
     },
 };
 use std::ops::Deref;
@@ -30,11 +29,17 @@ impl IntoModel<String> for Result<Address, pallas::ledger::addresses::Error> {
     }
 }
 
-impl<'a> IntoModel<String> for ScriptRef<'a> {
+impl<'a> IntoModel<String> for MultiEraScriptRef<'a> {
     type SortKey = ();
 
     fn into_model(self) -> Result<String, StatusCode> {
-        Ok(pallas_extras::script_ref_hash(&self).to_string())
+        match self {
+            MultiEraScriptRef::Conway(_) | MultiEraScriptRef::Dijkstra(_) => {
+                Ok(self.hash().to_string())
+            }
+            // `MultiEraScriptRef` is `#[non_exhaustive]`; no later era is defined yet.
+            _ => Ok(self.hash().to_string()),
+        }
     }
 }
 
@@ -106,11 +111,7 @@ impl<'a> IntoModel<TxContentUtxoOutputsInner> for UtxoOutputModelBuilder<'a> {
     type SortKey = u64;
 
     fn into_model(self) -> Result<TxContentUtxoOutputsInner, StatusCode> {
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-        )]
-        let script_ref = self.output.script_ref();
+        let script_ref = self.output.multi_era_script_ref();
 
         let out = TxContentUtxoOutputsInner {
             address: self.output.address().into_model()?,
@@ -153,11 +154,7 @@ impl<'a> IntoModel<AddressUtxoContentInner> for UtxoOutputModelBuilder<'a> {
     }
 
     fn into_model(self) -> Result<AddressUtxoContentInner, StatusCode> {
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-        )]
-        let script_ref = self.output.script_ref();
+        let script_ref = self.output.multi_era_script_ref();
 
         let out = AddressUtxoContentInner {
             address: self.output.address().into_model()?,
@@ -204,11 +201,7 @@ impl<'a> IntoModel<ScriptUtxosInner> for UtxoOutputModelBuilder<'a> {
     }
 
     fn into_model(self) -> Result<ScriptUtxosInner, StatusCode> {
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-        )]
-        let script_ref = self.output.script_ref();
+        let script_ref = self.output.multi_era_script_ref();
 
         let out = ScriptUtxosInner {
             address: self.output.address().into_model()?,
@@ -278,11 +271,7 @@ impl<'a> IntoModel<AssetUtxoContentInner> for UtxoOutputModelBuilder<'a> {
         let block_height = self.block_data.as_ref().map_or(0, |b| b.height);
         let block_time = self.block_time.unwrap_or_default();
 
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-        )]
-        let script_ref = self.output.script_ref();
+        let script_ref = self.output.multi_era_script_ref();
 
         let out = AssetUtxoContentInner {
             address: self.output.address().into_model()?,
@@ -383,5 +372,78 @@ mod tests {
         assert_eq!(model.block, "");
         assert_eq!(model.block_height, 0);
         assert_eq!(model.block_time, 0);
+    }
+
+    #[test]
+    fn utxo_models_expose_conway_and_dijkstra_reference_script_hashes() {
+        use pallas::{
+            codec::utils::{Bytes, CborWrap},
+            ledger::{
+                primitives::{
+                    conway::{self, PostAlonzoTransactionOutput, Value},
+                    dijkstra, PlutusScript,
+                },
+                traverse::{ComputeHash, Era},
+            },
+        };
+
+        let v2 = PlutusScript::<2>(Bytes::from(vec![0x4d, 0x01, 0x00]));
+        let conway_bytes = minicbor::to_vec(PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(conway::ScriptRef::PlutusV2Script(v2.clone()))),
+        })
+        .unwrap();
+        let conway_hash = v2.compute_hash().to_string();
+
+        let v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80]));
+        let dijkstra_bytes = minicbor::to_vec(dijkstra::PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: dijkstra::Value::Coin(1_500_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(dijkstra::ScriptRef::PlutusV4Script(v4.clone()))),
+        })
+        .unwrap();
+        let dijkstra_hash = v4.compute_hash().to_string();
+
+        for (era, bytes, expected_hash) in [
+            (Era::Conway, conway_bytes, conway_hash),
+            (Era::Dijkstra, dijkstra_bytes, dijkstra_hash),
+        ] {
+            let decode = || MultiEraOutput::decode(era, &bytes).unwrap();
+            let tx_out: TxContentUtxoOutputsInner =
+                UtxoOutputModelBuilder::from_output(Hash::from([0xaa; 32]), 0, decode())
+                    .into_model()
+                    .unwrap();
+            assert_eq!(
+                tx_out.reference_script_hash.as_deref(),
+                Some(expected_hash.as_str())
+            );
+
+            let addr_out: AddressUtxoContentInner =
+                UtxoOutputModelBuilder::from_output(Hash::from([0xaa; 32]), 0, decode())
+                    .into_model()
+                    .unwrap();
+            assert_eq!(
+                addr_out.reference_script_hash.as_deref(),
+                Some(expected_hash.as_str())
+            );
+
+            let script_out: ScriptUtxosInner =
+                UtxoOutputModelBuilder::from_output(Hash::from([0xaa; 32]), 0, decode())
+                    .into_model()
+                    .unwrap();
+            assert_eq!(script_out.reference_script_hash, expected_hash);
+
+            let asset_out: AssetUtxoContentInner =
+                UtxoOutputModelBuilder::from_output(Hash::from([0xaa; 32]), 0, decode())
+                    .into_model()
+                    .unwrap();
+            assert_eq!(
+                asset_out.reference_script_hash.as_deref(),
+                Some(expected_hash.as_str())
+            );
+        }
     }
 }

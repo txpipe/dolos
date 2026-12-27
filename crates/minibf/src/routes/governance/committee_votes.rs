@@ -20,7 +20,7 @@ use pallas::{
             conway::{Anchor, Vote, Voter},
             StakeCredential,
         },
-        traverse::{MultiEraBlock, MultiEraTx},
+        traverse::MultiEraBlock,
     },
 };
 
@@ -161,11 +161,7 @@ fn committee_casts_in_block<D: Domain>(
             continue;
         }
 
-        let MultiEraTx::Conway(conway) = &tx else {
-            continue;
-        };
-
-        let Some(procedures) = conway.transaction_body.voting_procedures.as_ref() else {
+        let Some(procedures) = tx.voting_procedures() else {
             continue;
         };
 

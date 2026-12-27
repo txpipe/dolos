@@ -16,7 +16,8 @@ use pallas::{
     crypto::hash::Hash,
     ledger::{
         addresses::Network,
-        primitives::{conway::GovAction, Epoch},
+        primitives::Epoch,
+        traverse::{MultiEraGovAction, MultiEraGovActionKind},
     },
 };
 
@@ -116,21 +117,26 @@ impl IntoModel<ProposalParameters> for ProposalParametersBuilder {
     }
 }
 
-fn governance_type_from_action(action: &GovAction) -> proposal::GovernanceType {
-    match action {
-        GovAction::ParameterChange(..) => proposal::GovernanceType::ParameterChange,
-        GovAction::HardForkInitiation(..) => proposal::GovernanceType::HardForkInitiation,
-        GovAction::TreasuryWithdrawals(..) => proposal::GovernanceType::TreasuryWithdrawals,
-        GovAction::NoConfidence(..) => proposal::GovernanceType::NoConfidence,
-        GovAction::UpdateCommittee(..) => proposal::GovernanceType::NewCommittee,
-        GovAction::NewConstitution(..) => proposal::GovernanceType::NewConstitution,
-        GovAction::Information => proposal::GovernanceType::InfoAction,
+fn governance_type_from_action(action: &MultiEraGovAction<'_>) -> proposal::GovernanceType {
+    match action.kind() {
+        MultiEraGovActionKind::ParameterChange(..) => proposal::GovernanceType::ParameterChange,
+        MultiEraGovActionKind::HardForkInitiation(..) => {
+            proposal::GovernanceType::HardForkInitiation
+        }
+        MultiEraGovActionKind::TreasuryWithdrawals(..) => {
+            proposal::GovernanceType::TreasuryWithdrawals
+        }
+        MultiEraGovActionKind::NoConfidence(..) => proposal::GovernanceType::NoConfidence,
+        MultiEraGovActionKind::UpdateCommittee(..) => proposal::GovernanceType::NewCommittee,
+        MultiEraGovActionKind::NewConstitution(..) => proposal::GovernanceType::NewConstitution,
+        MultiEraGovActionKind::Information => proposal::GovernanceType::InfoAction,
+        _ => proposal::GovernanceType::InfoAction,
     }
 }
 
 pub struct ProposalModelBuilder {
     pub state: ProposalState,
-    pub gov_action: Option<GovAction>,
+    pub gov_action: Option<MultiEraGovAction<'static>>,
     pub network: Network,
     pub current_epoch: Epoch,
 }
