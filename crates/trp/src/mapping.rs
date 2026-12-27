@@ -4,10 +4,13 @@ use tx3_resolver::{Expression, StructExpr};
 
 use dolos_core::{EraCbor, TxoRef, UtxoValue};
 use pallas::{
-    codec::{minicbor, utils::KeyValuePairs},
+    codec::utils::KeyValuePairs,
     ledger::{
         primitives::{conway::DatumOption, BigInt, Constr, PlutusData},
-        traverse::{Era, MultiEraAsset, MultiEraOutput, MultiEraPolicyAssets, MultiEraValue},
+        traverse::{
+            Era, MultiEraAsset, MultiEraOutput, MultiEraPolicyAssets, MultiEraScriptRef,
+            MultiEraValue,
+        },
     },
 };
 
@@ -136,16 +139,15 @@ pub fn into_tx3_utxo(
     // compiler can read the reference script's Plutus language directly from
     // its tag. We must NOT store only the inner script body, which would drop
     // the language tag.
-    #[allow(
-        deprecated,
-        reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-    )]
     let script = parsed
-        .script_ref()
-        .map(|script_ref| minicbor::to_vec(&script_ref))
-        .transpose()
-        .map_err(|e| tx3_resolver::Error::StoreError(e.to_string()))?
-        .map(Expression::Bytes);
+        .multi_era_script_ref()
+        .and_then(|script_ref| match script_ref {
+            MultiEraScriptRef::Conway(_) | MultiEraScriptRef::Dijkstra(_) => {
+                Some(Expression::Bytes(script_ref.encode()))
+            }
+            // `MultiEraScriptRef` is `#[non_exhaustive]`; skip unknown future eras.
+            _ => None,
+        });
 
     Ok(tx3_resolver::Utxo {
         r#ref,
@@ -154,4 +156,59 @@ pub fn into_tx3_utxo(
         assets,
         script,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pallas::{
+        codec::{
+            minicbor,
+            utils::{Bytes, CborWrap},
+        },
+        crypto::hash::Hash,
+        ledger::primitives::{
+            conway::{self, PostAlonzoTransactionOutput, Value},
+            dijkstra, PlutusScript,
+        },
+    };
+
+    #[test]
+    fn into_tx3_utxo_preserves_conway_and_dijkstra_script_ref_cbor() {
+        let v2_script = conway::ScriptRef::PlutusV2Script(PlutusScript::<2>(Bytes::from(vec![
+            0x4d, 0x01, 0x00,
+        ])));
+        let v2_cbor = minicbor::to_vec(&v2_script).unwrap();
+        let conway_out = minicbor::to_vec(PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: Value::Coin(2_000_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(v2_script)),
+        })
+        .unwrap();
+
+        let v4_script = dijkstra::ScriptRef::PlutusV4Script(PlutusScript::<4>(Bytes::from(vec![
+            0xd8, 0x79, 0x80,
+        ])));
+        let v4_cbor = minicbor::to_vec(&v4_script).unwrap();
+        let dijkstra_out = minicbor::to_vec(dijkstra::PostAlonzoTransactionOutput {
+            address: vec![0x60; 29].into(),
+            value: dijkstra::Value::Coin(2_000_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(v4_script)),
+        })
+        .unwrap();
+
+        for (era, out_cbor, expected_script_cbor) in [
+            (u16::from(Era::Conway), conway_out, v2_cbor),
+            (u16::from(Era::Dijkstra), dijkstra_out, v4_cbor),
+        ] {
+            let utxo = into_tx3_utxo(
+                TxoRef(Hash::from([0xaa; 32]), 0),
+                Arc::new(UtxoValue::new(EraCbor(era, out_cbor), None)),
+            )
+            .unwrap();
+            assert_eq!(utxo.script, Some(Expression::Bytes(expected_script_cbor)));
+        }
+    }
 }

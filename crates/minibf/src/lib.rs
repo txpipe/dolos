@@ -6,6 +6,8 @@ use dolos_cardano::model::{
 
 use dolos_core::{config::MinibfConfig, CancelToken, Domain, ServeError, SubmitExt};
 
+#[cfg(test)]
+mod dijkstra_tests;
 mod drep_delegators;
 mod error;
 mod facade;

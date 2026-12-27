@@ -41,6 +41,17 @@ impl<D: Domain> Deref for Facade<D> {
     }
 }
 
+fn map_script_language(language: CardanoLanguage) -> Option<types::ScriptLanguage> {
+    match language {
+        CardanoLanguage::Native => Some(types::ScriptLanguage::Native),
+        CardanoLanguage::PlutusV1 => Some(types::ScriptLanguage::PlutusV1),
+        CardanoLanguage::PlutusV2 => Some(types::ScriptLanguage::PlutusV2),
+        CardanoLanguage::PlutusV3 => Some(types::ScriptLanguage::PlutusV3),
+        // Kupo has no language string for PlutusV4 yet; leave it out.
+        CardanoLanguage::PlutusV4 => None,
+    }
+}
+
 impl<D: Domain> Facade<D> {
     pub fn query(&self) -> AsyncQueryFacade<D>
     where
@@ -62,18 +73,13 @@ impl<D: Domain> Facade<D> {
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        Ok(script.map(|data| {
-            let language = match data.language {
-                CardanoLanguage::Native => types::ScriptLanguage::Native,
-                CardanoLanguage::PlutusV1 => types::ScriptLanguage::PlutusV1,
-                CardanoLanguage::PlutusV2 => types::ScriptLanguage::PlutusV2,
-                CardanoLanguage::PlutusV3 => types::ScriptLanguage::PlutusV3,
-            };
+        Ok(script.and_then(|data| {
+            let language = map_script_language(data.language)?;
 
-            types::Script {
+            Some(types::Script {
                 language,
                 script: hex::encode(data.script),
-            }
+            })
         }))
     }
 
@@ -250,4 +256,30 @@ pub(crate) fn bad_request(hint: impl Into<String>) -> Response {
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_script_language_maps_conway_and_omits_plutus_v4() {
+        assert_eq!(
+            map_script_language(CardanoLanguage::Native),
+            Some(types::ScriptLanguage::Native)
+        );
+        assert_eq!(
+            map_script_language(CardanoLanguage::PlutusV1),
+            Some(types::ScriptLanguage::PlutusV1)
+        );
+        assert_eq!(
+            map_script_language(CardanoLanguage::PlutusV2),
+            Some(types::ScriptLanguage::PlutusV2)
+        );
+        assert_eq!(
+            map_script_language(CardanoLanguage::PlutusV3),
+            Some(types::ScriptLanguage::PlutusV3)
+        );
+        assert_eq!(map_script_language(CardanoLanguage::PlutusV4), None);
+    }
 }

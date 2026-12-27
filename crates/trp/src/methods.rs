@@ -50,6 +50,9 @@ pub async fn trp_resolve<D: Domain>(
 
 fn apply_witnesses(original: &[u8], witnesses: &[TxWitness]) -> Result<Vec<u8>, Error> {
     let tx = pallas::ledger::traverse::MultiEraTx::decode(original)?;
+    if tx.era() == pallas::ledger::traverse::Era::Dijkstra {
+        return Err(dolos_core::ChainError::UnsupportedTxSubmission("Dijkstra").into());
+    }
 
     let mut tx = tx.as_conway().ok_or(Error::UnsupportedTxEra)?.to_owned();
 
@@ -648,5 +651,125 @@ pub(crate) mod tests {
         let tx_hash: pallas::crypto::hash::Hash<32> = tx_hash_bytes.as_slice().into();
         let status = MempoolStore::check_status(context.domain.mempool(), &tx_hash);
         assert_eq!(status.stage, MempoolTxStage::Pending);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_and_submit_with_protocol_12_params() {
+        use dolos_cardano::{load_epoch, model::EraState, EraBoundary, PParamValue};
+        use dolos_core::StateWriter as _;
+
+        let context = setup_test_context().await;
+
+        let mut epoch = load_epoch::<ToyDomain>(context.domain.state()).unwrap();
+        let updated = epoch
+            .pparams
+            .unwrap_live()
+            .clone()
+            .with(PParamValue::ProtocolVersion((12, 0)))
+            .with(PParamValue::CostModelsPlutusV4(vec![10, 20, 30]))
+            .with(PParamValue::MaxRefScriptSizePerBlock(1_048_576));
+        epoch.pparams.replace(updated, epoch.number);
+
+        let writer = context.domain.state().start_writer().unwrap();
+        writer.write_entity_typed(&(), &epoch).unwrap();
+        writer
+            .write_entity_typed(
+                &12u16.into(),
+                &EraState {
+                    start: EraBoundary {
+                        epoch: epoch.number,
+                        slot: 0,
+                        timestamp: 0,
+                    },
+                    end: None,
+                    epoch_length: 86_400,
+                    slot_length: 1,
+                    protocol: 12,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        let args = json!({
+            "quantity": 2_000_000,
+            "sender": TestAddress::Carol.as_str().to_string(),
+            "receiver": TestAddress::Dave.as_str().to_string(),
+        });
+        let req = json!({
+            "tir": {
+                "version": "v1beta0",
+                "content": SUBJECT_PROTOCOL,
+                "encoding": "hex"
+            },
+            "args": args,
+            "env": {},
+        })
+        .to_string();
+        let resolved = trp_resolve(Params::new(Some(req.as_str())), context.clone())
+            .await
+            .expect("resolve under protocol 12");
+
+        let (sk, pk) = TestAddress::Carol.keypair();
+        let body_hash_bytes = hex::decode(&resolved.hash).unwrap();
+        let signature = sk.sign(&body_hash_bytes);
+
+        let submit_req = json!({
+            "tx": { "content": resolved.tx, "contentType": "hex" },
+            "witnesses": [{
+                "key": { "content": hex::encode(pk.as_ref()), "contentType": "hex" },
+                "signature": { "content": hex::encode(signature.as_ref()), "contentType": "hex" },
+                "type": "ed25519"
+            }]
+        })
+        .to_string();
+        let response = trp_submit(Params::new(Some(submit_req.as_str())), context.clone())
+            .await
+            .expect("conway tx submits under protocol 12");
+        assert!(!response.hash.is_empty());
+
+        let dijkstra_tx =
+            hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
+        let dijkstra_hex = hex::encode(&dijkstra_tx);
+        let expected_code = tx3_resolver::trp::errors::CODE_TX_NOT_ACCEPTED;
+        assert_ne!(
+            expected_code,
+            jsonrpsee::types::ErrorCode::InternalError.code()
+        );
+
+        let witnesses = json!([{
+            "key": { "content": hex::encode(pk.as_ref()), "contentType": "hex" },
+            "signature": { "content": hex::encode(signature.as_ref()), "contentType": "hex" },
+            "type": "ed25519"
+        }]);
+
+        for witness_list in [json!([]), witnesses] {
+            let bad_req = json!({
+                "tx": { "content": dijkstra_hex, "contentType": "hex" },
+                "witnesses": witness_list,
+            })
+            .to_string();
+            let err = trp_submit(Params::new(Some(bad_req.as_str())), context.clone())
+                .await
+                .expect_err("dijkstra tx should be refused");
+            assert!(
+                matches!(
+                    err,
+                    Error::Tx3Error(ref inner)
+                        if matches!(inner.as_ref(), tx3_resolver::Error::TxNotAccepted(_))
+                ),
+                "unexpected error variant: {err:?}"
+            );
+            let rpc_err = jsonrpsee::types::ErrorObjectOwned::from(err);
+            assert_eq!(
+                rpc_err.code(),
+                expected_code,
+                "unexpected rpc code: {rpc_err:?}"
+            );
+            assert!(
+                rpc_err.message().contains("Dijkstra")
+                    && rpc_err.message().contains("not supported yet"),
+                "unexpected message: {rpc_err:?}"
+            );
+        }
     }
 }

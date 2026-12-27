@@ -1,5 +1,3 @@
-use std::ops::Deref;
-
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -12,8 +10,7 @@ use dolos_cardano::model::{AccountState, ProposalState};
 use dolos_core::Domain;
 use pallas::ledger::{
     addresses::StakeAddress,
-    primitives::{alonzo::Certificate as AlonzoCert, conway::Certificate as ConwayCert},
-    traverse::{MultiEraCert, MultiEraTx},
+    traverse::{MultiEraCert, MultiEraCertKind, MultiEraTx},
 };
 
 use crate::{
@@ -40,22 +37,16 @@ fn build_registration<D: Domain>(
             .to_string())
     };
 
-    let (cred, is_registration, deposit) = match cert {
-        MultiEraCert::AlonzoCompatible(cert) => match cert.deref().deref() {
-            AlonzoCert::StakeRegistration(cred) => (cred, true, Some(key_deposit()?)),
-            AlonzoCert::StakeDeregistration(cred) => (cred, false, None),
-            _ => return Ok(None),
-        },
-        MultiEraCert::Conway(cert) => match cert.deref().deref() {
-            ConwayCert::StakeRegistration(cred) => (cred, true, Some(key_deposit()?)),
-            ConwayCert::StakeDeregistration(cred) => (cred, false, None),
-            ConwayCert::Reg(cred, coin) => (cred, true, Some(coin.to_string())),
-            ConwayCert::UnReg(cred, _) => (cred, false, None),
-            ConwayCert::StakeRegDeleg(cred, _, coin) => (cred, true, Some(coin.to_string())),
-            ConwayCert::VoteRegDeleg(cred, _, coin) => (cred, true, Some(coin.to_string())),
-            ConwayCert::StakeVoteRegDeleg(cred, _, _, coin) => (cred, true, Some(coin.to_string())),
-            _ => return Ok(None),
-        },
+    let (cred, is_registration, deposit) = match cert.kind() {
+        Some(MultiEraCertKind::StakeRegistration(cred)) => (cred, true, Some(key_deposit()?)),
+        Some(MultiEraCertKind::StakeDeregistration(cred)) => (cred, false, None),
+        Some(
+            MultiEraCertKind::Reg(cred, coin)
+            | MultiEraCertKind::StakeRegDeleg(cred, _, coin)
+            | MultiEraCertKind::VoteRegDeleg(cred, _, coin)
+            | MultiEraCertKind::StakeVoteRegDeleg(cred, _, _, coin),
+        ) => (cred, true, Some(coin.to_string())),
+        Some(MultiEraCertKind::UnReg(cred, _)) => (cred, false, None),
         _ => return Ok(None),
     };
 
@@ -244,7 +235,11 @@ mod tests {
         // vote in one go; the deposit differs from the genesis key deposit so
         // the test proves the cert's own coin is reported
         let cred = StakeCredential::AddrKeyhash(Hash::from([0x7c; 28]));
-        let cert = ConwayCert::VoteRegDeleg(cred.clone(), DRep::Abstain, 2_500_000);
+        let cert = pallas::ledger::primitives::conway::Certificate::VoteRegDeleg(
+            cred.clone(),
+            DRep::Abstain,
+            2_500_000,
+        );
 
         let cfg = SyntheticBlockConfig {
             block_count: 2,

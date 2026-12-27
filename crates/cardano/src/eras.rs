@@ -311,7 +311,7 @@ pub fn era_safe_zone(protocol: u16, genesis: &Genesis) -> u64 {
 }
 
 /// The protocol versions that open an era. A bump inside an era keeps its row.
-const ERA_OPENING_PROTOCOLS: [u16; 6] = [2, 3, 4, 5, 7, 9];
+const ERA_OPENING_PROTOCOLS: [u16; 7] = [2, 3, 4, 5, 7, 9, 12];
 
 /// The eras of a public network from Byron to the edge, one row per era.
 ///
