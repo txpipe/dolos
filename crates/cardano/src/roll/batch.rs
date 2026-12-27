@@ -353,6 +353,7 @@ impl WorkBatch {
                         | CardanoDelta::VoteDelegation(_)
                         | CardanoDelta::StakeDeregistration(_)
                         | CardanoDelta::WithdrawalInc(_)
+                        | CardanoDelta::DirectDeposit(_)
                         | CardanoDelta::DRepUnRegistration(_)
                         | CardanoDelta::CommitteeAuth(_)
                         | CardanoDelta::CommitteeResign(_)
@@ -518,8 +519,8 @@ mod tests {
     use super::*;
     use crate::{
         ControlledAmountDec, ControlledAmountInc, DRepExpiry, DRepRegistration, DRepUnRegistration,
-        EpochState, EpochStatsUpdate, EpochValue, MintedBlocksInc, PoolHash, PoolParams,
-        PoolSnapshot, PoolState, RollingStats, ShallowEpochValue, StakeDelegation,
+        DirectDeposit, EpochState, EpochStatsUpdate, EpochValue, MintedBlocksInc, PoolHash,
+        PoolParams, PoolSnapshot, PoolState, RollingStats, ShallowEpochValue, StakeDelegation,
         StakeDeregistration, StakeRegistration, VoteDelegation, WithdrawalInc,
     };
 
@@ -544,6 +545,7 @@ mod tests {
             VoteDelegation::new(cred.clone(), drep.clone(), 10, 0, 1).into(),
             StakeDeregistration::new(cred.clone(), 10, 1).into(),
             WithdrawalInc::new(cred.clone(), 50).into(),
+            DirectDeposit::new(cred.clone(), 25).into(),
             DRepUnRegistration::new(drep.clone(), 10, 0).into(),
         ];
 
@@ -570,6 +572,7 @@ mod tests {
             vec![
                 StakeRegistration::new(cred.clone(), 10, 1, 2_000_000).into(),
                 StakeDelegation::new(cred.clone(), pool, 1).into(),
+                DirectDeposit::new(cred.clone(), 25).into(),
                 ControlledAmountInc::new(cred.clone(), false, 100, 1).into(),
                 ControlledAmountDec::new(cred.clone(), false, 50).into(),
                 DRepRegistration::new(drep.clone(), 10, 0, 500_000_000, DRepExpiry::new(20, 1))

@@ -491,8 +491,8 @@ fn reference_metadata_tx<D: Domain>(
         let block = MultiEraBlock::decode(&body).map_err(ChainError::DecodingError)?;
         blocks += 1;
 
-        for tx in block.txs().iter().rev() {
-            if sets_reference_metadata(tx, policy, name) {
+        for (_, tx) in crate::pallas_extras::block_ledger_txs(&block).rev() {
+            if sets_reference_metadata(&tx, policy, name) {
                 return Ok((Some(tx.hash()), blocks));
             }
         }
