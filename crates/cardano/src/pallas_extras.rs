@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Deref as _;
 
-use dolos_core::BlockSlot;
+use dolos_core::{BlockSlot, TxOrder};
 use pallas::codec::{minicbor, utils::Nullable};
 use pallas::crypto::hash::{Hash, Hasher};
 use pallas::ledger::addresses::{
@@ -19,7 +19,8 @@ use pallas::ledger::primitives::{
 };
 use pallas::ledger::primitives::{Epoch, ExUnitPrices, ExUnits, Nonce, NonceVariant};
 use pallas::ledger::traverse::{
-    ComputeHash, MultiEraCert, MultiEraInput, MultiEraRedeemer, MultiEraTx, OriginalHash,
+    ComputeHash, MultiEraBlock, MultiEraCert, MultiEraInput, MultiEraRedeemer, MultiEraTx,
+    OriginalHash,
 };
 use serde::{Deserialize, Serialize};
 
@@ -815,14 +816,83 @@ pub fn cred_matches_hash(cred: &StakeCredential, hash: &str) -> bool {
     }
 }
 
-pub fn tx_treasury_donation(tx: &MultiEraTx) -> Option<Lovelace> {
-    match tx {
-        MultiEraTx::Conway(x) => x.transaction_body.donation.map(|x| x.into()),
-        MultiEraTx::AlonzoCompatible(..) => None,
-        MultiEraTx::Babbage(..) => None,
-        MultiEraTx::Byron(..) => None,
-        _ => panic!("unexpected tx era"),
+/// Whether `tx` is a Dijkstra sub-transaction rather than a top-level
+/// transaction.
+pub fn is_sub_tx(tx: &MultiEraTx<'_>) -> bool {
+    tx.as_dijkstra_sub().is_some()
+}
+
+enum BlockLedgerTxs<'a> {
+    Plain(std::iter::Enumerate<std::vec::IntoIter<MultiEraTx<'a>>>),
+    Expanded(std::vec::IntoIter<(TxOrder, MultiEraTx<'a>)>),
+}
+
+impl<'a> Iterator for BlockLedgerTxs<'a> {
+    type Item = (TxOrder, MultiEraTx<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Plain(iter) => iter.next(),
+            Self::Expanded(iter) => iter.next(),
+        }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Plain(iter) => iter.size_hint(),
+            Self::Expanded(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for BlockLedgerTxs<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Plain(iter) => iter.next_back(),
+            Self::Expanded(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl ExactSizeIterator for BlockLedgerTxs<'_> {}
+
+/// Every ledger transaction a block applies, in execution order: for each
+/// top-level transaction, its sub-transactions in body order followed by the
+/// top-level transaction itself, each paired with the top-level transaction's
+/// index in the block.
+///
+/// Eras before Dijkstra carry no sub-transactions, so they yield
+/// `block.txs()` unchanged with each transaction's index.
+pub fn block_ledger_txs<'a>(
+    block: &'a MultiEraBlock<'_>,
+) -> impl DoubleEndedIterator<Item = (TxOrder, MultiEraTx<'a>)> + ExactSizeIterator {
+    let txs = block.txs();
+
+    if !matches!(block, MultiEraBlock::Dijkstra(_)) {
+        return BlockLedgerTxs::Plain(txs.into_iter().enumerate());
+    }
+
+    let mut out = Vec::with_capacity(txs.len());
+
+    for (order, tx) in txs.into_iter().enumerate() {
+        let has_subs = tx
+            .as_dijkstra()
+            .is_some_and(|d| d.transaction_body.sub_transactions.is_some());
+
+        if has_subs {
+            for sub in tx.clone().into_sub_transactions() {
+                out.push((order, sub));
+            }
+        }
+
+        out.push((order, tx));
+    }
+
+    BlockLedgerTxs::Expanded(out.into_iter())
+}
+
+pub fn tx_treasury_donation(tx: &MultiEraTx) -> Option<Lovelace> {
+    tx.donation()
 }
 
 #[cfg(test)]

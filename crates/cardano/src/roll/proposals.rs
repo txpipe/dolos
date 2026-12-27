@@ -340,7 +340,9 @@ impl BlockVisitor for ProposalVisitor {
         _: &HashMap<TxoRef, OwnedMultiEraOutput>,
     ) -> Result<(), ChainError> {
         let order = self.txs_seen;
-        self.txs_seen += 1;
+        if !pallas_extras::is_sub_tx(tx) {
+            self.txs_seen += 1;
+        }
 
         let MultiEraTx::Conway(conway_tx) = tx else {
             return Ok(());

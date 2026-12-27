@@ -20,13 +20,15 @@ use crate::{
 
 /// The pools a block registers, from its valid transactions.
 pub fn block_pool_registrations(block: &MultiEraBlock) -> Vec<PoolHash> {
-    block
-        .txs()
-        .iter()
-        .filter(|tx| tx.is_valid())
-        .flat_map(|tx| tx.certs())
-        .filter_map(|cert| pallas_extras::cert_as_pool_registration(&cert))
-        .map(|cert| cert.operator)
+    pallas_extras::block_ledger_txs(block)
+        .filter(|(_, tx)| tx.is_valid())
+        .flat_map(|(_, tx)| {
+            tx.certs()
+                .into_iter()
+                .filter_map(|cert| pallas_extras::cert_as_pool_registration(&cert))
+                .map(|cert| cert.operator)
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 

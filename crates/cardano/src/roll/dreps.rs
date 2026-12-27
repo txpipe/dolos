@@ -100,9 +100,10 @@ pub struct DRepStateVisitor {
     protocol: u16,
     drep_activity: Option<u64>,
     dormancy: DormancyContext,
-    // position of the next certificate within the current tx; the crawl
-    // visits a tx before its certificates, in body order
+    // position of the next certificate within the current top-level tx
+    // (sub-transactions first, then the parent); reset once the parent finishes
     cert_index: usize,
+    reset_cert_index: bool,
 }
 
 impl DRepStateVisitor {
@@ -117,6 +118,11 @@ impl DRepStateVisitor {
     /// `compute_delta` threads it into the next block's builder.
     pub fn take_dormancy(&mut self) -> DormancyContext {
         std::mem::take(&mut self.dormancy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cert_index_for_test(&self) -> usize {
+        self.cert_index
     }
 
     /// `currentEpoch + drepActivity − numDormantEpochs` — the refresh value
@@ -170,7 +176,10 @@ impl BlockVisitor for DRepStateVisitor {
         tx: &MultiEraTx,
         _: &HashMap<TxoRef, OwnedMultiEraOutput>,
     ) -> Result<(), ChainError> {
-        self.cert_index = 0;
+        if self.reset_cert_index {
+            self.cert_index = 0;
+        }
+        self.reset_cert_index = !pallas_extras::is_sub_tx(tx);
 
         let MultiEraTx::Conway(conway_tx) = tx else {
             return Ok(());
