@@ -815,7 +815,21 @@ mod tests {
     fn dijkstra_inherited_parameter_values_match_conway() {
         let singles = each_field_alone!(
             ProtocolParamUpdate,
-            every_field(),
+            ProtocolParamUpdate {
+                execution_costs: Some(ConwayExUnitPrices {
+                    mem_price: RationalNumber {
+                        numerator: 1,
+                        denominator: 2,
+                    },
+                    step_price: RationalNumber {
+                        numerator: 2,
+                        denominator: 3,
+                    },
+                }),
+                max_tx_ex_units: Some(ExUnits { mem: 3, steps: 5 }),
+                max_block_ex_units: Some(ExUnits { mem: 7, steps: 11 }),
+                ..every_field()
+            },
             no_fields(),
             [
                 minfee_a,
