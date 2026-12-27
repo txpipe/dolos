@@ -10,7 +10,7 @@ use pallas::{
     crypto::hash::Hash,
     ledger::{
         primitives::conway::{DRep, Vote, Voter},
-        traverse::{MultiEraBlock, MultiEraTx},
+        traverse::MultiEraBlock,
     },
 };
 
@@ -77,14 +77,8 @@ fn voter_casts_in_block(block: &MultiEraBlock, voter: &Voter) -> Vec<CastVote> {
             continue;
         }
 
-        let MultiEraTx::Conway(conway) = &tx else {
-            continue;
-        };
-
-        let Some(ballot) = conway
-            .transaction_body
-            .voting_procedures
-            .as_ref()
+        let Some(ballot) = tx
+            .voting_procedures()
             .and_then(|procedures| procedures.get(voter))
         else {
             continue;

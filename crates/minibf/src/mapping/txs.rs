@@ -10,21 +10,18 @@ use pallas::{
     ledger::{
         addresses::{Address, Network},
         primitives::{
-            alonzo::{self, Certificate as AlonzoCert},
-            conway::{Certificate as ConwayCert, DatumOption, RedeemerTag},
+            alonzo,
+            conway::{DatumOption, RedeemerTag},
             Epoch, ExUnitPrices, StakeCredential,
         },
         traverse::{
-            ComputeHash, Era, MultiEraBlock, MultiEraCert, MultiEraInput, MultiEraOutput,
-            MultiEraRedeemer, MultiEraTx, OriginalHash,
+            ComputeHash, Era, MultiEraBlock, MultiEraCert, MultiEraCertKind, MultiEraInput,
+            MultiEraOutput, MultiEraPoolRegistration, MultiEraRedeemer, MultiEraTx, OriginalHash,
         },
     },
 };
 use serde::Serialize;
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Deref,
-};
+use std::collections::{HashMap, HashSet};
 
 use blockfrost_openapi::models::{
     tx_content::TxContent,
@@ -478,10 +475,11 @@ impl<'a> TxModelBuilder<'a> {
     pub fn load_dep(&mut self, key: TxHash, cbor: &'a EraCbor) -> Result<(), StatusCode> {
         let era = try_into_or_500!(cbor.0);
 
-        let tx = MultiEraTx::decode_for_era(era, &cbor.1)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        self.deps.insert(key, tx);
+        if let Some(tx) = dolos_core::async_query::decode_tx_for_hash(era, &cbor.1, &key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            self.deps.insert(key, tx);
+        }
 
         Ok(())
     }
@@ -588,43 +586,6 @@ impl<'a> IntoModel<TxContentUtxo> for TxModelBuilder<'a> {
     }
 }
 
-macro_rules! match_certs {
-    ($tx:expr, "alonzo", $cert:ident) => {
-        $tx.certs()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, x)| x.as_alonzo().map(|x| (index, x)))
-            .filter(|(_, x)| matches!(x, AlonzoCert::$cert { .. }))
-    };
-
-    ($tx:expr, "conway", $cert:ident) => {
-        $tx.certs()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, x)| x.as_conway().map(|x| (index, x)))
-            .filter(|(_, x)| matches!(x, ConwayCert::$cert { .. }))
-    };
-}
-
-macro_rules! count_certs {
-    ($tx:expr, "alonzo", $cert:ident) => {{
-        let alonzo = match_certs!($tx, "alonzo", $cert).count();
-        alonzo
-    }};
-
-    ($tx:expr, "conway", $cert:ident) => {{
-        let conway = match_certs!($tx, "conway", $cert).count();
-        conway
-    }};
-
-    ($tx:expr, $cert:ident) => {{
-        let alonzo = match_certs!($tx, "alonzo", $cert).count();
-        let conway = match_certs!($tx, "conway", $cert).count();
-
-        alonzo + conway
-    }};
-}
-
 impl IntoModel<TxContent> for TxModelBuilder<'_> {
     type SortKey = ();
 
@@ -637,12 +598,28 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
         let chain = self.chain_or_500()?;
 
         let block_time = chain.slot_time(block.slot());
-        let treasury_donation = tx
-            .as_conway()
-            .and_then(|x| x.transaction_body.donation.as_ref())
-            .map(u64::from)
-            .unwrap_or_default()
-            .to_string();
+        let treasury_donation = tx.donation().unwrap_or_default().to_string();
+        let certs = tx.certs();
+        let (
+            mut mir_cert_count,
+            mut delegation_count,
+            mut stake_cert_count,
+            mut pool_update_count,
+            mut pool_retire_count,
+        ) = (0, 0, 0, 0, 0);
+
+        for cert in &certs {
+            if stake_cert(cert).is_some() {
+                stake_cert_count += 1;
+            }
+            match cert.kind() {
+                Some(MultiEraCertKind::MoveInstantaneousRewards(_)) => mir_cert_count += 1,
+                Some(MultiEraCertKind::StakeDelegation(..)) => delegation_count += 1,
+                Some(MultiEraCertKind::PoolRegistration(_)) => pool_update_count += 1,
+                Some(MultiEraCertKind::PoolRetirement(..)) => pool_retire_count += 1,
+                _ => {}
+            }
+        }
 
         let tx = TxContent {
             hash: tx.hash().to_string(),
@@ -673,11 +650,11 @@ impl IntoModel<TxContent> for TxModelBuilder<'_> {
             valid_contract: tx.is_valid(),
             block_time: try_into_or_500!(block_time),
             withdrawal_count: tx.withdrawals().collect::<Vec<_>>().len() as i32,
-            mir_cert_count: count_certs!(tx, "alonzo", MoveInstantaneousRewardsCert) as i32,
-            delegation_count: count_certs!(tx, StakeDelegation) as i32,
-            stake_cert_count: tx.certs().iter().filter_map(stake_cert).count() as i32,
-            pool_update_count: count_certs!(tx, PoolRegistration) as i32,
-            pool_retire_count: count_certs!(tx, PoolRetirement) as i32,
+            mir_cert_count,
+            delegation_count,
+            stake_cert_count,
+            pool_update_count,
+            pool_retire_count,
             asset_mint_or_burn_count: tx.mints().iter().flat_map(|x| x.assets()).count() as i32,
             deposit: self.deposit.unwrap_or_default().to_string(),
             treasury_donation,
@@ -1031,36 +1008,24 @@ impl IntoModel<Vec<TxContentDelegationsInner>> for TxModelBuilder<'_> {
             .map(|(a, _)| (a + 1) as i32)
             .unwrap_or_default();
 
-        let items =
-            certs
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, cert)| match cert {
-                    MultiEraCert::AlonzoCompatible(cert) => {
-                        match &**cert {
-                            AlonzoCert::StakeDelegation(cred, pool) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            _ => None,
-                        }
-                    }
-                    MultiEraCert::Conway(cert) => {
-                        match &**cert {
-                            ConwayCert::StakeDelegation(cred, pool) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            ConwayCert::StakeRegDeleg(cred, pool, _) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            ConwayCert::StakeVoteRegDeleg(cred, pool, _, _) => Some(
-                                build_delegation_inner(index, cred, pool, network, active_epoch),
-                            ),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                })
-                .try_collect()?;
+        let items = certs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| match cert.kind() {
+                Some(
+                    MultiEraCertKind::StakeDelegation(cred, pool)
+                    | MultiEraCertKind::StakeRegDeleg(cred, pool, _)
+                    | MultiEraCertKind::StakeVoteRegDeleg(cred, pool, _, _),
+                ) => Some(build_delegation_inner(
+                    index,
+                    cred,
+                    pool,
+                    network,
+                    active_epoch,
+                )),
+                _ => None,
+            })
+            .try_collect()?;
 
         Ok(items)
     }
@@ -1068,13 +1033,9 @@ impl IntoModel<Vec<TxContentDelegationsInner>> for TxModelBuilder<'_> {
 
 fn build_mir_inners(
     index: usize,
-    mir: &alonzo::Certificate,
+    mir: &alonzo::MoveInstantaneousReward,
     network: Network,
 ) -> Result<Vec<TxContentMirsInner>, StatusCode> {
-    let AlonzoCert::MoveInstantaneousRewardsCert(mir) = mir else {
-        return Ok(vec![]);
-    };
-
     let pot = match mir.source {
         alonzo::InstantaneousRewardSource::Reserves => Pot::Reserve,
         alonzo::InstantaneousRewardSource::Treasury => Pot::Treasury,
@@ -1114,8 +1075,16 @@ impl IntoModel<Vec<TxContentMirsInner>> for TxModelBuilder<'_> {
 
         let network = self.network.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let items = match_certs!(tx, "alonzo", MoveInstantaneousRewardsCert)
-            .map(|(index, cert)| build_mir_inners(index, cert, network))
+        let items = tx
+            .certs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| match cert.kind() {
+                Some(MultiEraCertKind::MoveInstantaneousRewards(mir)) => {
+                    Some(build_mir_inners(index, mir, network))
+                }
+                _ => None,
+            })
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .flatten()
@@ -1131,35 +1100,21 @@ impl IntoModel<Vec<TxContentPoolRetiresInner>> for TxModelBuilder<'_> {
     fn into_model(self) -> Result<Vec<TxContentPoolRetiresInner>, StatusCode> {
         let tx = self.tx()?;
 
-        let alonzo = match_certs!(tx, "alonzo", PoolRetirement)
-            .filter_map(|(index, cert)| {
-                let AlonzoCert::PoolRetirement(pool, epoch) = cert else {
-                    return None;
-                };
-
-                Some(TxContentPoolRetiresInner {
-                    pool_id: bech32_pool(pool.as_slice()).ok()?,
-                    cert_index: index as i32,
-                    retiring_epoch: *epoch as i32,
-                })
+        let items = tx
+            .certs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cert)| match cert.kind() {
+                Some(MultiEraCertKind::PoolRetirement(pool, epoch)) => {
+                    Some(TxContentPoolRetiresInner {
+                        pool_id: bech32_pool(pool.as_slice()).ok()?,
+                        cert_index: index as i32,
+                        retiring_epoch: epoch as i32,
+                    })
+                }
+                _ => None,
             })
-            .collect::<Vec<_>>();
-
-        let conway = match_certs!(tx, "conway", PoolRetirement)
-            .filter_map(|(index, cert)| {
-                let ConwayCert::PoolRetirement(pool, epoch) = cert else {
-                    return None;
-                };
-
-                Some(TxContentPoolRetiresInner {
-                    pool_id: bech32_pool(pool.as_slice()).ok()?,
-                    cert_index: index as i32,
-                    retiring_epoch: *epoch as i32,
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let items = alonzo.into_iter().chain(conway).collect();
+            .collect();
 
         Ok(items)
     }
@@ -1183,86 +1138,6 @@ struct PoolUpdateModelBuilder {
 }
 
 impl PoolUpdateModelBuilder {
-    fn new_from_alonzo(
-        cert: AlonzoCert,
-        cert_index: usize,
-        network: Network,
-        current_epoch: i32,
-        is_registration: bool,
-    ) -> Option<Self> {
-        let AlonzoCert::PoolRegistration {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners,
-            relays,
-            pool_metadata,
-        } = cert
-        else {
-            return None;
-        };
-
-        Some(Self {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners,
-            relays,
-            pool_metadata,
-            cert_index,
-            network,
-            current_epoch,
-            offchain_pool_metadata: None,
-            is_registration,
-        })
-    }
-
-    fn new_from_conway(
-        cert: ConwayCert,
-        cert_index: usize,
-        network: Network,
-        current_epoch: i32,
-        is_registration: bool,
-    ) -> Option<Self> {
-        let ConwayCert::PoolRegistration {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners,
-            relays,
-            pool_metadata,
-        } = cert
-        else {
-            return None;
-        };
-
-        Some(Self {
-            operator,
-            vrf_keyhash,
-            pledge,
-            cost,
-            margin,
-            reward_account,
-            pool_owners: pool_owners.to_vec(),
-            relays,
-            pool_metadata,
-            cert_index,
-            network,
-            current_epoch,
-            offchain_pool_metadata: None,
-            is_registration,
-        })
-    }
-
     fn new(
         cert: MultiEraCert,
         cert_index: usize,
@@ -1270,23 +1145,39 @@ impl PoolUpdateModelBuilder {
         current_epoch: i32,
         is_registration: bool,
     ) -> Option<Self> {
-        match cert {
-            MultiEraCert::AlonzoCompatible(cow) => Self::new_from_alonzo(
-                (**cow).clone(),
-                cert_index,
-                network,
-                current_epoch,
-                is_registration,
-            ),
-            MultiEraCert::Conway(cow) => Self::new_from_conway(
-                (**cow).clone(),
-                cert_index,
-                network,
-                current_epoch,
-                is_registration,
-            ),
-            _ => None,
-        }
+        // Dijkstra's optional `bls_key` has no field in Blockfrost's pool cert model.
+        let Some(MultiEraCertKind::PoolRegistration(MultiEraPoolRegistration {
+            operator,
+            vrf_keyhash,
+            pledge,
+            cost,
+            margin,
+            reward_account,
+            pool_owners,
+            relays,
+            pool_metadata,
+            ..
+        })) = cert.kind()
+        else {
+            return None;
+        };
+
+        Some(Self {
+            operator: *operator,
+            vrf_keyhash: *vrf_keyhash,
+            pledge,
+            cost,
+            margin: margin.clone(),
+            reward_account: reward_account.clone(),
+            pool_owners: pool_owners.to_vec(),
+            relays: relays.to_vec(),
+            pool_metadata: pool_metadata.cloned(),
+            cert_index,
+            network,
+            current_epoch,
+            offchain_pool_metadata: None,
+            is_registration,
+        })
     }
 
     fn with_offchain(&mut self, offchain_pool_metadata: Option<PoolOffchainMetadata>) {
@@ -1416,21 +1307,14 @@ impl StakeCertModelBuilder {
 /// in any era's shape, and whether it registers. These are the certificates
 /// `/txs/{hash}/stakes` lists and `stake_cert_count` counts.
 fn stake_cert(cert: &MultiEraCert) -> Option<(StakeCredential, bool)> {
-    match cert {
-        MultiEraCert::AlonzoCompatible(cow) => match cow.deref().deref() {
-            AlonzoCert::StakeRegistration(cred) => Some((cred.clone(), true)),
-            AlonzoCert::StakeDeregistration(cred) => Some((cred.clone(), false)),
-            _ => None,
-        },
-        MultiEraCert::Conway(cow) => match cow.deref().deref() {
-            ConwayCert::StakeRegistration(cred) => Some((cred.clone(), true)),
-            ConwayCert::StakeDeregistration(cred) => Some((cred.clone(), false)),
-            ConwayCert::Reg(cred, _) => Some((cred.clone(), true)),
-            ConwayCert::StakeRegDeleg(cred, _, _) => Some((cred.clone(), true)),
-            ConwayCert::StakeVoteRegDeleg(cred, _, _, _) => Some((cred.clone(), true)),
-            ConwayCert::UnReg(cred, _) => Some((cred.clone(), false)),
-            _ => None,
-        },
+    match cert.kind()? {
+        MultiEraCertKind::StakeRegistration(cred)
+        | MultiEraCertKind::Reg(cred, _)
+        | MultiEraCertKind::StakeRegDeleg(cred, _, _)
+        | MultiEraCertKind::StakeVoteRegDeleg(cred, _, _, _) => Some((cred.clone(), true)),
+        MultiEraCertKind::StakeDeregistration(cred) | MultiEraCertKind::UnReg(cred, _) => {
+            Some((cred.clone(), false))
+        }
         _ => None,
     }
 }

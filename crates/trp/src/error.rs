@@ -89,6 +89,7 @@ impl From<dolos_core::ChainError> for Error {
             dolos_core::ChainError::CborDecodingError(x) => Error::tx_not_accepted(x),
             dolos_core::ChainError::Phase1ValidationRejected(x) => Error::tx_not_accepted(x),
             dolos_core::ChainError::Phase2ValidationRejected(x) => Error::tx_script_failure(x),
+            err @ dolos_core::ChainError::UnsupportedTxSubmission(_) => Error::tx_not_accepted(err),
             x => Error::internal(x),
         }
     }

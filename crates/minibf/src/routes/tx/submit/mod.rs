@@ -63,6 +63,7 @@ fn not_taken(error: DomainError) -> Error {
                 | ChainError::AddressDecoding(_)
                 | ChainError::Phase1ValidationRejected(_)
                 | ChainError::Phase2ValidationRejected(_)
+                | ChainError::UnsupportedTxSubmission(_)
         ),
         DomainError::MempoolError(MempoolError::DuplicateTx) => return Error::TxInMempool,
         DomainError::MempoolError(x) => matches!(

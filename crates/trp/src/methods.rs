@@ -649,4 +649,94 @@ pub(crate) mod tests {
         let status = MempoolStore::check_status(context.domain.mempool(), &tx_hash);
         assert_eq!(status.stage, MempoolTxStage::Pending);
     }
+
+    #[tokio::test]
+    async fn test_resolve_and_submit_with_protocol_12_params() {
+        use dolos_cardano::{load_epoch, model::EraState, EraBoundary, PParamValue};
+        use dolos_core::StateWriter as _;
+
+        let context = setup_test_context().await;
+
+        let mut epoch = load_epoch::<ToyDomain>(context.domain.state()).unwrap();
+        let updated = epoch
+            .pparams
+            .unwrap_live()
+            .clone()
+            .with(PParamValue::ProtocolVersion((12, 0)))
+            .with(PParamValue::CostModelsPlutusV4(vec![10, 20, 30]))
+            .with(PParamValue::MaxRefScriptSizePerBlock(1_048_576));
+        epoch.pparams.replace(updated, epoch.number);
+
+        let writer = context.domain.state().start_writer().unwrap();
+        writer.write_entity_typed(&(), &epoch).unwrap();
+        writer
+            .write_entity_typed(
+                &12u16.into(),
+                &EraState {
+                    start: EraBoundary {
+                        epoch: epoch.number,
+                        slot: 0,
+                        timestamp: 0,
+                    },
+                    end: None,
+                    epoch_length: 86_400,
+                    slot_length: 1,
+                    protocol: 12,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        let args = json!({
+            "quantity": 2_000_000,
+            "sender": TestAddress::Carol.as_str().to_string(),
+            "receiver": TestAddress::Dave.as_str().to_string(),
+        });
+        let req = json!({
+            "tir": {
+                "version": "v1beta0",
+                "content": SUBJECT_PROTOCOL,
+                "encoding": "hex"
+            },
+            "args": args,
+            "env": {},
+        })
+        .to_string();
+        let resolved = trp_resolve(Params::new(Some(req.as_str())), context.clone())
+            .await
+            .expect("resolve under protocol 12");
+
+        let (sk, pk) = TestAddress::Carol.keypair();
+        let body_hash_bytes = hex::decode(&resolved.hash).unwrap();
+        let signature = sk.sign(&body_hash_bytes);
+
+        let submit_req = json!({
+            "tx": { "content": resolved.tx, "contentType": "hex" },
+            "witnesses": [{
+                "key": { "content": hex::encode(pk.as_ref()), "contentType": "hex" },
+                "signature": { "content": hex::encode(signature.as_ref()), "contentType": "hex" },
+                "type": "ed25519"
+            }]
+        })
+        .to_string();
+        let response = trp_submit(Params::new(Some(submit_req.as_str())), context.clone())
+            .await
+            .expect("conway tx submits under protocol 12");
+        assert!(!response.hash.is_empty());
+
+        let dijkstra_tx =
+            hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
+        let bad_req = json!({
+            "tx": { "content": hex::encode(dijkstra_tx), "contentType": "hex" },
+            "witnesses": []
+        })
+        .to_string();
+        let err = trp_submit(Params::new(Some(bad_req.as_str())), context)
+            .await
+            .expect_err("dijkstra tx should be refused");
+        assert!(
+            err.to_string().contains("not supported yet"),
+            "unexpected error: {err:?}"
+        );
+    }
 }

@@ -17,6 +17,9 @@ pub fn validate_tx<D: Domain>(
     genesis: &Genesis,
 ) -> Result<MempoolTx, ChainError> {
     let tx = MultiEraTx::decode(cbor)?;
+    if tx.era() == pallas::ledger::traverse::Era::Dijkstra {
+        return Err(ChainError::UnsupportedTxSubmission("Dijkstra"));
+    }
     let hash = tx.hash();
 
     let pparams = crate::load_effective_pparams::<D>(utxos.state())?;
@@ -99,6 +102,9 @@ pub fn evaluate_tx<D: Domain>(
     utxos: &MempoolAwareUtxoStore<D>,
 ) -> Result<pallas::ledger::validate::phase2::EvalReport, ChainError> {
     let tx = MultiEraTx::decode(cbor)?;
+    if tx.era() == pallas::ledger::traverse::Era::Dijkstra {
+        return Err(ChainError::UnsupportedTxSubmission("Dijkstra"));
+    }
 
     use dolos_core::TxoRef;
 
@@ -131,4 +137,16 @@ pub fn evaluate_tx<D: Domain>(
         .map_err(|e| ChainError::Phase2EvaluationError(e.to_string()))?;
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dijkstra_rejection_error_mentions_not_supported_yet() {
+        let err = ChainError::UnsupportedTxSubmission("Dijkstra");
+        assert!(err.to_string().contains("Dijkstra"));
+        assert!(err.to_string().contains("not supported yet"));
+    }
 }

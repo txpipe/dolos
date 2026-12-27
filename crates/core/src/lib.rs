@@ -763,6 +763,9 @@ pub enum ChainError {
     #[error("invalid proposal params")]
     InvalidProposalParams,
 
+    #[error("submitting {0} transactions is not supported yet")]
+    UnsupportedTxSubmission(&'static str),
+
     #[error("phase-1 script rejected the transaction: {0}")]
     Phase1ValidationRejected(#[from] pallas::ledger::validate::utils::ValidationError),
 
