@@ -36,7 +36,6 @@ pub mod cbor;
 pub mod compat;
 pub mod config;
 pub mod crawl;
-pub mod dijkstra;
 pub mod import;
 pub mod indexes;
 pub mod keys;
@@ -50,7 +49,6 @@ pub mod wal;
 pub mod work_unit;
 
 pub use bootstrap::BootstrapExt;
-pub use dijkstra::DijkstraGenesis;
 pub use import::{seed_wal_from_state, ImportExt, ReplayProgress, WalSeed, WalSeedError};
 pub use submit::SubmitExt;
 pub use sync::SyncExt;
@@ -578,7 +576,7 @@ pub struct Genesis {
     pub shelley: pallas::interop::hardano::configs::shelley::GenesisFile,
     pub alonzo: pallas::interop::hardano::configs::alonzo::GenesisFile,
     pub conway: pallas::interop::hardano::configs::conway::GenesisFile,
-    pub dijkstra: Option<DijkstraGenesis>,
+    pub dijkstra: Option<pallas::interop::hardano::configs::dijkstra::GenesisFile>,
     pub shelley_hash: Hash<32>,
     pub force_protocol: Option<usize>,
 }
@@ -613,22 +611,9 @@ impl Genesis {
         (major > 2).then_some(major)
     }
 
-    pub fn from_file_paths(
-        byron: impl AsRef<Path>,
-        shelley: impl AsRef<Path>,
-        alonzo: impl AsRef<Path>,
-        conway: impl AsRef<Path>,
-        dijkstra: Option<&Path>,
-        force_protocol: Option<usize>,
-    ) -> Result<Self, std::io::Error> {
+    pub fn from_file_paths(paths: &config::GenesisConfig) -> Result<Self, std::io::Error> {
+        use config::GenesisEra;
         use pallas::interop::hardano::configs;
-
-        let (byron, shelley, alonzo, conway) = (
-            byron.as_ref(),
-            shelley.as_ref(),
-            alonzo.as_ref(),
-            conway.as_ref(),
-        );
 
         // An error names its file: the paths are resolved, so the operator
         // cannot tell which one was meant otherwise.
@@ -639,26 +624,45 @@ impl Genesis {
             }
         };
 
-        let shelley_bytes = std::fs::read(shelley).map_err(named(shelley))?;
+        let shelley_bytes =
+            std::fs::read(&paths.shelley_path).map_err(named(&paths.shelley_path))?;
         let mut hasher = Hasher::<256>::new();
         hasher.input(&shelley_bytes);
         let shelley_hash = hasher.finalize();
 
-        let byron = configs::byron::from_file(byron).map_err(named(byron))?;
-        let shelley = configs::shelley::from_file(shelley).map_err(named(shelley))?;
-        let alonzo = configs::alonzo::from_file(alonzo).map_err(named(alonzo))?;
-        let conway = configs::conway::from_file(conway).map_err(named(conway))?;
-        let dijkstra = dijkstra
-            .map(|path| DijkstraGenesis::from_file(path).map_err(named(path)))
-            .transpose()?;
+        let mut byron = None;
+        let mut shelley = None;
+        let mut alonzo = None;
+        let mut conway = None;
+        let mut dijkstra = None;
+
+        for (era, path) in paths.entries() {
+            match era {
+                GenesisEra::Byron => {
+                    byron = Some(configs::byron::from_file(path).map_err(named(path))?);
+                }
+                GenesisEra::Shelley => {
+                    shelley = Some(configs::shelley::from_file(path).map_err(named(path))?);
+                }
+                GenesisEra::Alonzo => {
+                    alonzo = Some(configs::alonzo::from_file(path).map_err(named(path))?);
+                }
+                GenesisEra::Conway => {
+                    conway = Some(configs::conway::from_file(path).map_err(named(path))?);
+                }
+                GenesisEra::Dijkstra => {
+                    dijkstra = Some(configs::dijkstra::from_file(path).map_err(named(path))?);
+                }
+            }
+        }
 
         Ok(Self {
-            byron,
-            shelley,
-            alonzo,
-            conway,
+            byron: byron.expect("byron genesis path is required"),
+            shelley: shelley.expect("shelley genesis path is required"),
+            alonzo: alonzo.expect("alonzo genesis path is required"),
+            conway: conway.expect("conway genesis path is required"),
             dijkstra,
-            force_protocol,
+            force_protocol: paths.force_protocol,
             shelley_hash,
         })
     }

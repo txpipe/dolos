@@ -345,15 +345,7 @@ fn write_genesis(config_file: &Path, args: &WriteGenesisArgs) -> miette::Result<
     };
 
     let files = network.genesis_paths_in(&args.dir);
-    let mut paths = vec![
-        &files.byron_path,
-        &files.shelley_path,
-        &files.alonzo_path,
-        &files.conway_path,
-    ];
-    if let Some(dijkstra) = files.dijkstra_path.as_ref() {
-        paths.push(dijkstra);
-    }
+    let paths: Vec<&Path> = files.paths().collect();
 
     let existing: Vec<String> = paths
         .iter()
