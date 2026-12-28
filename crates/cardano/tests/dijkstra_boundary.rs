@@ -4,8 +4,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use dolos_core::{
-    sync::execute_work_unit, ArchiveStore as _, ChainError, ChainLogic as _, DijkstraGenesis,
-    Domain, DomainError, Entity as _, EntityDelta as _, Genesis, StateStore as _, StateWriter as _,
+    sync::execute_work_unit, ArchiveStore as _, ChainError, ChainLogic as _, Domain, DomainError,
+    Entity as _, EntityDelta as _, Genesis, StateStore as _, StateWriter as _,
 };
 use dolos_testing::{blocks::make_conway_block, toy_domain::ToyDomain};
 use pallas::{
@@ -670,7 +670,7 @@ fn custom_dijkstra_genesis_preserves_concrete_nullables_distinct_costs_and_exact
         custom_raw = custom_raw.replacen(needle, replacement, 1);
     }
 
-    let custom_dijkstra = DijkstraGenesis::from_slice(custom_raw.as_bytes()).unwrap();
+    let custom_dijkstra = serde_json::from_slice(custom_raw.as_bytes()).unwrap();
     let mut genesis = preview_at(11);
     genesis.dijkstra = Some(custom_dijkstra);
     let genesis = Arc::new(genesis);

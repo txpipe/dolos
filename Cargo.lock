@@ -480,7 +480,7 @@ checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes",
  "rand 0.8.6",
- "rand_core 0.6.4",
+ "rand_core 0.5.1",
  "serde",
  "unicode-normalization",
 ]
@@ -4124,8 +4124,7 @@ checksum = "1036865bb9422d3300cf723f657c2851d0e9ab12567854b1f4eba3d77decf564"
 [[package]]
 name = "pallas"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e6d58f598dff28faecdf2a37c7c9c168461c1f9f12a509e8bded859d7774528"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "pallas-addresses",
  "pallas-codec",
@@ -4144,8 +4143,7 @@ dependencies = [
 [[package]]
 name = "pallas-addresses"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c144fa4db8dcd0ca5f33408b3e7c858dbcbbd7bb0b3017f675ed290a623a9ed"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "base58",
  "bech32 0.11.1",
@@ -4160,8 +4158,7 @@ dependencies = [
 [[package]]
 name = "pallas-codec"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abc019a31dbdc9dfa3156f319c9638923f5d550531e1a84441bd56638d8814ff"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "hex",
  "minicbor 0.26.4",
@@ -4172,8 +4169,7 @@ dependencies = [
 [[package]]
 name = "pallas-configs"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbd0247c1a8e7472fdd4c12234b9622376b85fc609f1f597aea388c8138a13e4"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "base64 0.22.1",
  "num-rational",
@@ -4188,8 +4184,7 @@ dependencies = [
 [[package]]
 name = "pallas-crypto"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ece5b97cb0e9a0021a8b2ae8a8d2a5dd38764481c08e05b7371f08422efdda5"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "blst",
  "cryptoxide 0.4.4",
@@ -4205,8 +4200,7 @@ dependencies = [
 [[package]]
 name = "pallas-hardano"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a24b111f1ac88da8b5e26ee0e239950e957570b52c936a18d7c55023bf861840"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "binary-layout",
  "hex",
@@ -4226,8 +4220,7 @@ dependencies = [
 [[package]]
 name = "pallas-network"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c530c9c4c4c76dfdf970ee1583ed35d298d9dafdca9f3c13e3bf6aa4a61e60f4"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "byteorder",
  "hex",
@@ -4244,8 +4237,7 @@ dependencies = [
 [[package]]
 name = "pallas-network2"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6195254591c0802827a5d70c4d0271c837a0dd62e2485132e5ca2b192195933"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "byteorder",
  "chrono",
@@ -4264,8 +4256,7 @@ dependencies = [
 [[package]]
 name = "pallas-plutus"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aee0f40355660ec24392715ea5dcf7cfe6050f41387b78f884f1131ab5afc3c8"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "dashu-int",
  "hex",
@@ -4281,8 +4272,7 @@ dependencies = [
 [[package]]
 name = "pallas-primitives"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bd3bd8a354974c657bdd1d4ebc5abb596e9c3725fba3f81e5a88ecc72a76b59"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "hex",
  "num-bigint",
@@ -4295,8 +4285,7 @@ dependencies = [
 [[package]]
 name = "pallas-traverse"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c69615802e0b8ba3ed0d38735c7ea82c4fe1509374b4b7b695da5172ab0ef0c"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "hex",
  "itertools 0.14.0",
@@ -4312,8 +4301,7 @@ dependencies = [
 [[package]]
 name = "pallas-txbuilder"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "845d4b6a257ce4d54e098783758c10fb1cce7b2e82c2ea6db140c4581600329f"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "hex",
  "pallas-addresses",
@@ -4329,8 +4317,7 @@ dependencies = [
 [[package]]
 name = "pallas-utxorpc"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d809d9e5b532704f4db040849027de77baf378f25010d87fa721a51244eea362"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "pallas-codec",
  "pallas-crypto",
@@ -4345,8 +4332,7 @@ dependencies = [
 [[package]]
 name = "pallas-validate"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c65c8a57e2e364625a86d17d598b021bb485a4556bba393a5950b54d1dc56f"
+source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
 dependencies = [
  "amaru-uplc",
  "chrono",

@@ -269,7 +269,7 @@ readme = "README.md"
 authors = ["TxPipe <hello@txpipe.io>"]
 
 [workspace.dependencies]
-pallas = { version = "1.6.0", features = ["hardano", "phase2", "dijkstra"] }
+pallas = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc", features = ["hardano", "phase2", "dijkstra"] }
 # pallas = { git = "https://github.com/txpipe/pallas.git", rev = "a7b5a86", features = ["hardano", "phase2", "unstable"] }
 # pallas = { path = "../pallas/pallas", features = ["hardano", "phase2", "unstable"] }
 
@@ -345,6 +345,11 @@ pre-release-hook = [
     "--tag",
     "{{version}}",
 ]
+
+[patch.crates-io]
+pallas = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc" }
+pallas-addresses = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc" }
+pallas-crypto = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc" }
 
 [lints.clippy]
 result_large_err = "allow"

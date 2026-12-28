@@ -1,8 +1,8 @@
 use crate::{utils::float_to_rational, PParamValue, PParamsSet, ShallowEpochValue};
-use dolos_core::{ChainError, DijkstraGenesis, Genesis};
+use dolos_core::{ChainError, Genesis};
 use pallas::{
     crypto::hash::Hash,
-    interop::hardano::configs::{alonzo, byron, conway, shelley},
+    interop::hardano::configs::{alonzo, byron, conway, dijkstra, shelley},
     ledger::primitives::{
         conway::{DRepVotingThresholds, PoolVotingThresholds},
         CostModel, ExUnits, Nonce, NonceVariant,
@@ -203,7 +203,7 @@ pub fn into_conway(previous: &PParamsSet, genesis: &conway::GenesisFile) -> PPar
         ))
 }
 
-pub fn into_dijkstra(previous: &PParamsSet, genesis: &DijkstraGenesis) -> PParamsSet {
+pub fn into_dijkstra(previous: &PParamsSet, genesis: &dijkstra::GenesisFile) -> PParamsSet {
     previous
         .clone()
         .with(Val::ProtocolVersion((12, 0)))
