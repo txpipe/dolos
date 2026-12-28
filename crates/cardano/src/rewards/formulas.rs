@@ -54,6 +54,12 @@ pub fn effective_margin(pool_margin: Ratio, min_pool_margin: Option<&Ratio>) -> 
     }
 }
 
+/// Effective pool fixed cost: the larger of the pool's declared cost and the
+/// protocol's minimum pool cost when set.
+pub fn effective_cost(pool_cost: u64, min_pool_cost: Option<u64>) -> u64 {
+    min_pool_cost.map_or(pool_cost, |min_cost| pool_cost.max(min_cost))
+}
+
 pub fn delegator_reward(
     pool_rewards: u64,
     member_stake: u64,
@@ -476,5 +482,14 @@ mod tests {
             effective_margin(pool_margin, Some(&ratio!(20, 100))),
             ratio!(20, 100)
         );
+    }
+
+    #[test]
+    fn test_effective_cost() {
+        assert_eq!(effective_cost(300_000, None), 300_000);
+        assert_eq!(effective_cost(300_000, Some(0)), 300_000);
+        assert_eq!(effective_cost(300_000, Some(100_000)), 300_000);
+        assert_eq!(effective_cost(300_000, Some(300_000)), 300_000);
+        assert_eq!(effective_cost(300_000, Some(1_300_000)), 1_300_000);
     }
 }

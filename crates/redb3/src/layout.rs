@@ -88,6 +88,7 @@ pub(crate) fn check_unheld(path: &Path) -> Result<(), redb::Error> {
 /// A file under [`locked_shared`]'s lock, released when it drops: a child
 /// forked meanwhile holds a copy of the descriptor until it execs, and with
 /// it the lock, which would refuse redb's exclusive one.
+#[derive(Debug)]
 pub(crate) struct SharedLock {
     pub(crate) file: std::fs::File,
     locked: bool,

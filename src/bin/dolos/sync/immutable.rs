@@ -435,18 +435,18 @@ pub(super) fn check_stop_epoch(config: &RootConfig, options: &ReplayOptions) -> 
     Ok(())
 }
 
-/// The epoch of the state's committed position, read without creating a
-/// state: 0 when there is none.
+/// The epoch of the state's committed position, read without creating or
+/// modifying the state: 0 when there is none.
 fn committed_epoch(config: &RootConfig) -> miette::Result<u64> {
-    if !config
-        .storage
-        .state_path()
-        .is_some_and(|path| path.exists())
-    {
+    if config.storage.state_path().is_none() {
         return Ok(0);
     }
 
-    let state = crate::common::open_state_store(config).into_diagnostic()?;
+    let state = match dolos::storage::open_existing_state(config, dolos::storage::Access::Observe) {
+        Ok(state) => state,
+        Err(dolos::storage::OpenError::Missing { .. }) => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
 
     let epoch = match state.read_cursor().into_diagnostic()? {
         Some(cursor) => {
@@ -461,7 +461,7 @@ fn committed_epoch(config: &RootConfig) -> miette::Result<u64> {
         None => 0,
     };
 
-    state.shutdown().into_diagnostic()?;
+    drop(state);
 
     Ok(epoch)
 }
