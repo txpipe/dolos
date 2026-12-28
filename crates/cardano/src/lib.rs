@@ -686,9 +686,12 @@ impl dolos_core::ChainLogic for CardanoLogic {
                     )));
                 }
                 if initialized.rolling.next().is_some()
-                    && deltas
-                        .iter()
-                        .any(|delta| matches!(delta, CardanoDelta::EpochStatsUpdate(_)))
+                    && deltas.iter().any(|delta| {
+                        matches!(
+                            delta,
+                            CardanoDelta::EpochStatsUpdate(_) | CardanoDelta::EpochStatsUpdateV2(_)
+                        )
+                    })
                 {
                     return Err(dolos_core::BrokenInvariant::InvalidEpochState.into());
                 }
@@ -1372,7 +1375,7 @@ mod replay_tests {
         ));
 
         // Now schedule `rolling.next` on EpochState (mid-boundary) and replay
-        // `EpochStatsUpdate`.
+        // `EpochStatsUpdateV2` and legacy `EpochStatsUpdate`.
         let mut rolling = ShallowEpochValue::with_live(2, RollingStats::default());
         rolling.schedule(2, Some(RollingStats::default()));
         let writer = domain.state().start_writer().unwrap();
@@ -1388,16 +1391,26 @@ mod replay_tests {
             .unwrap();
         writer.commit().unwrap();
 
-        let mut deltas = vec![CardanoDelta::from(EpochStatsUpdate {
-            epoch: 2,
-            ..Default::default()
-        })];
-        let err =
-            CardanoLogic::prepare_replay(domain.state(), domain.genesis(), &block, &mut deltas)
-                .unwrap_err();
-        assert!(matches!(
-            err,
-            ChainError::BrokenInvariant(dolos_core::BrokenInvariant::InvalidEpochState)
-        ));
+        #[allow(deprecated)]
+        let stats_cases = [
+            CardanoDelta::from(EpochStatsUpdateV2 {
+                epoch: 2,
+                ..Default::default()
+            }),
+            CardanoDelta::from(EpochStatsUpdate {
+                epoch: 2,
+                ..Default::default()
+            }),
+        ];
+        for stats in stats_cases {
+            let mut deltas = vec![stats];
+            let err =
+                CardanoLogic::prepare_replay(domain.state(), domain.genesis(), &block, &mut deltas)
+                    .unwrap_err();
+            assert!(matches!(
+                err,
+                ChainError::BrokenInvariant(dolos_core::BrokenInvariant::InvalidEpochState)
+            ));
+        }
     }
 }

@@ -1732,3 +1732,217 @@ fn bootstrap_lists_no_subcommands_or_retired_flags_and_sync_lists_its_sources() 
     #[cfg(feature = "mithril")]
     assert!(commands.contains(&"mithril"), "{sync_help}");
 }
+
+fn view_store_formats(node: &Node) -> (Option<u32>, Option<u32>) {
+    node::opening(|| {
+        let state = dolos_fjall::StateStore::open_view(
+            node.config.storage.state_path().unwrap(),
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        let archive = dolos_fjall::archive::ArchiveStore::open_view(
+            dolos_cardano::model::build_log_schema(),
+            node.config.storage.archive_path().unwrap(),
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        (state.format().unwrap(), archive.format().unwrap())
+    })
+}
+
+fn prepare_format_1_state_ahead_of_archive(
+    fixture: &Fixture,
+    node: &Node,
+    wal_version: u32,
+) -> Vec<u8> {
+    use dolos_core::{ArchiveWriter as _, SyncExt as _};
+    use dolos_redb3::redb::TableDefinition;
+
+    node::opening(|| {
+        let domain = dolos::engine::DomainBuilder::new(&node.config, preview())
+            .build()
+            .unwrap();
+        for block in &fixture.blocks[..3] {
+            domain.roll_forward(block.clone()).unwrap();
+        }
+        domain.shutdown().unwrap();
+        drop(domain);
+
+        let archive_path = node.config.storage.archive_path().unwrap();
+        std::fs::remove_dir_all(&archive_path).unwrap();
+        let archive = dolos_fjall::archive::ArchiveStore::open(
+            dolos_cardano::model::build_log_schema(),
+            &archive_path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        let writer = archive.start_writer().unwrap();
+        writer.apply(&fixture.point(0), &fixture.blocks[0]).unwrap();
+        writer.commit().unwrap();
+        archive.record_identity("v2-beta.1", 1).unwrap();
+        archive.shutdown().unwrap();
+
+        let state = dolos_fjall::StateStore::open(
+            node.config.storage.state_path().unwrap(),
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        state.record_identity("v2-beta.1", 1).unwrap();
+        state.shutdown().unwrap();
+
+        let wal_path = node.config.wal_path().unwrap();
+        if wal_version != dolos_redb3::wal::CURRENT_WAL_VERSION {
+            let db = dolos_redb3::redb::Database::create(&wal_path).unwrap();
+            let wx = db.begin_write().unwrap();
+            wx.open_table(TableDefinition::<&str, u32>::new("wal_metadata"))
+                .unwrap()
+                .insert("version", wal_version)
+                .unwrap();
+            wx.commit().unwrap();
+        }
+
+        std::fs::read(&wal_path).unwrap()
+    })
+}
+
+/// `--stop-epoch` validation reads the committed epoch without opening state
+/// writable, so a format-1 dataset with state ahead of archive and an older
+/// WAL keeps both stores at format 1 for the recovery release.
+#[test]
+fn stop_epoch_validation_leaves_format_1_stores_unchanged() {
+    const { assert!(dolos_core::compat::STORE_FORMAT > 1) };
+
+    let fixture = Fixture::new();
+    let source = fixture.source();
+    let node = fixture.node();
+    let wal_before = prepare_format_1_state_ahead_of_archive(
+        &fixture,
+        &node,
+        dolos_redb3::wal::CURRENT_WAL_VERSION - 1,
+    );
+    let wal_path = node.config.wal_path().unwrap();
+    assert_eq!(view_store_formats(&node), (Some(1), Some(1)));
+
+    let output = immutabledb(&node, &source, &["--continue", "--stop-epoch", "10"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        said(&output).contains("start that release once"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+    assert_eq!(view_store_formats(&node), (Some(1), Some(1)));
+
+    let output = immutabledb(&node, &source, &["--continue", "--stop-epoch", "0"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        said(&output).contains("already behind the replay"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+    assert_eq!(view_store_formats(&node), (Some(1), Some(1)));
+
+    #[cfg(feature = "mithril")]
+    {
+        let output = mithril(&node, &source, &["--continue", "--stop-epoch", "10"]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            said(&output).contains("start that release once"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+        assert_eq!(view_store_formats(&node), (Some(1), Some(1)));
+
+        let output = mithril(&node, &source, &["--continue", "--stop-epoch", "0"]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            said(&output).contains("already behind the replay"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+        assert_eq!(view_store_formats(&node), (Some(1), Some(1)));
+    }
+}
+
+/// Unclean WAL preflight repairs in memory without relying on `TMPDIR`,
+/// preserving format-1 stores for kept WALs and recovering readable ones.
+#[cfg(unix)]
+#[test]
+fn unclean_wal_preflight_works_without_temp_directory() {
+    const { assert!(dolos_core::compat::STORE_FORMAT > 1) };
+
+    let make_unclean = |wal_path: &Path| {
+        let copy = wal_path.with_extension("unclean");
+        let held = dolos_redb3::redb::Database::create(wal_path).unwrap();
+        std::fs::copy(wal_path, &copy).unwrap();
+        drop(held);
+        std::fs::rename(&copy, wal_path).unwrap();
+        let err = dolos_redb3::wal::RedbWalStore::<dolos_cardano::CardanoDelta>::open_read_only(
+            wal_path,
+            &dolos_core::config::RedbWalConfig::default(),
+        )
+        .unwrap_err();
+        assert!(dolos_redb3::handle::needs_repair(&err), "{err}");
+    };
+
+    let scratch = tempfile::tempdir().unwrap();
+    let not_a_dir = scratch.path().join("not-a-dir");
+    std::fs::write(&not_a_dir, b"file").unwrap();
+
+    // 1. Unclean unreadable WAL keeps both format-1 stores and WAL bytes intact.
+    let fixture = Fixture::new();
+    let source = fixture.source();
+    let node = fixture.node();
+    prepare_format_1_state_ahead_of_archive(
+        &fixture,
+        &node,
+        dolos_redb3::wal::CURRENT_WAL_VERSION - 1,
+    );
+    let wal_path = node.config.wal_path().unwrap();
+    node::opening(|| make_unclean(&wal_path));
+    let wal_before = std::fs::read(&wal_path).unwrap();
+
+    let output = node::output(node.command().env("TMPDIR", &not_a_dir).args([
+        "sync",
+        "immutabledb",
+        &source,
+        "--continue",
+        "--stop-epoch",
+        "10",
+    ]));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        said(&output).contains("start that release once"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+    assert_eq!(view_store_formats(&node), (Some(1), Some(1)));
+
+    // 2. Unclean readable WAL recovers cleanly and raises both stores without
+    //    TMPDIR.
+    let node = fixture.node();
+    prepare_format_1_state_ahead_of_archive(&fixture, &node, dolos_redb3::wal::CURRENT_WAL_VERSION);
+    let wal_path = node.config.wal_path().unwrap();
+    node::opening(|| make_unclean(&wal_path));
+
+    let output = node::output(node.command().env("TMPDIR", &not_a_dir).args([
+        "sync",
+        "immutabledb",
+        &source,
+        "--continue",
+    ]));
+    assert_ok(&output);
+    assert_eq!(
+        view_store_formats(&node),
+        (
+            Some(dolos_core::compat::STORE_FORMAT),
+            Some(dolos_core::compat::STORE_FORMAT)
+        )
+    );
+}

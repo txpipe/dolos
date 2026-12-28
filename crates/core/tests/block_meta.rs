@@ -815,3 +815,77 @@ async fn tagged_slots_keeps_the_slots_tagged_with_the_key_in_the_order_asked() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn sub_tx_resolves_for_metadata_and_cbor_but_not_block_by_tx_hash() {
+    use dolos_core::async_query::decode_tx_for_hash;
+    use dolos_testing::blocks::make_dijkstra_block_with_raw_txs;
+    use pallas::ledger::traverse::{Era, MultiEraBlock};
+
+    let raw_tx =
+        hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
+    let (point, raw_block) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx]);
+    let block = MultiEraBlock::decode(&raw_block).unwrap();
+    let parent_tx = &block.txs()[0];
+    let parent_hash = parent_tx.hash();
+    let sub_tx = parent_tx.sub_transactions()[0].clone();
+    let sub_hash = sub_tx.hash();
+
+    let domain = measured_domain(QueryLimiter::default());
+    let writer = domain.archive().start_writer().unwrap();
+    writer.apply(&point, &raw_block).unwrap();
+    writer
+        .apply_index(&[ArchiveIndexDelta {
+            slot: block.slot(),
+            block_hash: block.hash().to_vec(),
+            block_number: Some(block.number()),
+            tx_hashes: vec![parent_hash.to_vec(), sub_hash.to_vec()],
+            tags: Vec::new(),
+        }])
+        .unwrap();
+    writer.commit().unwrap();
+
+    let query = AsyncQueryFacade::new(domain);
+
+    assert!(query
+        .block_by_tx_hash(parent_hash.to_vec())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(query
+        .block_by_tx_hash(sub_hash.to_vec())
+        .await
+        .unwrap()
+        .is_none());
+
+    let meta = query
+        .block_meta_by_tx_hash(sub_hash.to_vec())
+        .await
+        .unwrap()
+        .expect("sub-tx meta");
+    assert_eq!(meta.slot, block.slot());
+    assert_eq!(meta.tx_index, 0);
+
+    let by_pos = query
+        .block_meta_by_positions([(sub_hash, dolos_core::UtxoPosition::of_tx(block.slot(), 0))])
+        .await
+        .unwrap();
+    assert_eq!(by_pos[&sub_hash].hash, block.hash());
+
+    let single = query
+        .tx_cbor(sub_hash.to_vec())
+        .await
+        .unwrap()
+        .expect("sub-tx cbor");
+    assert_eq!(single.era(), u16::from(Era::Dijkstra));
+    let decoded_sub = decode_tx_for_hash(Era::Dijkstra, single.cbor(), &sub_hash)
+        .unwrap()
+        .expect("decoded sub-tx");
+    assert_eq!(decoded_sub.hash(), sub_hash);
+    assert_eq!(decoded_sub.outputs().len(), sub_tx.outputs().len());
+
+    let batch = query.tx_cbor_batch([sub_hash]).await.unwrap();
+    assert_eq!(batch.len(), 1);
+    let batch_cbor = batch[0].1.as_ref().expect("batch entry");
+    assert_eq!(batch_cbor.cbor(), single.cbor());
+}

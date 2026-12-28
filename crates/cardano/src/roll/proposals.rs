@@ -811,6 +811,71 @@ mod tests {
         assert!(conway_to_pparamset(&empty).is_empty());
     }
 
+    #[test]
+    fn dijkstra_inherited_parameter_values_match_conway() {
+        let singles = each_field_alone!(
+            ProtocolParamUpdate,
+            ProtocolParamUpdate {
+                execution_costs: Some(ConwayExUnitPrices {
+                    mem_price: RationalNumber {
+                        numerator: 1,
+                        denominator: 2,
+                    },
+                    step_price: RationalNumber {
+                        numerator: 2,
+                        denominator: 3,
+                    },
+                }),
+                max_tx_ex_units: Some(ExUnits { mem: 3, steps: 5 }),
+                max_block_ex_units: Some(ExUnits { mem: 7, steps: 11 }),
+                ..every_field()
+            },
+            no_fields(),
+            [
+                minfee_a,
+                minfee_b,
+                max_block_body_size,
+                max_transaction_size,
+                max_block_header_size,
+                key_deposit,
+                pool_deposit,
+                maximum_epoch,
+                desired_number_of_stake_pools,
+                pool_pledge_influence,
+                expansion_rate,
+                treasury_growth_rate,
+                min_pool_cost,
+                ada_per_utxo_byte,
+                cost_models_for_script_languages,
+                execution_costs,
+                max_tx_ex_units,
+                max_block_ex_units,
+                max_value_size,
+                collateral_percentage,
+                max_collateral_inputs,
+                pool_voting_thresholds,
+                drep_voting_thresholds,
+                min_committee_size,
+                committee_term_limit,
+                governance_action_validity_period,
+                governance_action_deposit,
+                drep_deposit,
+                drep_inactivity_period,
+                minfee_refscript_cost_per_byte,
+            ]
+        );
+
+        for (field, update) in singles {
+            let encoded = pallas::codec::minicbor::to_vec(&update).unwrap();
+            let dijkstra_update = pallas::codec::minicbor::decode(&encoded).unwrap();
+            assert_eq!(
+                dijkstra_to_pparamset(&dijkstra_update),
+                conway_to_pparamset(&update),
+                "`{field}` must preserve its kind and value"
+            );
+        }
+    }
+
     fn no_dijkstra_languages() -> dijkstra::CostModels {
         dijkstra::CostModels {
             plutus_v1: None,

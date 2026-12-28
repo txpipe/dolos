@@ -459,16 +459,18 @@ impl<'a> InputResolver<'a> {
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
 
-                    let tx = MultiEraTx::decode_for_era(era, cbor).map_err(|err| {
-                        tracing::error!(error = ?err, "failed to decode dependency tx");
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    })?;
+                    let tx = dolos_core::async_query::decode_tx_for_hash(era, cbor, &hash)
+                        .map_err(|err| {
+                            tracing::error!(error = ?err, "failed to decode dependency tx");
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        })?;
 
-                    self.decodes += 1;
+                    if tx.is_some() {
+                        self.decodes += 1;
+                        tracing::trace!(%hash, decodes = self.decodes(), "decoded dependency tx");
+                    }
 
-                    tracing::trace!(%hash, decodes = self.decodes(), "decoded dependency tx");
-
-                    Some(tx)
+                    tx
                 }
                 // known miss: the source tx is not in the archive
                 Some(None) => None,

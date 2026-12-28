@@ -16,6 +16,20 @@ use utils::{
     load_era_history_response,
 };
 
+fn era_index_for_protocol(protocol: u16) -> u16 {
+    match protocol {
+        0..=1 => 0,  // Byron
+        2 => 1,      // Shelley
+        3 => 2,      // Allegra
+        4 => 3,      // Mary
+        5..=6 => 4,  // Alonzo
+        7..=8 => 5,  // Babbage
+        9..=11 => 6, // Conway
+        12 => 7,     // Dijkstra
+        _ => 7,      // Unknown/future versions default to Dijkstra
+    }
+}
+
 pub struct Session<D: Domain> {
     domain: D,
     connection: localstate::Server,
@@ -245,18 +259,9 @@ impl<D: Domain> Session<D> {
                 let chain_summary = load_chain_summary(&self.domain)?;
 
                 let edge = chain_summary.edge();
-                let era_index = match edge.protocol {
-                    0..=1 => 0,  // Byron
-                    2 => 1,      // Shelley
-                    3 => 2,      // Allegra
-                    4 => 3,      // Mary
-                    5..=6 => 4,  // Alonzo
-                    7..=8 => 5,  // Babbage
-                    9..=10 => 6, // Conway
-                    _ => 6,      // Unknown/future versions default to Conway
-                };
+                let era_index = era_index_for_protocol(edge.protocol);
 
-                AnyCbor::from_encode(era_index as u16)
+                AnyCbor::from_encode(era_index)
             }
             Ok(q16::Request::LedgerQuery(q16::LedgerQuery::BlockQuery(
                 _era,
@@ -437,4 +442,26 @@ pub async fn handle_session<D: Domain, C: CancelToken>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::era_index_for_protocol;
+
+    #[test]
+    fn era_index_maps_conway_and_dijkstra_protocols() {
+        assert_eq!(era_index_for_protocol(0), 0);
+        assert_eq!(era_index_for_protocol(1), 0);
+        assert_eq!(era_index_for_protocol(2), 1);
+        assert_eq!(era_index_for_protocol(3), 2);
+        assert_eq!(era_index_for_protocol(4), 3);
+        assert_eq!(era_index_for_protocol(5), 4);
+        assert_eq!(era_index_for_protocol(6), 4);
+        assert_eq!(era_index_for_protocol(7), 5);
+        assert_eq!(era_index_for_protocol(8), 5);
+        assert_eq!(era_index_for_protocol(9), 6);
+        assert_eq!(era_index_for_protocol(10), 6);
+        assert_eq!(era_index_for_protocol(11), 6);
+        assert_eq!(era_index_for_protocol(12), 7);
+    }
 }

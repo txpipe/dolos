@@ -21,7 +21,7 @@ use pallas::{
             conway::{DRep, GovActionId, Vote, Voter},
             StakeCredential,
         },
-        traverse::{MultiEraBlock, MultiEraTx},
+        traverse::MultiEraBlock,
     },
 };
 
@@ -239,11 +239,7 @@ fn proposal_votes_in_block(block: &MultiEraBlock, action: &GovActionId) -> Vec<P
 
         let tx_hash = tx.hash();
 
-        let MultiEraTx::Conway(conway_tx) = tx else {
-            continue;
-        };
-
-        let Some(procedures) = &conway_tx.transaction_body.voting_procedures else {
+        let Some(procedures) = tx.voting_procedures() else {
             continue;
         };
 

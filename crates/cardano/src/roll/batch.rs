@@ -376,15 +376,17 @@ impl WorkBatch {
                                 }
                             }
                         }
-                        CardanoDelta::EpochStatsUpdate(_) => match loaded {
-                            Some(CardanoEntity::EpochState(epoch)) => {
-                                if epoch.rolling.next().is_some() {
-                                    return Err(BrokenInvariant::InvalidEpochState.into());
+                        CardanoDelta::EpochStatsUpdate(_) | CardanoDelta::EpochStatsUpdateV2(_) => {
+                            match loaded {
+                                Some(CardanoEntity::EpochState(epoch)) => {
+                                    if epoch.rolling.next().is_some() {
+                                        return Err(BrokenInvariant::InvalidEpochState.into());
+                                    }
                                 }
+                                None => return Err(ChainError::NoActiveEpoch),
+                                _ => {}
                             }
-                            None => return Err(ChainError::NoActiveEpoch),
-                            _ => {}
-                        },
+                        }
                         _ => {}
                     }
                 }
@@ -517,9 +519,11 @@ mod tests {
     };
 
     use super::*;
+    #[allow(deprecated)]
+    use crate::EpochStatsUpdate;
     use crate::{
         ControlledAmountDec, ControlledAmountInc, DRepExpiry, DRepRegistration, DRepUnRegistration,
-        DirectDeposit, EpochState, EpochStatsUpdate, EpochValue, MintedBlocksInc, PoolHash,
+        DirectDeposit, EpochState, EpochStatsUpdateV2, EpochValue, MintedBlocksInc, PoolHash,
         PoolParams, PoolSnapshot, PoolState, RollingStats, ShallowEpochValue, StakeDelegation,
         StakeDeregistration, StakeRegistration, VoteDelegation, WithdrawalInc,
     };
@@ -644,37 +648,41 @@ mod tests {
 
         let mut rolling = ShallowEpochValue::with_live(3, RollingStats::default());
         rolling.schedule(3, Some(RollingStats::default()));
-        let stats = CardanoDelta::from(EpochStatsUpdate {
-            epoch: 3,
-            ..Default::default()
-        });
-        let key = stats.key();
-        let mut batch = empty_batch_with_deltas(30, vec![stats]);
-        batch.entities.insert(
-            key,
-            Some(
-                EpochState {
-                    number: 3,
-                    rolling,
-                    ..Default::default()
-                }
-                .into(),
-            ),
-        );
-        let err = batch.validate_entities().unwrap_err();
-        assert!(matches!(
-            err,
-            ChainError::BrokenInvariant(BrokenInvariant::InvalidEpochState)
-        ));
+        #[allow(deprecated)]
+        let stats_cases = [
+            CardanoDelta::from(EpochStatsUpdateV2 {
+                epoch: 3,
+                ..Default::default()
+            }),
+            CardanoDelta::from(EpochStatsUpdate {
+                epoch: 3,
+                ..Default::default()
+            }),
+        ];
+        for stats in stats_cases {
+            let key = stats.key();
+            let mut batch = empty_batch_with_deltas(30, vec![stats.clone()]);
+            batch.entities.insert(
+                key.clone(),
+                Some(
+                    EpochState {
+                        number: 3,
+                        rolling: rolling.clone(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+            );
+            let err = batch.validate_entities().unwrap_err();
+            assert!(matches!(
+                err,
+                ChainError::BrokenInvariant(BrokenInvariant::InvalidEpochState)
+            ));
 
-        let stats = CardanoDelta::from(EpochStatsUpdate {
-            epoch: 3,
-            ..Default::default()
-        });
-        let key = stats.key();
-        let mut batch = empty_batch_with_deltas(30, vec![stats]);
-        batch.entities.insert(key, None);
-        let err = batch.validate_entities().unwrap_err();
-        assert!(matches!(err, ChainError::NoActiveEpoch));
+            let mut batch = empty_batch_with_deltas(30, vec![stats]);
+            batch.entities.insert(key, None);
+            let err = batch.validate_entities().unwrap_err();
+            assert!(matches!(err, ChainError::NoActiveEpoch));
+        }
     }
 }

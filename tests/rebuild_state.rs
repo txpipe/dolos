@@ -293,6 +293,109 @@ fn target_and_ephemeral_leave_the_instance_untouched() {
     );
 }
 
+#[test]
+fn refused_isolated_rebuild_leaves_format_1_source_archive_unchanged() {
+    for isolated in ["--target", "--ephemeral"] {
+        let node = Node::new();
+        let path = node.config.storage.archive_path().unwrap();
+        {
+            let archive = dolos_fjall::archive::ArchiveStore::open(
+                dolos_cardano::model::build_log_schema(),
+                &path,
+                None,
+                dolos_fjall::Preset::Standard,
+            )
+            .unwrap();
+            archive.record_identity("v2-beta.1", 1).unwrap();
+            archive.shutdown().unwrap();
+        }
+
+        let target = node.root.path().join("target-state");
+        let target_arg = target.display().to_string();
+        let args = if isolated == "--target" {
+            vec![isolated, target_arg.as_str()]
+        } else {
+            vec![isolated]
+        };
+        let output = rebuild(&node, &args);
+        assert!(
+            !output.status.success(),
+            "{isolated}: empty archive should fail preflight"
+        );
+
+        let archive = dolos_fjall::archive::ArchiveStore::open_view(
+            dolos_cardano::model::build_log_schema(),
+            &path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        assert_eq!(archive.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(
+            archive.format().unwrap(),
+            Some(1),
+            "{isolated}: refused rebuild raised the source archive format"
+        );
+    }
+}
+
+#[test]
+fn isolated_rebuilds_leave_format_1_source_archive_unchanged() {
+    use dolos_core::compat::STORE_FORMAT;
+
+    let node = Node::new();
+    node.sync();
+    let expected_state = {
+        let stores =
+            dolos::storage::open_data_stores::<dolos_cardano::CardanoDelta>(&node.config).unwrap();
+        let state = StateContents::read(&stores.state);
+        drop(stores);
+        state
+    };
+
+    let archive_path = node.config.storage.archive_path().unwrap();
+    {
+        let archive = dolos_fjall::archive::ArchiveStore::open(
+            dolos_cardano::model::build_log_schema(),
+            &archive_path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        archive.record_identity("v2-beta.1", 1).unwrap();
+        archive.shutdown().unwrap();
+    }
+
+    let target = node.root.path().join("rebuilt-state");
+    assert_ok(&rebuild(
+        &node,
+        &["--target", &target.display().to_string()],
+    ));
+    assert_ok(&rebuild(&node, &["--ephemeral"]));
+
+    // Check raw view before any writable helper opens the source archive.
+    let source = dolos_fjall::archive::ArchiveStore::open_view(
+        dolos_cardano::model::build_log_schema(),
+        &archive_path,
+        None,
+        dolos_fjall::Preset::Standard,
+    )
+    .unwrap();
+    assert_eq!(source.identity().unwrap().as_deref(), Some("v2-beta.1"));
+    assert_eq!(source.format().unwrap(), Some(1));
+    drop(source);
+
+    let rebuilt_view =
+        dolos_fjall::StateStore::open_view(&target, dolos_fjall::Preset::Standard).unwrap();
+    assert_eq!(rebuilt_view.format().unwrap(), Some(STORE_FORMAT));
+    drop(rebuilt_view);
+
+    let rebuilt =
+        dolos::storage::StateStoreBackend::open_fjall(&target, dolos_fjall::Preset::Standard)
+            .unwrap();
+    assert_eq!(StateContents::read(&rebuilt), expected_state);
+}
+
 /// A node synced over devnet's genesis with 700-slot epochs and `k` = 10,
 /// starting at Alonzo, so ESTART seals an epoch two boundaries after it.
 /// Every block's first tx carries the same three scripts.

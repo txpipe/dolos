@@ -28,6 +28,7 @@ pub fn define_new_pots(ctx: &super::WorkContext) -> Pots {
         proposal_deposits: rolling.proposal_deposits,
         drep_refunds: rolling.drep_refunds,
         treasury_donations: rolling.treasury_donations,
+        direct_deposits: rolling.direct_deposits,
         // EndStats keeps only the MIRs applied to registered accounts
         reserve_mirs: end.reserve_mirs,
         treasury_mirs: end.treasury_mirs,
@@ -71,6 +72,7 @@ pub fn define_new_pots(ctx: &super::WorkContext) -> Pots {
         pool_invalid_refund_count = end.pool_invalid_refund_count,
         proposal_invalid_refunds = end.proposal_invalid_refunds,
         treasury_donations = rolling.treasury_donations,
+        direct_deposits = rolling.direct_deposits,
         produced_utxos = delta.produced_utxos,
         consumed_utxos = delta.consumed_utxos,
         initial_utxos = epoch.initial_pots.utxos,

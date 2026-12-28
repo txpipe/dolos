@@ -36,12 +36,23 @@ where
     // `serde_json::Value` of that depth overflows the worker stack when
     // serialized or dropped (see pallas #806).
     let json = match script.language {
-        ScriptLanguage::Native => {
-            let native: NativeScript =
-                minicbor::decode(&script.script).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            native.to_json_string()
+        ScriptLanguage::Native => match minicbor::decode::<NativeScript>(&script.script) {
+            Ok(native) => native.to_json_string(),
+            Err(_) => {
+                // Blockfrost timelock JSON has no representation for Dijkstra-only
+                // clauses such as RequireGuard; return null instead of 500.
+                minicbor::decode::<pallas::ledger::primitives::dijkstra::NativeScript>(
+                    &script.script,
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                "null".to_string()
+            }
+        },
+        ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 | ScriptLanguage::PlutusV3 => {
+            "null".to_string()
         }
-        _ => "null".to_string(),
+        // Consistent with `/scripts/{hash}`, leave PlutusV4 out.
+        ScriptLanguage::PlutusV4 => return Err(StatusCode::NOT_FOUND.into()),
     };
 
     let body = format!(r#"{{"json":{json}}}"#);
@@ -109,5 +120,21 @@ mod tests {
         let script_hash = app.vectors().script_hash.as_str();
         let path = format!("/scripts/{script_hash}/json");
         assert_status(&app, &path, StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    #[tokio::test]
+    async fn scripts_by_hash_json_handles_dijkstra_scripts() {
+        let (app, v4_hash, native_hash) = crate::routes::scripts::testing::dijkstra_scripts_app();
+        assert_status(
+            &app,
+            &format!("/scripts/{v4_hash}/json"),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+
+        let (status, bytes) = app.get_bytes(&format!("/scripts/{native_hash}/json")).await;
+        assert_eq!(status, StatusCode::OK);
+        let item: ScriptJson = serde_json::from_slice(&bytes).expect("failed to parse script json");
+        assert!(item.json.is_none());
     }
 }

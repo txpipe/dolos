@@ -455,10 +455,15 @@ fn cip68_reference_from_unit(
     cip_68_reference_asset(policy_id, asset_name).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-fn decode_era_tx(era: u16, cbor: &[u8]) -> Result<MultiEraTx<'_>, StatusCode> {
+fn decode_era_tx<'a>(
+    era: u16,
+    cbor: &'a [u8],
+    tx_hash: &Hash<32>,
+) -> Result<Option<MultiEraTx<'a>>, StatusCode> {
     let era = pallas::ledger::traverse::Era::try_from(era)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    MultiEraTx::decode_for_era(era, cbor).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    dolos_core::async_query::decode_tx_for_hash(era, cbor, tx_hash)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn metadata_from_datum_option<D>(
@@ -564,17 +569,19 @@ impl AssetModelBuilder {
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 {
-                    let tx = decode_era_tx(era, &cbor)?;
-
-                    if let Some(metadata) =
-                        last_cip68_metadata_from_tx(domain, &tx, ref_asset_bytes, *standard).await?
-                    {
-                        return Ok(Some(metadata));
+                    if let Some(tx) = decode_era_tx(era, &cbor, &metadata_tx)? {
+                        if let Some(metadata) =
+                            last_cip68_metadata_from_tx(domain, &tx, ref_asset_bytes, *standard)
+                                .await?
+                        {
+                            return Ok(Some(metadata));
+                        }
                     }
                 }
             }
         }
 
+        let mut cip25_tx_hash = self.summary.fold.initial_tx;
         let mut cip25_tx = self.initial_tx.clone();
         if let Some(metadata_tx) = self.summary.fold.metadata_tx {
             if Some(metadata_tx) != self.summary.fold.initial_tx {
@@ -584,22 +591,23 @@ impl AssetModelBuilder {
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 if metadata_cbor.is_some() {
+                    cip25_tx_hash = Some(metadata_tx);
                     cip25_tx = metadata_cbor;
                 }
             }
         }
 
-        if let Some(EraCbor(era, cbor)) = &cip25_tx {
-            let tx = decode_era_tx(*era, cbor)?;
+        if let (Some(EraCbor(era, cbor)), Some(tx_hash)) = (&cip25_tx, cip25_tx_hash) {
+            if let Some(tx) = decode_era_tx(*era, cbor, &tx_hash)? {
+                let out = tx
+                    .metadata()
+                    .find(721)
+                    .map(|metadatum| OnchainMetadata::from_metadatum(&self.unit, metadatum.clone()))
+                    .transpose()?
+                    .flatten();
 
-            let out = tx
-                .metadata()
-                .find(721)
-                .map(|metadatum| OnchainMetadata::from_metadatum(&self.unit, metadatum.clone()))
-                .transpose()?
-                .flatten();
-
-            return Ok(out);
+                return Ok(out);
+            }
         }
 
         Ok(None)

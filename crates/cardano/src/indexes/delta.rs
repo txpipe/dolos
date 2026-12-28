@@ -211,19 +211,14 @@ impl CardanoIndexDeltaBuilder {
     /// (`roll::scripts::tx_script_hashes`), and a script's first tag is the
     /// block its staged row names.
     pub fn add_tx_scripts(&mut self, tx: &MultiEraTx) {
-        use pallas::ledger::traverse::{ComputeHash as _, OriginalHash as _};
+        use pallas::ledger::traverse::ComputeHash as _;
 
         if !tx.is_valid() {
             return;
         }
 
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates native_scripts; moving to multi_era_native_scripts is a separate change"
-        )]
-        let native_scripts = tx.native_scripts();
-        for script in native_scripts {
-            self.add_script_hash(script.original_hash().to_vec());
+        for script in tx.multi_era_native_scripts() {
+            self.add_script_hash(script.hash().to_vec());
         }
         for script in tx.plutus_v1_scripts() {
             self.add_script_hash(script.compute_hash().to_vec());
@@ -234,25 +229,35 @@ impl CardanoIndexDeltaBuilder {
         for script in tx.plutus_v3_scripts() {
             self.add_script_hash(script.compute_hash().to_vec());
         }
+        for script in tx.plutus_v4_scripts() {
+            self.add_script_hash(script.compute_hash().to_vec());
+        }
 
-        for script in pallas_extras::aux_native_scripts(tx) {
-            self.add_script_hash(pallas_extras::native_script_hash(&script).to_vec());
+        for script in tx.multi_era_aux_native_scripts_with_bytes() {
+            self.add_script_hash(script.hash().to_vec());
         }
         for script in tx.aux_plutus_v1_scripts() {
+            self.add_script_hash(script.compute_hash().to_vec());
+        }
+        for script in tx.aux_plutus_v2_scripts() {
+            self.add_script_hash(script.compute_hash().to_vec());
+        }
+        for script in tx.aux_plutus_v3_scripts() {
+            self.add_script_hash(script.compute_hash().to_vec());
+        }
+        for script in tx.aux_plutus_v4_scripts() {
             self.add_script_hash(script.compute_hash().to_vec());
         }
 
         // a phase-2-invalid tx produces its collateral return, which is tagged
         // with the other outputs it produces
         let collateral_return = tx.collateral_return();
-        #[allow(
-            deprecated,
-            reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-        )]
-        let collateral_script_ref = collateral_return.as_ref().and_then(|x| x.script_ref());
+        let collateral_script_ref = collateral_return
+            .as_ref()
+            .and_then(|x| x.multi_era_script_ref());
 
         if let Some(script_ref) = collateral_script_ref {
-            self.add_script_hash(pallas_extras::script_ref_hash(&script_ref).to_vec());
+            self.add_script_hash(script_ref.hash().to_vec());
         }
     }
 
@@ -468,13 +473,8 @@ impl CardanoIndexDeltaBuilder {
                     self.add_datum(&datum);
                 }
 
-                #[allow(
-                    deprecated,
-                    reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-                )]
-                let script_ref = output.script_ref();
-                if let Some(script_ref) = script_ref {
-                    self.add_script_hash(pallas_extras::script_ref_hash(&script_ref).to_vec());
+                if let Some(script_ref) = output.multi_era_script_ref() {
+                    self.add_script_hash(script_ref.hash().to_vec());
                 }
             }
 
@@ -637,16 +637,8 @@ pub fn utxo_tags(output: &MultiEraOutput) -> Vec<Tag> {
     }
 
     // Reference script tag
-    #[allow(
-        deprecated,
-        reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-    )]
-    let script_ref = output.script_ref();
-    if let Some(script_ref) = script_ref {
-        tags.push(Tag::new(
-            utxo::SCRIPT_REF,
-            pallas_extras::script_ref_hash(&script_ref).to_vec(),
-        ));
+    if let Some(script_ref) = output.multi_era_script_ref() {
+        tags.push(Tag::new(utxo::SCRIPT_REF, script_ref.hash().to_vec()));
     }
 
     tags
@@ -937,13 +929,8 @@ mod tests {
             builder.add_tx_scripts(&tx);
 
             for (_, output) in tx.produces() {
-                #[allow(
-                    deprecated,
-                    reason = "Pallas 1.5 deprecates script_ref; moving to multi_era_script_ref is a separate change"
-                )]
-                let script_ref = output.script_ref();
-                if let Some(script_ref) = script_ref {
-                    builder.add_script_hash(pallas_extras::script_ref_hash(&script_ref).to_vec());
+                if let Some(script_ref) = output.multi_era_script_ref() {
+                    builder.add_script_hash(script_ref.hash().to_vec());
                 }
             }
 
@@ -1667,5 +1654,134 @@ mod tests {
         // and the output block B spent itself left no key behind
         let spent_in_block = txo(20, 1);
         assert!(keys.iter().all(|(_, _, _, key)| *key != spent_in_block));
+    }
+
+    #[test]
+    fn dijkstra_script_and_utxo_tags_match_script_hashes() {
+        use pallas::ledger::traverse::Era;
+        use std::collections::BTreeSet;
+
+        let (cbor, ref_v4, _, _, _, _) = crate::roll::scripts::tests::dijkstra_script_tx();
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+
+        let mut builder = CardanoIndexDeltaBuilder::new();
+        builder.start_block(1, vec![0xaa; 32], Some(1));
+        builder.add_tx_scripts(&tx);
+
+        for (_, output) in tx.produces() {
+            if let Some(script_ref) = output.multi_era_script_ref() {
+                builder.add_script_hash(script_ref.hash().to_vec());
+            }
+            let out_tags = utxo_tags(&output);
+            assert!(out_tags
+                .iter()
+                .any(|t| t.dimension == utxo::SCRIPT_REF && t.key == ref_v4.to_vec()));
+        }
+
+        let tagged: BTreeSet<Vec<u8>> = builder
+            .build()
+            .iter()
+            .flat_map(|block| block.tags.iter())
+            .filter(|tag| tag.dimension == archive::SCRIPT)
+            .map(|tag| tag.key.clone())
+            .collect();
+
+        let counted: BTreeSet<Vec<u8>> = crate::roll::scripts::tx_script_hashes(&tx)
+            .iter()
+            .map(|x| x.to_vec())
+            .collect();
+
+        assert_eq!(tagged, counted);
+    }
+
+    #[test]
+    fn dijkstra_guarding_redeemer_tags_script_redeemers() {
+        use pallas::{
+            codec::utils::{Int, KeepRaw, MaybeIndefArray, Nullable},
+            ledger::{
+                primitives::{dijkstra, BigInt, ExUnits, PlutusData, StakeCredential},
+                traverse::MultiEraBlock,
+            },
+        };
+        use std::collections::BTreeMap;
+
+        let script = Hash::from([0xCCu8; 28]);
+        let body = dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![]),
+            outputs: MaybeIndefArray::Def(vec![]),
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            guards: Some(dijkstra::Guards::Credentials(
+                dijkstra::NonEmptySet::from_vec(vec![StakeCredential::ScriptHash(script)]).unwrap(),
+            )),
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        };
+
+        let redeemers = BTreeMap::from_iter([(
+            dijkstra::RedeemersKey {
+                tag: dijkstra::RedeemerTag::Guarding,
+                index: 0,
+            },
+            dijkstra::RedeemersValue {
+                data: PlutusData::BigInt(BigInt::Int(Int::from(0))),
+                ex_units: ExUnits { mem: 1, steps: 1 },
+            },
+        )]);
+
+        let witness_set = dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(dijkstra::Redeemers(redeemers))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        };
+
+        let body_cbor = minicbor::to_vec(&body).unwrap();
+        let body = minicbor::decode::<KeepRaw<'_, dijkstra::TransactionBody<'_>>>(&body_cbor)
+            .unwrap()
+            .to_owned();
+        let tx_cbor = minicbor::to_vec(dijkstra::BlockTransaction {
+            transaction_body: body,
+            transaction_witness_set: KeepRaw::from(witness_set),
+            auxiliary_data: Nullable::Null,
+            success: true,
+        })
+        .unwrap();
+
+        let (_, block_cbor) =
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(100, 1, None, &[&tx_cbor]);
+        let block = MultiEraBlock::decode(&block_cbor).unwrap();
+
+        let mut builder = CardanoIndexDeltaBuilder::new();
+        builder.index_block(&block, &std::collections::HashMap::new());
+        let archive_deltas = builder.build();
+
+        assert!(archive_deltas[0]
+            .tags
+            .iter()
+            .any(|tag| tag.dimension == archive::SCRIPT_REDEEMERS && tag.key == script.to_vec()));
     }
 }

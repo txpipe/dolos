@@ -200,10 +200,17 @@ pub fn registry() -> Vec<Entry> {
             enc_epochs,
             EpochState,
             canaries::epoch_state,
-            &[Pinned {
-                rev: 1,
-                hex: include_str!("goldens/epochs.rev1.hex"),
-            }]
+            &[
+                Pinned {
+                    rev: 1,
+                    hex: include_str!("goldens/epochs.rev1.hex"),
+                },
+                // Appended `RollingStats.direct_deposits` at CBOR index 16.
+                Pinned {
+                    rev: 2,
+                    hex: include_str!("goldens/epochs.rev2.hex"),
+                },
+            ]
         ),
         entity_entry!(
             enc_eras,
