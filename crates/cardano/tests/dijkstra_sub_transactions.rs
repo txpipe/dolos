@@ -179,7 +179,7 @@ fn dijkstra_block(
         .map(|tx| minicbor::to_vec(tx).expect("encode dijkstra tx"))
         .collect();
     let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
-    make_dijkstra_block_with_raw_txs(slot, block_number, prev_hash, &refs)
+    make_dijkstra_block_with_raw_txs(slot, block_number, prev_hash, &refs, false)
 }
 
 fn seed_utxo(domain: &ToyDomain, txo: TxoRef, addr: &Address, coin: u64) {
@@ -1081,7 +1081,8 @@ fn dijkstra_subtx_fixture_rolls_and_undoes() {
     let domain = ToyDomain::new_with_genesis(preview_dijkstra_genesis(), None, None);
 
     let (point0, raw0) = dijkstra_block(5, 1, None, vec![]);
-    let (_point1, raw1) = make_dijkstra_block_with_raw_txs(10, 2, hash_of(&point0), &[&raw_tx]);
+    let (_point1, raw1) =
+        make_dijkstra_block_with_raw_txs(10, 2, hash_of(&point0), &[&raw_tx], false);
 
     let block1 = MultiEraBlock::decode(&raw1).unwrap();
     let ledger_txs: Vec<_> = block_ledger_txs(&block1).collect();

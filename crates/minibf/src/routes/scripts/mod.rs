@@ -152,8 +152,13 @@ pub(super) mod testing {
         .unwrap();
 
         let slot = 900_000;
-        let (point, block_cbor) =
-            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(slot, 100, None, &[&tx_cbor]);
+        let (point, block_cbor) = dolos_testing::blocks::make_dijkstra_block_with_raw_txs(
+            slot,
+            100,
+            None,
+            &[&tx_cbor],
+            false,
+        );
 
         let app = TestApp::new_with_cfg_and_setup(SyntheticBlockConfig::default(), |domain, _| {
             let writer = domain.archive().start_writer().unwrap();

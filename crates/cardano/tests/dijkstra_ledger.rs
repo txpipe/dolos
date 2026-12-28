@@ -1125,6 +1125,7 @@ fn apply_and_undo_dijkstra_fixtures_restores_state() {
         decoded_fixture.number() + 1,
         Some(decoded_fixture.hash()),
         &[&fixture_subtx_raw],
+        false,
     );
 
     // Rich synthetic Dijkstra block after the fixtures with a pool registration

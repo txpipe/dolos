@@ -9,6 +9,7 @@ Options:
           Possible values:
           - cursors:            WAL, archive and state tips tell one story
           - archive-continuity: the archive's blocks form a chain
+          - certified-blocks:   Leios-certified blocks carry their transactions
           - account-epochs:     account epoch positions agree with the live epoch
           - epoch-log:          the archive's epoch log is contiguous and complete
           - totals:             pot totals and delegation referents (scans the whole UTxO set)

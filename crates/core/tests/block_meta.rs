@@ -824,7 +824,7 @@ async fn sub_tx_resolves_for_metadata_and_cbor_but_not_block_by_tx_hash() {
 
     let raw_tx =
         hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
-    let (point, raw_block) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx]);
+    let (point, raw_block) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx], false);
     let block = MultiEraBlock::decode(&raw_block).unwrap();
     let parent_tx = &block.txs()[0];
     let parent_hash = parent_tx.hash();

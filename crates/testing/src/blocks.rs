@@ -482,6 +482,7 @@ pub fn make_dijkstra_block_with_raw_txs(
     block_number: u64,
     prev_hash: Option<Hash<32>>,
     raw_txs: &[&[u8]],
+    with_leios_cert: bool,
 ) -> (ChainPoint, RawBlock) {
     use pallas::codec::utils::{MaybeIndefArray, Nullable};
     use pallas::ledger::primitives::dijkstra;
@@ -512,7 +513,7 @@ pub fn make_dijkstra_block_with_raw_txs(
                 highest_supported_major_version: 12,
                 self_reported_software_tag: 0,
             },
-            block_body_contains_leios_cert: false,
+            block_body_contains_leios_cert: with_leios_cert,
             eb_references_announcement: Nullable::Null,
         }),
         body_signature: Bytes::from(vec![0x18]),
@@ -522,7 +523,14 @@ pub fn make_dijkstra_block_with_raw_txs(
         header: KeepRaw::from(header),
         block_body: dijkstra::BlockBody {
             transactions: MaybeIndefArray::Def(transactions),
-            leios_certificate: Nullable::Null,
+            leios_certificate: if with_leios_cert {
+                Nullable::Some(dijkstra::LeiosCertificate {
+                    signers: Bytes::from(vec![0x01]),
+                    signature: Bytes::from(vec![0x00; 48]),
+                })
+            } else {
+                Nullable::Null
+            },
             peras_certificate: Nullable::Null,
         },
     };
@@ -559,11 +567,24 @@ mod tests {
 
         let raw_tx =
             hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
-        let (_, wrapped) = make_dijkstra_block_with_raw_txs(853_600, 1, None, &[&raw_tx]);
+        let (_, wrapped) = make_dijkstra_block_with_raw_txs(853_600, 1, None, &[&raw_tx], false);
         let wrapped_block = MultiEraBlock::decode(&wrapped).unwrap();
         assert_eq!(wrapped_block.era(), Era::Dijkstra);
+        assert!(wrapped_block.leios_certificate().is_none());
+        assert_eq!(
+            wrapped_block.header().block_body_contains_leios_cert(),
+            Some(false)
+        );
         let txs = wrapped_block.txs();
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].sub_transactions().len(), 1);
+
+        let (_, certified) = make_dijkstra_block_with_raw_txs(853_601, 2, None, &[&raw_tx], true);
+        let certified_block = MultiEraBlock::decode(&certified).unwrap();
+        assert!(certified_block.leios_certificate().is_some());
+        assert_eq!(
+            certified_block.header().block_body_contains_leios_cert(),
+            Some(true)
+        );
     }
 }

@@ -1536,7 +1536,14 @@ mod tests {
             };
 
             let raw_tx = minicbor::to_vec(&tx).unwrap();
-            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(SLOT, 1, None, &[&raw_tx]).1
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(
+                SLOT,
+                1,
+                None,
+                &[&raw_tx],
+                false,
+            )
+            .1
         };
 
         let genesis = Arc::new(crate::load_test_genesis("preview"));

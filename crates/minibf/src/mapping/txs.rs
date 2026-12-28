@@ -1816,8 +1816,13 @@ pub(crate) mod tx_cbor_tests {
         })
         .unwrap();
 
-        let (_, block_cbor) =
-            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(100, 1, None, &[&tx_cbor]);
+        let (_, block_cbor) = dolos_testing::blocks::make_dijkstra_block_with_raw_txs(
+            100,
+            1,
+            None,
+            &[&tx_cbor],
+            false,
+        );
 
         let mut pparams = PParamsSet::default();
         pparams.set(PParamValue::ExecutionCosts(ExUnitPrices {

@@ -79,7 +79,7 @@ fn build_dijkstra_tx_block(
         success: true,
     };
     let raw_tx = minicbor::to_vec(&tx).expect("encode dijkstra block tx");
-    make_dijkstra_block_with_raw_txs(slot, block_number, None, &[&raw_tx])
+    make_dijkstra_block_with_raw_txs(slot, block_number, None, &[&raw_tx], false)
 }
 
 fn empty_dijkstra_body() -> dijkstra::TransactionBody<'static> {
@@ -494,7 +494,8 @@ async fn serves_dijkstra_donation_pool_retire_proposal_and_votes() {
 async fn resolves_input_spending_sub_tx_output_and_returns_404_for_sub_tx_hash() {
     let raw_parent =
         hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
-    let (point1, block1_raw) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_parent]);
+    let (point1, block1_raw) =
+        make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_parent], false);
     let block1 = MultiEraBlock::decode(&block1_raw).unwrap();
     let block1_txs = block1.txs();
     let sub_tx = block1_txs[0].sub_transactions()[0].clone();
