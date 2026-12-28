@@ -103,7 +103,7 @@ pub const SCHEMA_REVS: [(Namespace, u64); 31] = [
     (DRepEpochLog::NS, 1),
     (DRepObservationState::NS, 1),
     (DRepState::NS, 1),
-    (EpochState::NS, 1),
+    (EpochState::NS, 2),
     (EraState::NS, 1),
     (FirstMintChunk::NS, 1),
     (FirstMintSet::NS, 1),
