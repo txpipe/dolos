@@ -8,26 +8,27 @@ use std::{
 
 use dolos_cardano::{
     indexes::{
-        archive_dimensions, AsyncCardanoQueryExt as _, CardanoIndexDeltaBuilder,
+        archive_dimensions, entities, AsyncCardanoQueryExt as _, CardanoIndexDeltaBuilder,
         CardanoStateIndexExt as _, SlotOrder,
     },
     model::{
         AccountAddressEpochs, AccountAddressSet, AccountKey, AccountState, AddressKey,
         AddressStats, AssetKey, AssetMintChunk, AssetMintSet, DRepKey, DRepObservationState,
-        DRepState, DatumKey, DatumState, EpochValue, FirstMintSet, MetadataLabelState, PolicyKey,
-        Stake,
+        DRepState, DatumKey, DatumState, EpochValue, FirstMintChunk, FirstMintSet,
+        MetadataLabelState, PolicyFirstMintChunk, PolicyKey, Stake,
     },
     owned::OwnedMultiEraOutput,
     pallas_extras::{block_ledger_txs, is_sub_tx},
     periods::{
-        self, account_addresses, asset_mints, assets, first_mints, stats::sum_block_txs, GroupKey,
+        self, account_addresses, asset_mints, assets, first_mints, stats::sum_block_txs,
+        ChunkRow as _, GroupKey,
     },
     utxoset::resolve_utxos,
 };
 use dolos_core::{
-    sync::SyncExt as _, ArchiveStore as _, AsyncQueryFacade, ChainPoint, Domain as _, EraCbor,
-    Genesis, RangeOf, RawBlock, StateStore as _, StateWriter as _, TagOrder, TagStart, TxoRef,
-    UtxoPosition, UtxoSetDelta, UtxoValue,
+    sync::SyncExt as _, ArchiveStore as _, ArchiveWriter as _, AsyncQueryFacade, ChainPoint,
+    Domain as _, EraCbor, Genesis, RangeOf, RawBlock, StateStore as _, StateWriter as _, TagOrder,
+    TagStart, TxoRef, UtxoPosition, UtxoSetDelta, UtxoValue,
 };
 use dolos_testing::{
     blocks::{make_conway_block_with_txs_at, make_dijkstra_block_with_raw_txs},
@@ -2028,6 +2029,223 @@ fn pre_dijkstra_block_writes_unchanged_mint_first_mint_and_address_rows() {
     assert!(domain
         .state()
         .iter_entities_typed::<AccountAddressSet>(Some(RangeOf::prefix(&acct)))
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+/// Replaying a Dijkstra batch into fresh state over sealed archive rows written
+/// by an older parent-index build rewrites the global and per-policy first-mint
+/// lists, mint history, and account address order to execution order.
+#[tokio::test]
+async fn sealed_dijkstra_batch_rows_repair_on_rewrite_over_old_order() {
+    let domain = ToyDomain::new_with_genesis(preview_dijkstra_genesis(), None, None);
+
+    let policy: Hash<28> = [0x66; 28].into();
+    let asset_a = AssetKey::of_parts(policy.as_slice(), b"ASSET_A");
+    let asset_z = AssetKey::of_parts(policy.as_slice(), b"Z_FIRST");
+    let asset_b = AssetKey::of_parts(policy.as_slice(), b"A_SECOND");
+    let subject_a = [policy.as_slice(), b"ASSET_A"].concat();
+    let subject_z = [policy.as_slice(), b"Z_FIRST"].concat();
+    let subject_b = [policy.as_slice(), b"A_SECOND"].concat();
+
+    let acct = AccountKey(stake_cred(0x51));
+    let filler = shelley_addr(0x01, 0x52);
+    let addr_first = shelley_addr(0x90, 0x51);
+    let addr_second = shelley_addr(0x50, 0x51);
+    let addr_third = shelley_addr(0x10, 0x51);
+
+    let (point0, raw0) = dijkstra_block(5, 1, None, vec![]);
+    domain.roll_forward(raw0).unwrap();
+
+    let sub0 = dijkstra::SubTransaction {
+        sub_transaction_body: KeepRaw::from(dijkstra::SubTransactionBody {
+            outputs: MaybeIndefArray::Def(vec![
+                post_alonzo_output(&filler, 1_000_000, None),
+                post_alonzo_output(&filler, 1_000_000, None),
+                post_alonzo_output(&addr_first, 1_000_000, None),
+            ]),
+            mint: Some(dijkstra_mint_map(
+                policy,
+                &[("ASSET_A", 10), ("Z_FIRST", 1)],
+            )),
+            ..empty_sub_tx_body()
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+    };
+    let sub1 = dijkstra::SubTransaction {
+        sub_transaction_body: KeepRaw::from(dijkstra::SubTransactionBody {
+            outputs: MaybeIndefArray::Def(vec![
+                post_alonzo_output(&filler, 1_000_000, None),
+                post_alonzo_output(&addr_second, 1_000_000, None),
+            ]),
+            mint: Some(dijkstra_mint_map(
+                policy,
+                &[("ASSET_A", 7), ("A_SECOND", 1)],
+            )),
+            ..empty_sub_tx_body()
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+    };
+    let tx = dijkstra::BlockTransaction {
+        transaction_body: KeepRaw::from(dijkstra::TransactionBody {
+            outputs: MaybeIndefArray::Def(vec![post_alonzo_output(&addr_third, 1_000_000, None)]),
+            mint: Some(dijkstra_mint_map(policy, &[("ASSET_A", -4)])),
+            sub_transactions: Some(dijkstra::NonEmptySet::try_from(vec![sub0, sub1]).unwrap()),
+            ..empty_tx_body(200_000)
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+        success: true,
+    };
+
+    let (_point1, raw1) = dijkstra_block(10, 2, hash_of(&point0), vec![tx]);
+    let block1 = MultiEraBlock::decode(&raw1).unwrap();
+    let ledger_txs: Vec<_> = block_ledger_txs(&block1).collect();
+    assert_eq!(ledger_txs.len(), 3);
+    let sub0_hash = ledger_txs[0].1.hash();
+    let sub1_hash = ledger_txs[1].1.hash();
+    let parent_hash = ledger_txs[2].1.hash();
+
+    let chain = dolos_cardano::eras::load_era_summary::<ToyDomain>(domain.state()).unwrap();
+    domain.roll_forward(raw1).unwrap();
+
+    // Seed archive rows produced by an older shared parent-index seal: same
+    // first-mint membership sorted A_SECOND before Z_FIRST, collapsed mint
+    // history, and output-index-ordered account addresses.
+    let epoch_slot = chain.epoch_start(0);
+    let writer = domain.archive().start_writer().unwrap();
+    writer
+        .write_log_typed(
+            epoch_slot,
+            &0u32,
+            &FirstMintChunk::new(
+                3,
+                vec![subject_a.clone(), subject_b.clone(), subject_z.clone()],
+            ),
+        )
+        .unwrap();
+    writer
+        .write_log_typed(
+            epoch_slot,
+            &(PolicyKey(policy), 0u32),
+            &PolicyFirstMintChunk::new(
+                3,
+                vec![
+                    b"ASSET_A".to_vec(),
+                    b"A_SECOND".to_vec(),
+                    b"Z_FIRST".to_vec(),
+                ],
+            ),
+        )
+        .unwrap();
+    for asset in [asset_a, asset_b, asset_z] {
+        writer
+            .write_entity(entities::ASSET, asset.0.as_slice(), 10)
+            .unwrap();
+    }
+    writer
+        .write_log_typed(
+            epoch_slot,
+            &(asset_a, 0u32),
+            &AssetMintChunk::new(
+                1,
+                vec![AssetMintSet {
+                    tx_hash: sub0_hash,
+                    amount: 10,
+                    names_asset: false,
+                }],
+            ),
+        )
+        .unwrap();
+    writer
+        .write_log_typed(
+            epoch_slot,
+            &(acct.clone(), 0u32),
+            &AccountAddressEpochs::new(
+                3,
+                vec![
+                    addr_third.to_vec(),
+                    addr_second.to_vec(),
+                    addr_first.to_vec(),
+                ],
+            ),
+        )
+        .unwrap();
+    writer.commit().unwrap();
+
+    let boundary = sealable_boundary(&chain, &domain.genesis(), 0);
+    periods::seal_staged::<ToyDomain>(
+        domain.state(),
+        domain.archive(),
+        &chain,
+        &domain.genesis(),
+        boundary,
+    )
+    .unwrap();
+
+    let expected_first = vec![subject_a.clone(), subject_z, subject_b];
+    let expected_history = vec![(sub0_hash, 10), (sub1_hash, 7), (parent_hash, -4)];
+    let expected_history_desc: Vec<_> = expected_history.iter().rev().copied().collect();
+    let expected_addrs = vec![
+        addr_first.to_vec(),
+        addr_second.to_vec(),
+        addr_third.to_vec(),
+    ];
+    let expected_addrs_desc: Vec<_> = expected_addrs.iter().rev().cloned().collect();
+
+    assert_eq!(
+        first_mints::all_page(&domain, &chain, 0..=0, SlotOrder::Asc, 0, 10).unwrap(),
+        expected_first
+    );
+    assert_eq!(
+        first_mints::policy_page(&domain, &chain, 0..=0, &policy, SlotOrder::Asc, 0, 10).unwrap(),
+        Some(expected_first)
+    );
+    assert_eq!(
+        asset_mints::page(&domain, &chain, 0..=0, &asset_a, SlotOrder::Asc, 0, 10).unwrap(),
+        expected_history
+    );
+    assert_eq!(
+        asset_mints::page(&domain, &chain, 0..=0, &asset_a, SlotOrder::Desc, 0, 10).unwrap(),
+        expected_history_desc
+    );
+
+    let summary =
+        assets::asset_summary(&domain, &chain, 0, subject_a, &assets::WalkBudget::new(100))
+            .await
+            .unwrap()
+            .expect("repaired asset summary");
+    assert_eq!(summary.fold.quantity(), 13);
+    assert_eq!(summary.fold.mint_tx_count, 3);
+    assert_eq!(summary.fold.initial_tx, Some(sub0_hash));
+
+    assert_eq!(
+        account_addresses::page(&domain, &chain, 0..=0, &acct, SlotOrder::Asc, 0, 10).unwrap(),
+        expected_addrs
+    );
+    assert_eq!(
+        account_addresses::page(&domain, &chain, 0..=0, &acct, SlotOrder::Desc, 0, 10).unwrap(),
+        expected_addrs_desc
+    );
+
+    assert!(domain
+        .state()
+        .iter_entities_typed::<FirstMintSet>(None)
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(domain
+        .state()
+        .iter_entities_typed::<AssetMintSet>(None)
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(domain
+        .state()
+        .iter_entities_typed::<AccountAddressSet>(None)
         .unwrap()
         .next()
         .is_none());
