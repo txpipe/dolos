@@ -605,6 +605,12 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
         let effective_margin =
             formulas::effective_margin(pallas_ratio!(pool_params.margin), min_pool_margin.as_ref());
 
+        let min_pool_cost = dijkstra_or_later
+            .then(|| ctx.pparams().min_pool_cost())
+            .flatten();
+
+        let effective_cost = formulas::effective_cost(pool_params.cost, min_pool_cost);
+
         let total_pool_reward = formulas::pool_rewards(
             epoch_rewards,
             circulating_supply,
@@ -622,7 +628,7 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
 
         let operator_share = formulas::pool_operator_share(
             total_pool_reward,
-            pool_params.cost,
+            effective_cost,
             effective_margin.clone(),
             pool_stake,
             live_pledge,
@@ -665,7 +671,7 @@ pub fn define_rewards<C: RewardsContext>(ctx: &C) -> Result<RewardMap<C>, ChainE
                     total_pool_reward,
                     pool_stake,
                     circulating_supply,
-                    pool_params.cost,
+                    effective_cost,
                     effective_margin.clone(),
                     &owners,
                     babbage_or_later,
@@ -1296,5 +1302,106 @@ mod tests {
             run_rupd_rewards(neutral(base_pparams(12)), active(base_pparams(12))),
             (1_750_000, 8_550_000)
         );
+    }
+
+    #[test]
+    fn dijkstra_min_pool_cost_clamps_effective_cost() {
+        use crate::PParamValue as V;
+        use pallas::ledger::primitives::RationalNumber;
+
+        // Shared ledger inputs from TestContext:
+        //   poolR = 10_300_000, declared cost = 300_000, margin = 5/100
+        //   s/sigma = 1/10, t/sigma = 9/10
+        //   m = 5/100 -> operator = c + floor((poolR - c) * 0.145)
+        //                delegator = floor((poolR - c) * 0.95 * 0.9)
+        //
+        // Absent MinPoolCost: effective_cost = 300_000, after_cost = 10_000_000
+        assert_eq!(run_rewards(base_pparams(12)), (1_750_000, 8_550_000));
+
+        // MinPoolCost(0): effective_cost = 300_000
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolCost(0))),
+            (1_750_000, 8_550_000)
+        );
+
+        // MinPoolCost(100_000) < declared cost (300_000): declared cost wins
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolCost(100_000))),
+            (1_750_000, 8_550_000)
+        );
+
+        // MinPoolCost(300_000) == declared cost (300_000)
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolCost(300_000))),
+            (1_750_000, 8_550_000)
+        );
+
+        // MinPoolCost(1_300_000) > declared cost (300_000):
+        //   after_cost = 10_300_000 - 1_300_000 = 9_000_000
+        //   operator = 1_300_000 + floor(9_000_000 * 0.145) = 2_605_000
+        //   delegator = floor(9_000_000 * 0.855) = 7_695_000
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolCost(1_300_000))),
+            (2_605_000, 7_695_000)
+        );
+
+        // MinPoolCost(10_300_000) == poolR and MinPoolCost(20_000_000) > poolR:
+        //   operator takes all, delegator gets 0
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolCost(10_300_000))),
+            (10_300_000, 0)
+        );
+        assert_eq!(
+            run_rewards(base_pparams(12).with(V::MinPoolCost(20_000_000))),
+            (10_300_000, 0)
+        );
+
+        // Combined with maxPledgeLeverage = 5/1 and minPoolMargin = 20/100:
+        //   poolR = 5_135_000, effective_cost = 1_135_000 -> after_cost = 4_000_000
+        //   m = 20/100:
+        //     operator = 1_135_000 + floor(4_000_000 * 0.28) = 2_255_000
+        //     delegator = floor(4_000_000 * 0.72) = 2_880_000
+        assert_eq!(
+            run_rewards(
+                base_pparams(12)
+                    .with(V::MaxPledgeLeverage(Some(RationalNumber {
+                        numerator: 5,
+                        denominator: 1,
+                    })))
+                    .with(V::MinPoolMargin(RationalNumber {
+                        numerator: 20,
+                        denominator: 100,
+                    }))
+                    .with(V::MinPoolCost(1_135_000))
+            ),
+            (2_255_000, 2_880_000)
+        );
+
+        // Pre-Dijkstra (protocol major 11): minPoolCost does not clamp declared cost
+        assert_eq!(
+            run_rewards(base_pparams(11).with(V::MinPoolCost(1_300_000))),
+            (1_750_000, 8_550_000)
+        );
+        assert_eq!(
+            run_rewards(base_pparams(11).with(V::MinPoolCost(20_000_000))),
+            (1_750_000, 8_550_000)
+        );
+    }
+
+    #[test]
+    fn rupd_load_uses_marked_min_pool_cost() {
+        use crate::PParamValue as V;
+
+        let high = base_pparams(12).with(V::MinPoolCost(1_300_000));
+        let low = base_pparams(12).with(V::MinPoolCost(300_000));
+
+        // Marked high, live low -> pays clamped result (2_605_000, 7_695_000).
+        assert_eq!(
+            run_rupd_rewards(high.clone(), low.clone()),
+            (2_605_000, 7_695_000)
+        );
+
+        // Marked low, live high -> pays declared-cost result (1_750_000, 8_550_000).
+        assert_eq!(run_rupd_rewards(low, high), (1_750_000, 8_550_000));
     }
 }
