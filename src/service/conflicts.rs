@@ -65,10 +65,6 @@ impl Resources {
                 "serve.trp.listen_address",
                 serve.trp.as_ref().map(|x| x.listen_address.to_string()),
             ),
-            (
-                "relay.listen_address",
-                config.relay.as_ref().map(|x| x.listen_address.clone()),
-            ),
         ]
         .into_iter()
         .filter_map(|(key, address)| Some((key, address?)))

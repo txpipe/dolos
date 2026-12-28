@@ -2,11 +2,10 @@ use clap::Parser;
 use dolos_cardano::networks::{self, KnownNetwork, Peer};
 use dolos_core::config::{
     BootstrapCacheConfig, BootstrapConfig, ChainConfig, GrpcConfig, HistoryConfig, HistoryMode,
-    HistoryWindow, MinibfConfig, MinikupoConfig, PeerConfig, RelayConfig, RootConfig,
-    StelaeBootstrapConfig, TrpConfig, UpstreamConfig, ARCHIVE_CACHE_NAMESPACES,
-    OFFCHAIN_CACHE_NAMESPACES,
+    HistoryWindow, MinibfConfig, MinikupoConfig, PeerConfig, RootConfig, StelaeBootstrapConfig,
+    TrpConfig, UpstreamConfig, ARCHIVE_CACHE_NAMESPACES, OFFCHAIN_CACHE_NAMESPACES,
 };
-use inquire::{Confirm, MultiSelect, Select, Text};
+use inquire::{MultiSelect, Select, Text};
 use miette::{Context as _, IntoDiagnostic};
 use std::{fmt::Display, io::IsTerminal as _, path::Path};
 
@@ -235,10 +234,6 @@ pub struct Args {
     /// Serve clients via Ouroboros
     #[arg(long)]
     serve_ouroboros: Option<bool>,
-
-    /// Enable relay operations
-    #[arg(long)]
-    enable_relay: Option<bool>,
 }
 
 struct ConfigEditor {
@@ -477,21 +472,6 @@ impl ConfigEditor {
         self
     }
 
-    fn apply_enable_relay(mut self, value: Option<bool>) -> Self {
-        if let Some(value) = value {
-            if value {
-                self.config.relay = RelayConfig {
-                    listen_address: "[::]:30031".into(),
-                }
-                .into();
-            } else {
-                self.config.relay = None;
-            }
-        }
-
-        self
-    }
-
     fn fill_values_from_args(self, args: &Args) -> miette::Result<Self> {
         if matches!(args.bootstrap, Some(m) if m != BootstrapMethod::Snapshot)
             && (args.snapshot_source.is_some() || args.snapshot_point.is_some())
@@ -511,8 +491,7 @@ impl ConfigEditor {
             .apply_serve_minibf(args.serve_minibf)
             .apply_serve_minikupo(args.serve_minikupo)
             .apply_serve_trp(args.serve_trp)
-            .apply_serve_ouroboros(args.serve_ouroboros)
-            .apply_enable_relay(args.enable_relay);
+            .apply_serve_ouroboros(args.serve_ouroboros);
 
         let method = if let Some(method) = args.bootstrap {
             Some(method)
@@ -754,16 +733,6 @@ impl ConfigEditor {
         Ok(config)
     }
 
-    fn prompt_enable_relay(self) -> miette::Result<Self> {
-        let value = Confirm::new("Do you want to act as a relay for other nodes?")
-            .with_default(self.config.relay.is_some())
-            .prompt()
-            .into_diagnostic()
-            .context("asking for relay enabled")?;
-
-        Ok(self.apply_enable_relay(Some(value)))
-    }
-
     fn prompt_history_pruning(self) -> miette::Result<Self> {
         let value = Select::new(
             "How much history of the chain do you want to keep on disk?",
@@ -782,8 +751,7 @@ impl ConfigEditor {
             .prompt_remote_peer()?
             .prompt_history_pruning()?
             .prompt_bootstrap()?
-            .prompt_serve_apis()?
-            .prompt_enable_relay()?;
+            .prompt_serve_apis()?;
 
         Ok(self)
     }
@@ -929,8 +897,8 @@ fn refuse_unattended() -> ! {
         clap::error::ErrorKind::MissingRequiredArgument,
         "no terminal to prompt on; pass --known-network <NAME> to write the configuration \
          unattended, with --remote-peer, --max-chain-history, --bootstrap, --snapshot-source, \
-         --snapshot-point, --warm-once, --warm-every-start, --serve-* and --enable-relay as \
-         needed (see `dolos init --help`)\n",
+         --snapshot-point, --warm-once, --warm-every-start and --serve-* as needed \
+         (see `dolos init --help`)\n",
     )
     .exit()
 }

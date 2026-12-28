@@ -6,6 +6,7 @@ use tracing::info;
 use crate::adapters::DomainAdapter;
 use crate::prelude::*;
 
+#[cfg(any(unix, test))]
 pub(crate) mod accept;
 
 #[cfg(feature = "grpc")]

@@ -32,7 +32,5 @@ Options:
           Serve clients TRP [possible values: true, false]
       --serve-ouroboros <SERVE_OUROBOROS>
           Serve clients via Ouroboros [possible values: true, false]
-      --enable-relay <ENABLE_RELAY>
-          Enable relay operations [possible values: true, false]
   -h, --help
           Print help
