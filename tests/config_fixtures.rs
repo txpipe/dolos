@@ -196,7 +196,6 @@ fn the_full_reference_parses() {
     assert_eq!(trp.max_optimize_rounds(), 10);
     assert_eq!(trp.extra_fees_lovelace, Some(200_000));
 
-    assert_eq!(config.relay.as_ref().unwrap().listen_address, "[::]:30031");
     assert_eq!(
         config.logging,
         LoggingConfig {
@@ -311,7 +310,6 @@ fn omitted_sections_take_their_defaults() {
     assert_eq!(config.serve.max_concurrent_heavy_scans, 32);
     assert_eq!(config.serve.heavy_scan_queue_seconds, 5);
     assert!(config.serve.grpc.is_none() && config.serve.minibf.is_none());
-    assert!(config.relay.is_none());
     assert_eq!(config.logging.level, tracing::Level::INFO);
     assert!(config.telemetry.is_none());
 
@@ -2188,6 +2186,46 @@ fn a_grpc_tls_client_ca_root_is_refused() {
             .contains("unknown field `tls_client_ca_root`"),
         "{error}"
     );
+}
+
+/// `[relay]` is removed. A file that still sets it is refused, naming the
+/// section.
+#[test]
+#[serial]
+fn a_relay_section_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dolos.toml");
+    let config = std::fs::read_to_string(fixture("minimal.toml")).unwrap()
+        + "\n[relay]\nlisten_address = \"[::]:30031\"\n";
+    std::fs::write(&path, config).unwrap();
+
+    let error = load_with_env(&path, &[]).unwrap_err();
+
+    assert!(matches!(error, ConfigError::Read { .. }), "{error}");
+    assert!(
+        error.to_string().contains("unknown field `relay`"),
+        "{error}"
+    );
+}
+
+/// `DOLOS_RELAY__*` overrides are refused, naming the variable and unknown
+/// section.
+#[test]
+#[serial]
+fn a_relay_env_override_is_refused() {
+    let error = load_with_env(
+        &fixture("minimal.toml"),
+        &[(
+            "DOLOS_RELAY__LISTEN_ADDRESS",
+            std::ffi::OsStr::new("[::]:30031"),
+        )],
+    )
+    .unwrap_err();
+
+    assert!(matches!(error, ConfigError::Environment { .. }), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("DOLOS_RELAY__LISTEN_ADDRESS"), "{message}");
+    assert!(message.contains("unknown field `relay`"), "{message}");
 }
 
 /// The environment is read in lowercase, so two variables that differ only in

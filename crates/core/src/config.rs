@@ -1229,12 +1229,6 @@ impl ServeConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RelayConfig {
-    pub listen_address: String,
-}
-
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -1519,9 +1513,6 @@ pub struct RootConfig {
     #[serde(default, skip_serializing_if = "ServeConfig::is_default")]
     pub serve: ServeConfig,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<RelayConfig>,
-
     #[serde(default, skip_serializing_if = "LoggingConfig::is_default")]
     pub logging: LoggingConfig,
 
@@ -1548,7 +1539,6 @@ impl RootConfig {
             history: HistoryConfig::default(),
             mempool: MempoolConfig::default(),
             serve: ServeConfig::default(),
-            relay: None,
             logging: LoggingConfig::default(),
             telemetry: None,
             health: HealthConfig::default(),
