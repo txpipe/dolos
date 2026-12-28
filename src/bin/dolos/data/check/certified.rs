@@ -154,6 +154,7 @@ mod tests {
     use dolos_core::{ArchiveWriter as _, StateWriter as _};
     use dolos_testing::{
         blocks::{make_conway_block_with_prev, make_dijkstra_block_with_raw_txs},
+        faults::{FaultyArchiveStore, TestFault},
         measured::MeasuredStores,
         toy_domain::{MemoryStores, ToyStores as _},
     };
@@ -227,6 +228,33 @@ mod tests {
 
         let issues = check_certified_blocks(blocks.into_iter(), None, |_| {});
         assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn consecutive_empty_certified_blocks_report_each_immediate_predecessor() {
+        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false);
+        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[], true);
+        let (p3, b3) = make_dijkstra_block_with_raw_txs(102, 3, p2.hash(), &[], true);
+        let issues = check_certified_blocks(
+            vec![
+                (p1.slot(), b1.as_ref().clone()),
+                (p2.slot(), b2.as_ref().clone()),
+                (p3.slot(), b3.as_ref().clone()),
+            ]
+            .into_iter(),
+            None,
+            |_| {},
+        );
+
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        for (issue, prev) in issues.iter().zip([p1, p2]) {
+            let rollback = format!(
+                "rollback target is previous block at slot {} ({})",
+                prev.slot(),
+                prev.hash().unwrap(),
+            );
+            assert!(issue.detail.contains(&rollback), "{}", issue.detail);
+        }
     }
 
     #[test]
@@ -418,5 +446,57 @@ mod tests {
         // Reads only the block right before protocol 12 (slot 999) plus the 3
         // protocol-12 blocks.
         assert_eq!(stores.archive().counters.snapshot().block_reads, 4);
+    }
+
+    #[test]
+    fn store_without_protocol_12_passes_when_archive_reads_fail() {
+        let stores = MemoryStores::open();
+        let writer = stores.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(&EraKey::from(11u16), &era_state(11, 0, 0, None))
+            .unwrap();
+        writer.commit().unwrap();
+
+        let archive =
+            FaultyArchiveStore::new(stores.archive().clone(), TestFault::ArchiveStoreError);
+        assert!(archive.get_oldest_slot().is_err());
+        assert!(archive.get_range(None, None).is_err());
+        let issues = check_stores(stores.state(), &archive, |_| {}).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn first_protocol_12_finding_uses_nearest_pre_era_block() {
+        let stores = MemoryStores::open();
+        let state = stores.state().start_writer().unwrap();
+        state
+            .write_entity_typed(&EraKey::from(9u16), &era_state(9, 0, 0, Some((10, 1_000))))
+            .unwrap();
+        state
+            .write_entity_typed(&EraKey::from(12u16), &era_state(12, 10, 1_000, None))
+            .unwrap();
+        state.commit().unwrap();
+
+        let archive = stores.archive().start_writer().unwrap();
+        let (oldest, old_body) = make_conway_block_with_prev(10, None, 0);
+        let (prev, prev_body) = make_conway_block_with_prev(999, oldest.hash(), 1);
+        let (affected, body) = make_dijkstra_block_with_raw_txs(1_000, 2, prev.hash(), &[], true);
+        archive.apply(&oldest, &old_body).unwrap();
+        archive.apply(&prev, &prev_body).unwrap();
+        archive.apply(&affected, &body).unwrap();
+        archive.commit().unwrap();
+
+        let issues = check_stores(stores.state(), stores.archive(), |_| {}).unwrap();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        let detail = &issues[0].detail;
+        assert!(
+            detail.contains(&affected.hash().unwrap().to_string()),
+            "{detail}"
+        );
+        let rollback = format!(
+            "rollback target is previous block at slot 999 ({})",
+            prev.hash().unwrap(),
+        );
+        assert!(detail.contains(&rollback), "{detail}");
     }
 }
