@@ -634,9 +634,15 @@ pub fn run(config: &RootConfig, args: &Args, feedback: &Feedback) -> miette::Res
         }
     }
 
-    // Held for the run, so no node starts on the dataset meanwhile; the
-    // state it rebuilds may be missing, the archive it replays may not.
-    let archive = dolos::storage::open_existing_archive(config, Access::Mutate)?;
+    // In place holds the archive writable for the run so no node starts on
+    // the dataset meanwhile; isolated modes observe it so they neither modify
+    // its files nor raise its recorded format. The state it rebuilds may be
+    // missing, the archive it replays may not.
+    let archive_access = match mode {
+        Mode::InPlace => Access::Mutate,
+        Mode::Target(_) | Mode::Ephemeral => Access::Observe,
+    };
+    let archive = dolos::storage::open_existing_archive(config, archive_access)?;
 
     let tip = preflight(&archive)?;
 
