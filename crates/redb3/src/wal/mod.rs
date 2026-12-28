@@ -539,6 +539,219 @@ where
 
 const DEFAULT_CACHE_SIZE_MB: usize = 50;
 
+const OVERLAY_PAGE_SIZE: usize = 4096;
+
+/// Copy-on-write in-memory overlay over a read-only shared-locked file.
+///
+/// Allows redb to run recovery and inspect an unclean WAL without modifying
+/// the backing file or copying the entire file to temporary disk storage.
+#[derive(Debug)]
+struct OverlayBackend {
+    state: std::sync::Mutex<OverlayState>,
+    #[cfg(test)]
+    peak_dirty_pages: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+#[derive(Debug)]
+struct OverlayState {
+    held: Option<crate::layout::SharedLock>,
+    len: u64,
+    valid_file_len: u64,
+    dirty: std::collections::BTreeMap<u64, Box<[u8; OVERLAY_PAGE_SIZE]>>,
+}
+
+impl OverlayBackend {
+    fn new(
+        held: crate::layout::SharedLock,
+        file_len: u64,
+        #[cfg(test)] peak_dirty_pages: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Self {
+        Self {
+            state: std::sync::Mutex::new(OverlayState {
+                held: Some(held),
+                len: file_len,
+                valid_file_len: file_len,
+                dirty: std::collections::BTreeMap::new(),
+            }),
+            #[cfg(test)]
+            peak_dirty_pages,
+        }
+    }
+
+    fn out_of_range() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "overlay range out of bounds",
+        )
+    }
+
+    fn closed() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "overlay backend is closed")
+    }
+}
+
+impl redb::StorageBackend for OverlayBackend {
+    fn len(&self) -> Result<u64, std::io::Error> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.is_none() {
+            return Err(Self::closed());
+        }
+        Ok(state.len)
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let OverlayState {
+            held,
+            len,
+            valid_file_len,
+            dirty,
+        } = &mut *state;
+        let held = held.as_mut().ok_or_else(Self::closed)?;
+        let end = offset
+            .checked_add(out.len() as u64)
+            .filter(|&end| end <= *len)
+            .ok_or_else(Self::out_of_range)?;
+
+        let page_size = OVERLAY_PAGE_SIZE as u64;
+        let mut pos = offset;
+        let mut written = 0usize;
+
+        while pos < end {
+            let page_idx = pos / page_size;
+            let page_off = (pos % page_size) as usize;
+            if let Some(page) = dirty.get(&page_idx) {
+                let take = (OVERLAY_PAGE_SIZE - page_off).min((end - pos) as usize);
+                out[written..written + take].copy_from_slice(&page[page_off..page_off + take]);
+                pos += take as u64;
+                written += take;
+            } else {
+                let next_dirty_pos = dirty
+                    .range(page_idx..)
+                    .next()
+                    .map(|(&idx, _)| idx * page_size)
+                    .unwrap_or(end);
+                let span_end = end.min(next_dirty_pos);
+                let span_len = (span_end - pos) as usize;
+                let file_avail =
+                    (*valid_file_len).saturating_sub(pos).min(span_len as u64) as usize;
+                if file_avail > 0 {
+                    held.file.seek(SeekFrom::Start(pos))?;
+                    held.file
+                        .read_exact(&mut out[written..written + file_avail])?;
+                }
+                if file_avail < span_len {
+                    out[written + file_avail..written + span_len].fill(0);
+                }
+                pos = span_end;
+                written += span_len;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn set_len(&self, new_len: u64) -> Result<(), std::io::Error> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.is_none() {
+            return Err(Self::closed());
+        }
+
+        let page_size = OVERLAY_PAGE_SIZE as u64;
+        if new_len < state.len {
+            state.valid_file_len = state.valid_file_len.min(new_len);
+            let keep_pages = new_len.div_ceil(page_size);
+            let _ = state.dirty.split_off(&keep_pages);
+            let rem = (new_len % page_size) as usize;
+            if rem > 0 {
+                if let Some(page) = state.dirty.get_mut(&(new_len / page_size)) {
+                    page[rem..].fill(0);
+                }
+            }
+        }
+        state.len = new_len;
+        Ok(())
+    }
+
+    fn sync_data(&self) -> Result<(), std::io::Error> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.is_none() {
+            return Err(Self::closed());
+        }
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        use std::collections::btree_map::Entry;
+        use std::io::{Read as _, Seek as _, SeekFrom};
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let OverlayState {
+            held,
+            len,
+            valid_file_len,
+            dirty,
+        } = &mut *state;
+        let held = held.as_mut().ok_or_else(Self::closed)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(Self::out_of_range)?;
+
+        let page_size = OVERLAY_PAGE_SIZE as u64;
+        let mut pos = offset;
+        let mut read_off = 0usize;
+
+        while pos < end {
+            let page_idx = pos / page_size;
+            let page_off = (pos % page_size) as usize;
+            let take = (OVERLAY_PAGE_SIZE - page_off).min((end - pos) as usize);
+
+            let mut inserted = false;
+            let page = match dirty.entry(page_idx) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut buf = Box::new([0u8; OVERLAY_PAGE_SIZE]);
+                    if take < OVERLAY_PAGE_SIZE {
+                        let page_base = page_idx * page_size;
+                        let file_avail =
+                            (*valid_file_len).saturating_sub(page_base).min(page_size) as usize;
+                        if file_avail > 0 {
+                            held.file.seek(SeekFrom::Start(page_base))?;
+                            held.file.read_exact(&mut buf[..file_avail])?;
+                        }
+                    }
+                    inserted = true;
+                    entry.insert(buf)
+                }
+            };
+            page[page_off..page_off + take].copy_from_slice(&data[read_off..read_off + take]);
+            #[cfg(test)]
+            if inserted {
+                if let Some(peak) = &self.peak_dirty_pages {
+                    peak.fetch_max(dirty.len(), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            #[cfg(not(test))]
+            let _ = inserted;
+
+            pos += take as u64;
+            read_off += take;
+        }
+
+        *len = (*len).max(end);
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), std::io::Error> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.dirty.clear();
+        state.held = None;
+        Ok(())
+    }
+}
+
 /// Concrete implementation of WalStore using Redb
 #[derive(Clone, Debug)]
 pub struct RedbWalStore<T> {
@@ -670,6 +883,128 @@ where
         out.admit(path, positions, &[])?;
 
         Ok(out)
+    }
+
+    /// Check without writing whether a WAL at `path` would be kept for `needed`
+    /// when opened writable with [`Self::open_replaying`].
+    ///
+    /// Returns [`WalError::Kept`] if this release can't read the WAL and it
+    /// holds (or may hold) a block among `needed`, leaving `path` untouched.
+    /// When a read-only open reports that the file needs repair, redb repairs
+    /// it over an in-memory copy-on-write overlay without writing to `path` or
+    /// copying the whole file to temp storage.
+    pub fn preflight_replaying(
+        path: impl AsRef<Path>,
+        config: &RedbWalConfig,
+        positions: &[Option<BlockSlot>],
+        needed: &[Needed],
+    ) -> Result<(), WalError> {
+        let path = path.as_ref();
+
+        if needed.is_empty() || !path.exists() || is_empty_file(path) {
+            return Ok(());
+        }
+
+        match Self::view(path, config, positions) {
+            Ok(Viewed::Readable(_) | Viewed::Empty) => Ok(()),
+            Ok(Viewed::Unreadable(view, unreadable)) => {
+                Self::keep_needed(view.as_ref(), path, needed, &unreadable)
+            }
+            Err(error) if crate::handle::needs_repair(&error) => {
+                Self::preflight_repaired(path, config, positions, needed)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn preflight_repaired(
+        path: &Path,
+        config: &RedbWalConfig,
+        positions: &[Option<BlockSlot>],
+        needed: &[Needed],
+    ) -> Result<(), WalError> {
+        Self::preflight_repaired_inner(
+            path,
+            config,
+            positions,
+            needed,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn preflight_repaired_with_peak(
+        path: &Path,
+        config: &RedbWalConfig,
+        positions: &[Option<BlockSlot>],
+        needed: &[Needed],
+    ) -> (Result<(), WalError>, usize) {
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let res =
+            Self::preflight_repaired_inner(path, config, positions, needed, Some(peak.clone()));
+        (res, peak.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn preflight_repaired_inner(
+        path: &Path,
+        config: &RedbWalConfig,
+        positions: &[Option<BlockSlot>],
+        needed: &[Needed],
+        #[cfg(test)] peak_dirty_pages: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Result<(), WalError> {
+        if let Err(error) = check_layout(path) {
+            return if is_corrupt(&error) {
+                Self::keep_needed(None, path, needed, &error.to_string())
+            } else {
+                Err(WalError::internal(error))
+            };
+        }
+
+        let Some(held) = crate::layout::locked_shared(path).map_err(WalError::internal)? else {
+            return Ok(());
+        };
+
+        let file_len = held.file.metadata().map_err(WalError::internal)?.len();
+        if file_len == 0 {
+            return Ok(());
+        }
+
+        let backend = OverlayBackend::new(
+            held,
+            file_len,
+            #[cfg(test)]
+            peak_dirty_pages,
+        );
+
+        let db = match redb::Database::builder()
+            .set_cache_size(1024 * 1024 * config.cache.unwrap_or(DEFAULT_CACHE_SIZE_MB))
+            .create_with_backend(backend)
+        {
+            Ok(db) => db,
+            Err(error) => {
+                let error = redb::Error::from(error);
+                return if is_corrupt(&error) {
+                    Self::keep_needed(None, path, needed, &error.to_string())
+                } else {
+                    Err(WalError::internal(error))
+                };
+            }
+        };
+
+        let store = Self::over(Handle::Writable(db));
+        let result = match store.inspect(positions) {
+            Ok(Found::Current | Found::Empty) => Ok(()),
+            Ok(Found::OtherVersion(found)) => {
+                Self::keep_needed(Some(&store), path, needed, &other_version(found))
+            }
+            Err(error) if is_corrupt(&error) => {
+                Self::keep_needed(Some(&store), path, needed, &error.to_string())
+            }
+            Err(error) => Err(WalError::internal(error)),
+        };
+        drop(store);
+        result
     }
 
     /// Open an existing WAL read-only (see [`Handle`]), writing nothing.
@@ -2799,5 +3134,325 @@ mod tests {
         store.remove_before(30).unwrap();
 
         assert_eq!(slots(&store), vec![30, 40], "cutoff slot is retained");
+    }
+
+    #[test]
+    fn preflight_replaying_keeps_unreadable_wal_with_needed_block_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+
+        let point = ChainPoint::Specific(95, [9u8; 32].into());
+        let block_entry = LogValue {
+            block: vec![0x80],
+            ..LogValue::origin()
+        };
+
+        let store = TestStore::open(&path, &RedbWalConfig::default()).unwrap();
+        store.append_entries(&[(point, block_entry)]).unwrap();
+        drop(store);
+
+        // Stamp an older WAL version.
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let wx = db.begin_write().unwrap();
+            wx.open_table(WAL_METADATA)
+                .unwrap()
+                .insert(WAL_METADATA_VERSION_KEY, CURRENT_WAL_VERSION - 1)
+                .unwrap();
+            wx.commit().unwrap();
+        }
+
+        let before = std::fs::read(&path).unwrap();
+        let needed_hit = [Needed {
+            from: 91,
+            through: Some(100),
+            by: "archive behind state".into(),
+        }];
+        let needed_miss = [Needed {
+            from: 101,
+            through: Some(120),
+            by: "archive behind state".into(),
+        }];
+
+        // Empty needed list passes.
+        TestStore::preflight_replaying(
+            &path,
+            &RedbWalConfig::default(),
+            &[Some(100), Some(90)],
+            &[],
+        )
+        .unwrap();
+        // Needed range without blocks passes.
+        TestStore::preflight_replaying(
+            &path,
+            &RedbWalConfig::default(),
+            &[Some(120), Some(100)],
+            &needed_miss,
+        )
+        .unwrap();
+        // Needed range hitting a block returns Kept and leaves the file identical.
+        let err = TestStore::preflight_replaying(
+            &path,
+            &RedbWalConfig::default(),
+            &[Some(100), Some(90)],
+            &needed_hit,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WalError::Kept { .. }), "{err:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Corrupt WAL with non-empty needed returns Kept and leaves file identical.
+        let corrupt_path = dir.path().join("corrupt-wal");
+        let corrupt_bytes = b"not a valid redb file at all";
+        std::fs::write(&corrupt_path, corrupt_bytes).unwrap();
+        let err = TestStore::preflight_replaying(
+            &corrupt_path,
+            &RedbWalConfig::default(),
+            &[Some(100), Some(90)],
+            &needed_hit,
+        )
+        .unwrap_err();
+        assert!(matches!(err, WalError::Kept { .. }), "{err:?}");
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), corrupt_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlay_backend_reads_and_writes_without_modifying_file() {
+        use redb::StorageBackend as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("backing.bin");
+
+        let mut initial = vec![0u8; OVERLAY_PAGE_SIZE * 3 + 123];
+        for (i, b) in initial.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        std::fs::write(&path, &initial).unwrap();
+
+        let held = crate::layout::locked_shared(&path).unwrap().unwrap();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = OverlayBackend::new(held, initial.len() as u64, Some(peak.clone()));
+
+        assert_eq!(backend.len().unwrap(), initial.len() as u64);
+
+        // Multi-page read matches backing file verbatim.
+        let mut buf = vec![0u8; initial.len()];
+        backend.read(0, &mut buf).unwrap();
+        assert_eq!(buf, initial);
+
+        // Out-of-bounds read fails cleanly.
+        let mut oob = [0u8; 4];
+        assert!(backend.read(initial.len() as u64 - 2, &mut oob).is_err());
+
+        // Partial-page and cross-page writes update only the overlay.
+        let patch = vec![0xaa; OVERLAY_PAGE_SIZE + 100];
+        let patch_off = (OVERLAY_PAGE_SIZE - 50) as u64;
+        backend.write(patch_off, &patch).unwrap();
+        let mut expected = initial.clone();
+        expected[patch_off as usize..patch_off as usize + patch.len()].copy_from_slice(&patch);
+
+        let mut after_patch = vec![0u8; expected.len()];
+        backend.read(0, &mut after_patch).unwrap();
+        assert_eq!(after_patch, expected);
+        assert_eq!(peak.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        // Write past EOF extends length and zero-fills the gap.
+        let ext_off = initial.len() as u64 + 500;
+        let ext_data = b"tail";
+        backend.write(ext_off, ext_data).unwrap();
+        assert_eq!(backend.len().unwrap(), ext_off + ext_data.len() as u64);
+        let mut gap_and_tail = vec![0x55; 504];
+        backend
+            .read(initial.len() as u64, &mut gap_and_tail)
+            .unwrap();
+        assert!(gap_and_tail[..500].iter().all(|&b| b == 0));
+        assert_eq!(&gap_and_tail[500..], ext_data);
+
+        // Shrink then grow zeroes both dirty tail bytes and truncated backing bytes.
+        let shrink_to = (OVERLAY_PAGE_SIZE * 2 + 17) as u64;
+        backend.set_len(shrink_to).unwrap();
+        assert_eq!(backend.len().unwrap(), shrink_to);
+        backend.set_len(initial.len() as u64).unwrap();
+        let mut after_truncate = vec![0x77; initial.len()];
+        backend.read(0, &mut after_truncate).unwrap();
+        assert_eq!(
+            &after_truncate[..shrink_to as usize],
+            &expected[..shrink_to as usize]
+        );
+        assert!(after_truncate[shrink_to as usize..].iter().all(|&b| b == 0));
+
+        // sync_data is a no-op; close releases the shared lock.
+        backend.sync_data().unwrap();
+        backend.close().unwrap();
+        assert!(backend.len().is_err());
+
+        let rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(rw.try_lock().is_ok(), "close must release the shared lock");
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_replaying_repairs_unclean_wal_without_disk_copy_or_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = RedbWalConfig::default();
+        let needed_hit = [Needed {
+            from: 91,
+            through: Some(100),
+            by: "archive behind state".into(),
+        }];
+        let needed_miss = [Needed {
+            from: 101,
+            through: Some(120),
+            by: "archive behind state".into(),
+        }];
+
+        // Helper: run `f` while `dir` is read-only (0o555) when not running as root.
+        let in_readonly_dir = |dir: &Path, f: &dyn Fn()| {
+            let probe = dir.join(".ro-probe");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let bound = std::fs::write(&probe, b"").is_err();
+            if !bound {
+                let _ = std::fs::remove_file(&probe);
+            }
+            f();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 1. Unclean unreadable WALs (older, newer, undecodable) return Kept in a
+        // read-only directory and pass on non-overlapping needed ranges.
+        let point = ChainPoint::Specific(95, [9u8; 32].into());
+        let block_bytes = to_raw_log_value(&LogValue::<TestDelta> {
+            block: vec![0x80],
+            ..LogValue::origin()
+        });
+        let cases = [
+            ("older", Some(CURRENT_WAL_VERSION - 1), block_bytes.clone()),
+            ("newer", Some(CURRENT_WAL_VERSION + 1), block_bytes.clone()),
+            (
+                "undecodable",
+                Some(CURRENT_WAL_VERSION),
+                vec![0xde, 0xad, 0xbe, 0xef],
+            ),
+        ];
+
+        for (case, version, value) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let clean = dir.path().join("clean.redb");
+            let unclean = dir.path().join("wal.redb");
+            {
+                let db = open_raw_db(&clean);
+                let wx = db.begin_write().unwrap();
+                if let Some(version) = version {
+                    wx.open_table(WAL_METADATA)
+                        .unwrap()
+                        .insert(WAL_METADATA_VERSION_KEY, version)
+                        .unwrap();
+                }
+                wx.open_table(WAL)
+                    .unwrap()
+                    .insert(DbChainPoint::from(point.clone()), value)
+                    .unwrap();
+                wx.commit().unwrap();
+            }
+            let held = open_raw_db(&clean);
+            std::fs::copy(&clean, &unclean).unwrap();
+            drop(held);
+            std::fs::remove_file(&clean).unwrap();
+
+            assert!(
+                crate::handle::needs_repair(
+                    &TestStore::open_read_only(&unclean, &config).unwrap_err()
+                ),
+                "{case}: fixture must require repair"
+            );
+
+            let before = std::fs::read(&unclean).unwrap();
+            in_readonly_dir(dir.path(), &|| {
+                let err = TestStore::preflight_replaying(
+                    &unclean,
+                    &config,
+                    &[Some(100), Some(90)],
+                    &needed_hit,
+                )
+                .unwrap_err();
+                assert!(matches!(err, WalError::Kept { .. }), "{case}: {err:?}");
+
+                if case != "undecodable" {
+                    TestStore::preflight_replaying(
+                        &unclean,
+                        &config,
+                        &[Some(120), Some(100)],
+                        &needed_miss,
+                    )
+                    .unwrap();
+                }
+            });
+            assert_eq!(std::fs::read(&unclean).unwrap(), before, "{case}");
+        }
+
+        // 2. Unclean readable multi-MiB WAL repairs with bounded dirty overlay
+        // pages far smaller than the file size.
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("big-clean.redb");
+        let unclean = dir.path().join("big-wal.redb");
+        let big_payload = vec![0x42u8; 32 * 1024];
+        let entries: Vec<_> = (0u64..100)
+            .map(|i| {
+                (
+                    ChainPoint::Specific(10 + i, [7u8; 32].into()),
+                    LogValue {
+                        block: big_payload.clone(),
+                        ..LogValue::origin()
+                    },
+                )
+            })
+            .collect();
+        {
+            let store = TestStore::open(&clean, &config).unwrap();
+            store.append_entries(&entries).unwrap();
+            drop(store);
+        }
+        let held = open_raw_db(&clean);
+        std::fs::copy(&clean, &unclean).unwrap();
+        drop(held);
+        std::fs::remove_file(&clean).unwrap();
+
+        let file_len = std::fs::metadata(&unclean).unwrap().len();
+        assert!(
+            file_len > 3 * 1024 * 1024,
+            "expected >3 MiB WAL, got {file_len}"
+        );
+        assert!(crate::handle::needs_repair(
+            &TestStore::open_read_only(&unclean, &config).unwrap_err()
+        ));
+
+        let before = std::fs::read(&unclean).unwrap();
+        let result_cell = std::cell::RefCell::new(None);
+        in_readonly_dir(dir.path(), &|| {
+            TestStore::preflight_replaying(&unclean, &config, &[Some(120), Some(100)], &needed_hit)
+                .unwrap();
+            let (res, peak) = TestStore::preflight_repaired_with_peak(
+                &unclean,
+                &config,
+                &[Some(120), Some(100)],
+                &needed_hit,
+            );
+            *result_cell.borrow_mut() = Some((res, peak));
+        });
+        let (res, peak_pages) = result_cell.into_inner().unwrap();
+        res.unwrap();
+        let dirty_bytes = peak_pages * OVERLAY_PAGE_SIZE;
+        assert!(
+            dirty_bytes < 512 * 1024,
+            "overlay copied too much: {dirty_bytes} bytes for {file_len}-byte WAL"
+        );
+        assert_eq!(std::fs::read(&unclean).unwrap(), before);
     }
 }
