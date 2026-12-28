@@ -831,15 +831,7 @@ fn every_known_network_saves_the_genesis_it_embeds() {
 
         network.save_genesis_to(&files).unwrap();
 
-        let saved = Genesis::from_file_paths(
-            &files.byron_path,
-            &files.shelley_path,
-            &files.alonzo_path,
-            &files.conway_path,
-            files.dijkstra_path.as_deref(),
-            None,
-        )
-        .unwrap();
+        let saved = Genesis::from_file_paths(&files).unwrap();
         assert_eq!(
             fingerprint(&saved),
             fingerprint(&network.genesis()),

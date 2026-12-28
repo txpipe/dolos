@@ -3,7 +3,7 @@
 use std::{fmt::Display, path::Path};
 
 use dolos_core::{
-    config::{CardanoConfig, ChainConfig, CustomUtxo, GenesisConfig},
+    config::{CardanoConfig, ChainConfig, CustomUtxo, GenesisConfig, GenesisEra},
     ChainError, Genesis,
 };
 use pallas::crypto::hash::Hasher;
@@ -45,11 +45,8 @@ pub struct KnownNetwork {
     pub peers: &'static [Peer],
     pub mithril: Mithril,
     pub stelae: Stelae,
-    load_genesis: fn() -> Genesis,
-    /// The embedded Byron, Shelley, Alonzo and Conway files.
-    genesis_files: [&'static [u8]; 4],
-    /// The embedded Dijkstra genesis file, when published for this network.
-    dijkstra_genesis: Option<&'static [u8]>,
+    /// Embedded genesis files for this network, required or optional.
+    genesis_files: &'static [include::EmbeddedGenesisFile],
 }
 
 const OFFICIAL_STELAE_USER: &str = "stelae";
@@ -86,14 +83,7 @@ pub static MAINNET: KnownNetwork = KnownNetwork {
         registry: "oci://oci.stelae.store/cardano/mainnet",
         user: OFFICIAL_STELAE_USER,
     },
-    load_genesis: include::mainnet::load,
-    genesis_files: [
-        include::mainnet::BYRON,
-        include::mainnet::SHELLEY,
-        include::mainnet::ALONZO,
-        include::mainnet::CONWAY,
-    ],
-    dijkstra_genesis: None,
+    genesis_files: include::mainnet::FILES,
 };
 
 pub static PREPROD: KnownNetwork = KnownNetwork {
@@ -121,14 +111,7 @@ pub static PREPROD: KnownNetwork = KnownNetwork {
         registry: "oci://oci.stelae.store/cardano/preprod",
         user: OFFICIAL_STELAE_USER,
     },
-    load_genesis: include::preprod::load,
-    genesis_files: [
-        include::preprod::BYRON,
-        include::preprod::SHELLEY,
-        include::preprod::ALONZO,
-        include::preprod::CONWAY,
-    ],
-    dijkstra_genesis: None,
+    genesis_files: include::preprod::FILES,
 };
 
 pub static PREVIEW: KnownNetwork = KnownNetwork {
@@ -156,14 +139,7 @@ pub static PREVIEW: KnownNetwork = KnownNetwork {
         registry: "oci://oci.stelae.store/cardano/preview",
         user: OFFICIAL_STELAE_USER,
     },
-    load_genesis: include::preview::load,
-    genesis_files: [
-        include::preview::BYRON,
-        include::preview::SHELLEY,
-        include::preview::ALONZO,
-        include::preview::CONWAY,
-    ],
-    dijkstra_genesis: Some(include::preview::DIJKSTRA),
+    genesis_files: include::preview::FILES,
 };
 
 static ALL: [&KnownNetwork; 3] = [&MAINNET, &PREPROD, &PREVIEW];
@@ -188,13 +164,18 @@ impl KnownNetwork {
 
     /// The embedded genesis.
     pub fn genesis(&self) -> Genesis {
-        (self.load_genesis)()
+        include::load_embedded(self.genesis_files, None)
     }
 
     /// Whether `genesis` is this network's own, going by its Shelley file's
     /// hash. A custom chain can reuse a public magic with other files.
     pub fn is_genesis_of(&self, genesis: &Genesis) -> bool {
-        let [_, shelley, ..] = self.genesis_files;
+        let shelley = self
+            .genesis_files
+            .iter()
+            .find(|file| file.era == GenesisEra::Shelley)
+            .and_then(|file| file.bytes())
+            .expect("missing required shelley genesis");
 
         Hasher::<256>::hash(shelley) == genesis.shelley_hash
     }
@@ -203,8 +184,10 @@ impl KnownNetwork {
     /// embeds.
     pub fn genesis_paths_in(&self, root: &Path) -> GenesisConfig {
         let mut files = GenesisConfig::in_dir(root);
-        if self.dijkstra_genesis.is_some() {
-            files.dijkstra_path = Some(root.join("dijkstra.json"));
+        for file in self.genesis_files {
+            if file.bytes().is_some() {
+                files.set_path(file.era, root.join(file.era.file_name()));
+            }
         }
         files
     }
@@ -217,13 +200,6 @@ impl KnownNetwork {
     /// Writes the embedded genesis files to `files`' paths, creating their
     /// directories.
     pub fn save_genesis_to(&self, files: &GenesisConfig) -> std::io::Result<()> {
-        let paths = [
-            &files.byron_path,
-            &files.shelley_path,
-            &files.alonzo_path,
-            &files.conway_path,
-        ];
-
         let named = |path: &Path| {
             let path = path.display().to_string();
             move |error: std::io::Error| {
@@ -239,12 +215,10 @@ impl KnownNetwork {
             std::fs::write(path, bytes).map_err(named(path))
         };
 
-        for (path, bytes) in paths.into_iter().zip(self.genesis_files) {
-            write_one(path, bytes)?;
-        }
-
-        if let (Some(path), Some(bytes)) = (files.dijkstra_path.as_deref(), self.dijkstra_genesis) {
-            write_one(path, bytes)?;
+        for file in self.genesis_files {
+            if let (Some(path), Some(bytes)) = (files.path(file.era), file.bytes()) {
+                write_one(path, bytes)?;
+            }
         }
 
         Ok(())
@@ -339,16 +313,8 @@ impl<'a> ResolvedNetwork<'a> {
         match self {
             Self::Known(network) => Ok(network.genesis()),
             Self::Custom(cardano) => {
-                let files = &cardano.genesis;
-                let genesis = Genesis::from_file_paths(
-                    &files.byron_path,
-                    &files.shelley_path,
-                    &files.alonzo_path,
-                    &files.conway_path,
-                    files.dijkstra_path.as_deref(),
-                    files.force_protocol,
-                )
-                .map_err(ChainError::GenesisFiles)?;
+                let genesis =
+                    Genesis::from_file_paths(&cardano.genesis).map_err(ChainError::GenesisFiles)?;
 
                 validate_custom(cardano.magic, &genesis)?;
 
@@ -470,5 +436,52 @@ mod tests {
             genesis.starting_protocol(),
             Err(ChainError::UnsupportedStartingProtocol(65536))
         ));
+    }
+
+    #[test]
+    fn loads_known_networks_with_and_without_dijkstra_through_same_path() {
+        for (network, expects_dijkstra) in [(&PREVIEW, true), (&MAINNET, false)] {
+            let embedded = network.genesis();
+            assert_eq!(
+                embedded.dijkstra.is_some(),
+                expects_dijkstra,
+                "{}",
+                network.name
+            );
+
+            let dir = std::env::temp_dir().join(format!(
+                "dolos-networks-{}-{}",
+                network.name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+
+            network.save_genesis(&dir).unwrap();
+            assert_eq!(
+                dir.join("dijkstra.json").exists(),
+                expects_dijkstra,
+                "{}",
+                network.name
+            );
+
+            let paths = network.genesis_paths_in(&dir);
+            let from_paths = Genesis::from_file_paths(&paths).unwrap();
+            let discovered = crate::utils::load_genesis(&dir);
+
+            assert_eq!(
+                from_paths.shelley_hash, embedded.shelley_hash,
+                "{}",
+                network.name
+            );
+            assert_eq!(from_paths.dijkstra, embedded.dijkstra, "{}", network.name);
+            assert_eq!(
+                discovered.shelley_hash, embedded.shelley_hash,
+                "{}",
+                network.name
+            );
+            assert_eq!(discovered.dijkstra, embedded.dijkstra, "{}", network.name);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

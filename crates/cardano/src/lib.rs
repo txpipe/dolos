@@ -795,17 +795,7 @@ pub fn load_test_genesis(env: &str) -> Genesis {
         .join("test_data")
         .join(env);
 
-    let dijkstra = test_data.join("genesis/dijkstra.json");
-
-    Genesis::from_file_paths(
-        test_data.join("genesis/byron.json"),
-        test_data.join("genesis/shelley.json"),
-        test_data.join("genesis/alonzo.json"),
-        test_data.join("genesis/conway.json"),
-        dijkstra.exists().then_some(dijkstra.as_path()),
-        None,
-    )
-    .unwrap()
+    crate::utils::load_genesis(&test_data.join("genesis"))
 }
 
 #[cfg(test)]
