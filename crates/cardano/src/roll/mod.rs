@@ -101,6 +101,9 @@ pub trait BlockVisitor {
     /// Visit a produced output. IMPORTANT: for a phase-2-invalid transaction
     /// pallas resolves `produces()` to the collateral-return output, which is
     /// exactly what the ledger creates — this must not be gated on validity.
+    /// `order` is the transaction's execution position in `block_ledger_txs`,
+    /// which equals the top-level transaction index when no earlier transaction
+    /// carries Dijkstra sub-transactions.
     #[allow(unused_variables)]
     fn visit_output(
         &mut self,
@@ -116,6 +119,9 @@ pub trait BlockVisitor {
 
     /// Visit a mint. The crawl calls this only for valid transactions: the
     /// Conway LEDGER rule applies no body effects for a phase-2 failure.
+    /// `order` is the transaction's execution position in `block_ledger_txs`,
+    /// which equals the top-level transaction index when no earlier transaction
+    /// carries Dijkstra sub-transactions.
     #[allow(unused_variables)]
     fn visit_mint(
         &mut self,
@@ -424,7 +430,8 @@ impl<'a> DeltaBuilder<'a> {
             self.protocol,
         )?;
 
-        for (order, tx) in crate::pallas_extras::block_ledger_txs(block) {
+        for (ledger_order, (order, tx)) in crate::pallas_extras::block_ledger_txs(block).enumerate()
+        {
             let tx = &tx;
             self.account_state
                 .visit_tx(&mut deltas, block, tx, self.utxos)?;
@@ -482,7 +489,7 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
@@ -490,7 +497,7 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
@@ -498,7 +505,7 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
@@ -506,7 +513,7 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
@@ -514,7 +521,7 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
@@ -522,7 +529,7 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
@@ -530,22 +537,34 @@ impl<'a> DeltaBuilder<'a> {
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
-                self.tx_logs
-                    .visit_output(&mut deltas, block, tx, &order, index as u32, &output)?;
+                self.tx_logs.visit_output(
+                    &mut deltas,
+                    block,
+                    tx,
+                    &ledger_order,
+                    index as u32,
+                    &output,
+                )?;
                 self.proposal_logs.visit_output(
                     &mut deltas,
                     block,
                     tx,
-                    &order,
+                    &ledger_order,
                     index as u32,
                     &output,
                 )?;
-                self.stats
-                    .visit_output(&mut deltas, block, tx, &order, index as u32, &output)?;
+                self.stats.visit_output(
+                    &mut deltas,
+                    block,
+                    tx,
+                    &ledger_order,
+                    index as u32,
+                    &output,
+                )?;
             }
 
             // The Conway LEDGER rule runs CERTS, GOV, the withdrawal drain and
@@ -558,25 +577,30 @@ impl<'a> DeltaBuilder<'a> {
             if tx.is_valid() {
                 for mint in tx.mints() {
                     self.account_state
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.asset_mints
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.datum_state
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.drep_state
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.epoch_state
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
-                    self.metadata_labels
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
+                    self.metadata_labels.visit_mint(
+                        &mut deltas,
+                        block,
+                        tx,
+                        &ledger_order,
+                        &mint,
+                    )?;
                     self.pool_state
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.tx_logs
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.proposal_logs
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                     self.stats
-                        .visit_mint(&mut deltas, block, tx, &order, &mint)?;
+                        .visit_mint(&mut deltas, block, tx, &ledger_order, &mint)?;
                 }
 
                 // Ledger order (Dijkstra ENTITIES / SUBENTITIES): withdrawals

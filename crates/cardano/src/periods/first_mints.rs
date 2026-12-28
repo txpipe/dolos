@@ -49,14 +49,15 @@ fn sealed_list<A: ArchiveStore>(
 }
 
 /// Whether `listed`, the all-subjects list sealed for `epoch`, is the one this
-/// seal writes from `staged`, the subjects staged for it now, before or after
-/// a crash: it names every staged subject, and each subject it names that is
-/// no longer staged has its entity index entry in `epoch`, which the commit
+/// seal writes from `staged`, the subjects staged for it now in mint order,
+/// before or after a crash: `listed` has no duplicate subjects, names every
+/// staged subject in the same relative order, and every subject it names that
+/// is no longer staged has its entity index entry in `epoch`, which the commit
 /// that deleted its row wrote.
 ///
-/// A list an earlier run wrote from other rows fails this: a rebuild with
-/// `--rewrite-logs` replays the archive into a fresh state over lists that a
-/// build which staged re-mints as first mints sealed.
+/// A list an earlier run wrote from other rows or in another order fails this:
+/// a rebuild with `--rewrite-logs` replays the archive into a fresh state over
+/// lists that an earlier build sealed.
 fn sealed_from<A: ArchiveStore>(
     archive: &A,
     chain: &ChainSummary,
@@ -64,17 +65,30 @@ fn sealed_from<A: ArchiveStore>(
     listed: &[Vec<u8>],
     staged: &[Vec<u8>],
 ) -> Result<bool, ChainError> {
-    let staged: HashSet<&[u8]> = staged.iter().map(Vec::as_slice).collect();
-    let named: HashSet<&[u8]> = listed.iter().map(Vec::as_slice).collect();
+    let staged_set: HashSet<&[u8]> = staged.iter().map(Vec::as_slice).collect();
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(listed.len());
+    let mut next = staged.iter().map(Vec::as_slice);
+    let mut gone: Vec<AssetKey> = Vec::new();
 
-    if !staged.is_subset(&named) {
-        return Ok(false);
+    for subject in listed {
+        let subject = subject.as_slice();
+
+        if !seen.insert(subject) {
+            return Ok(false);
+        }
+
+        if staged_set.contains(subject) {
+            if next.next() != Some(subject) {
+                return Ok(false);
+            }
+        } else {
+            gone.push(AssetKey::of(subject));
+        }
     }
 
-    let gone: Vec<AssetKey> = named
-        .difference(&staged)
-        .map(|subject| AssetKey::of(subject))
-        .collect();
+    if next.next().is_some() {
+        return Ok(false);
+    }
 
     for batch in gone.chunks(1_000) {
         let keys: Vec<&[u8]> = batch.iter().map(|key| key.0.as_slice()).collect();
@@ -1048,5 +1062,196 @@ mod tests {
             let unindexed = crate::periods::assets::count_unindexed(&domain, &subjects).unwrap();
             assert_eq!(unindexed, 0, "after commit {crash_after}");
         }
+    }
+
+    /// Seeds epoch 6 with its exact clean subjects in a wrong order (swapping
+    /// across policies and across `Q`'s chunk boundary), indexes every
+    /// subject at its actual epoch-6 slot, and writes `Q`'s swapped policy
+    /// chunks — matching a `--rewrite-logs` replay over an earlier build's
+    /// sealed archive.
+    fn seed_reordered_epoch_6(domain: &ToyDomain) {
+        let rows = epoch_6(domain);
+        let mut listed: Vec<Vec<u8>> = rows.iter().map(FirstMintSet::subject).collect();
+        listed.swap(0, 1);
+        listed.swap(255, 256);
+
+        let slot = chain(domain).epoch_start(6);
+        let writer = domain.archive().start_writer().unwrap();
+
+        for (i, chunk) in crate::periods::chunk::<FirstMintChunk>(listed)
+            .into_iter()
+            .enumerate()
+        {
+            writer.write_log_typed(slot, &(i as u32), &chunk).unwrap();
+        }
+
+        let mut q_names: Vec<Vec<u8>> = rows
+            .iter()
+            .filter(|row| row.policy == Hash::from(Q))
+            .map(|row| row.name.clone())
+            .collect();
+        q_names.swap(253, 254);
+
+        for (i, chunk) in crate::periods::chunk::<PolicyFirstMintChunk>(q_names)
+            .into_iter()
+            .enumerate()
+        {
+            writer
+                .write_log_typed(slot, &policy_key(&Q.into(), i as u32), &chunk)
+                .unwrap();
+        }
+
+        for row in &rows {
+            writer
+                .write_entity(entities::ASSET, row.asset_key().0.as_slice(), row.slot)
+                .unwrap();
+        }
+
+        writer.commit().unwrap();
+    }
+
+    /// A list carrying the exact same subjects in another order (even when
+    /// every subject is indexed in the epoch) is written again with its policy
+    /// lists, matching a clean seal.
+    #[test]
+    fn a_seal_writes_again_a_list_sealed_with_the_same_subjects_in_another_order() {
+        let clean = seeded();
+        seal_as(&clean, &clean).unwrap();
+
+        let domain = seeded();
+        seed_reordered_epoch_6(&domain);
+        seal_as(&domain, &domain).unwrap();
+
+        assert_eq!(logs(&domain), logs(&clean));
+        assert_eq!(pages(&domain), pages(&clean));
+    }
+
+    /// Whichever commit a rewrite triggered by reordered subjects dies after,
+    /// a re-run leaves a clean seal's rows.
+    #[test]
+    fn a_crash_at_any_commit_of_an_order_rewrite_seals_the_same_rows() {
+        let clean = seeded();
+        seal_as(&clean, &clean).unwrap();
+
+        let expected = (logs(&clean), staged(&clean));
+        let mut crash_after = 0;
+
+        loop {
+            let domain = seeded();
+            seed_reordered_epoch_6(&domain);
+
+            let crashing =
+                FaultyToyDomain::new(domain.clone(), TestFault::CrashAfterCommits(crash_after));
+
+            if seal_as(&crashing, &domain).is_ok() {
+                break;
+            }
+
+            seal_as(&domain, &domain).expect("re-run");
+
+            assert_eq!(
+                (logs(&domain), staged(&domain)),
+                expected,
+                "after a crash following commit {crash_after}"
+            );
+
+            crash_after += 1;
+        }
+
+        assert!(crash_after > 4, "only {crash_after} commits");
+    }
+
+    /// A restart after a partial seal keeps the sealed all-subjects list when
+    /// the remaining staged rows are an ordered subsequence of it and the
+    /// removed rows are indexed in the epoch, preserving already-sealed policy
+    /// lists.
+    #[test]
+    fn a_partial_seal_restart_keeps_a_list_whose_staged_subset_matches_order() {
+        let clean = seeded();
+        seal_as(&clean, &clean).unwrap();
+
+        let domain = seeded();
+        let rows = epoch_6(&domain);
+        let listed: Vec<Vec<u8>> = rows.iter().map(FirstMintSet::subject).collect();
+        let slot = chain(&domain).epoch_start(6);
+
+        let archive_writer = domain.archive().start_writer().unwrap();
+
+        for (i, chunk) in crate::periods::chunk::<FirstMintChunk>(listed)
+            .into_iter()
+            .enumerate()
+        {
+            archive_writer
+                .write_log_typed(slot, &(i as u32), &chunk)
+                .unwrap();
+        }
+
+        let mut deleted = Vec::new();
+        let mut policies: BTreeMap<Hash<28>, Vec<Vec<u8>>> = BTreeMap::new();
+
+        for row in &rows {
+            if row.policy == Hash::from(P) || row.policy == Hash::from(sibling()) {
+                archive_writer
+                    .write_entity(entities::ASSET, row.asset_key().0.as_slice(), row.slot)
+                    .unwrap();
+                policies
+                    .entry(row.policy)
+                    .or_default()
+                    .push(row.name.clone());
+                deleted.push(row.key());
+            }
+        }
+
+        for (policy, names) in policies {
+            for (i, chunk) in crate::periods::chunk::<PolicyFirstMintChunk>(names)
+                .into_iter()
+                .enumerate()
+            {
+                archive_writer
+                    .write_log_typed(slot, &policy_key(&policy, i as u32), &chunk)
+                    .unwrap();
+            }
+        }
+
+        archive_writer.commit().unwrap();
+
+        let state_writer = domain.state().start_writer().unwrap();
+
+        for key in &deleted {
+            state_writer
+                .save_entity_typed::<FirstMintSet>(key, None)
+                .unwrap();
+        }
+
+        state_writer.commit().unwrap();
+
+        // Only Q's 300 rows remain staged for epoch 6.
+        assert_eq!(epoch_6(&domain).len(), 300);
+
+        seal_as(&domain, &domain).unwrap();
+
+        assert_eq!(logs(&domain), logs(&clean));
+        assert_eq!(pages(&domain), pages(&clean));
+    }
+
+    /// A list carrying a duplicate subject is written again even when every
+    /// subject is indexed in the epoch.
+    #[test]
+    fn a_list_with_duplicate_subjects_is_written_again() {
+        let clean = seeded();
+        seal_as(&clean, &clean).unwrap();
+
+        let domain = seeded();
+        let rows = epoch_6(&domain);
+        let mut listed: Vec<Vec<u8>> = rows.iter().map(FirstMintSet::subject).collect();
+        listed.push(listed[0].clone());
+
+        let indexed: Vec<_> = rows.iter().map(|row| (row.subject(), row.slot)).collect();
+        seal_earlier(&domain, 6, listed, vec![], &indexed);
+
+        seal_as(&domain, &domain).unwrap();
+
+        assert_eq!(logs(&domain), logs(&clean));
+        assert_eq!(pages(&domain), pages(&clean));
     }
 }
