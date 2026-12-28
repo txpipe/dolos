@@ -134,6 +134,40 @@ pub struct CardanoConfig {
     pub custom_utxos: Vec<CustomUtxo>,
 }
 
+/// Genesis configuration eras in their canonical order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GenesisEra {
+    Byron,
+    Shelley,
+    Alonzo,
+    Conway,
+    Dijkstra,
+}
+
+impl GenesisEra {
+    pub const ALL: [Self; 5] = [
+        Self::Byron,
+        Self::Shelley,
+        Self::Alonzo,
+        Self::Conway,
+        Self::Dijkstra,
+    ];
+
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Byron => "byron.json",
+            Self::Shelley => "shelley.json",
+            Self::Alonzo => "alonzo.json",
+            Self::Conway => "conway.json",
+            Self::Dijkstra => "dijkstra.json",
+        }
+    }
+
+    pub const fn is_required(self) -> bool {
+        !matches!(self, Self::Dijkstra)
+    }
+}
+
 /// Genesis files, relative to the configuration file's directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,32 +185,76 @@ pub struct GenesisConfig {
 }
 
 impl GenesisConfig {
-    /// The four required files in `dir`, under their usual names.
+    /// The required files in `dir`, under their usual names.
     pub fn in_dir(dir: &Path) -> Self {
         Self {
-            byron_path: dir.join("byron.json"),
-            shelley_path: dir.join("shelley.json"),
-            alonzo_path: dir.join("alonzo.json"),
-            conway_path: dir.join("conway.json"),
+            byron_path: dir.join(GenesisEra::Byron.file_name()),
+            shelley_path: dir.join(GenesisEra::Shelley.file_name()),
+            alonzo_path: dir.join(GenesisEra::Alonzo.file_name()),
+            conway_path: dir.join(GenesisEra::Conway.file_name()),
             dijkstra_path: None,
             force_protocol: None,
         }
     }
 
-    fn resolve_against(&mut self, base: &Path) {
-        for path in [
-            &mut self.byron_path,
-            &mut self.shelley_path,
-            &mut self.alonzo_path,
-            &mut self.conway_path,
-        ] {
-            if path.is_relative() {
-                *path = base.join(&*path);
+    /// The required files in `dir`, plus any optional genesis file present on
+    /// disk under its usual name.
+    pub fn discover_in_dir(dir: &Path) -> Self {
+        let mut config = Self::in_dir(dir);
+        for era in GenesisEra::ALL {
+            if !era.is_required() {
+                let path = dir.join(era.file_name());
+                if path.exists() {
+                    config.set_path(era, path);
+                }
             }
         }
-        if let Some(path) = self.dijkstra_path.as_mut() {
-            if path.is_relative() {
-                *path = base.join(&*path);
+        config
+    }
+
+    pub fn path(&self, era: GenesisEra) -> Option<&Path> {
+        match era {
+            GenesisEra::Byron => Some(&self.byron_path),
+            GenesisEra::Shelley => Some(&self.shelley_path),
+            GenesisEra::Alonzo => Some(&self.alonzo_path),
+            GenesisEra::Conway => Some(&self.conway_path),
+            GenesisEra::Dijkstra => self.dijkstra_path.as_deref(),
+        }
+    }
+
+    pub fn set_path(&mut self, era: GenesisEra, path: PathBuf) {
+        match era {
+            GenesisEra::Byron => self.byron_path = path,
+            GenesisEra::Shelley => self.shelley_path = path,
+            GenesisEra::Alonzo => self.alonzo_path = path,
+            GenesisEra::Conway => self.conway_path = path,
+            GenesisEra::Dijkstra => self.dijkstra_path = Some(path),
+        }
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (GenesisEra, &Path)> {
+        GenesisEra::ALL
+            .into_iter()
+            .filter_map(|era| self.path(era).map(|path| (era, path)))
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries().map(|(_, path)| path)
+    }
+
+    fn resolve_against(&mut self, base: &Path) {
+        for era in GenesisEra::ALL {
+            let slot = match era {
+                GenesisEra::Byron => Some(&mut self.byron_path),
+                GenesisEra::Shelley => Some(&mut self.shelley_path),
+                GenesisEra::Alonzo => Some(&mut self.alonzo_path),
+                GenesisEra::Conway => Some(&mut self.conway_path),
+                GenesisEra::Dijkstra => self.dijkstra_path.as_mut(),
+            };
+            if let Some(path) = slot {
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
             }
         }
     }
@@ -1229,12 +1307,6 @@ impl ServeConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct RelayConfig {
-    pub listen_address: String,
-}
-
 #[serde_as]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -1519,9 +1591,6 @@ pub struct RootConfig {
     #[serde(default, skip_serializing_if = "ServeConfig::is_default")]
     pub serve: ServeConfig,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<RelayConfig>,
-
     #[serde(default, skip_serializing_if = "LoggingConfig::is_default")]
     pub logging: LoggingConfig,
 
@@ -1548,7 +1617,6 @@ impl RootConfig {
             history: HistoryConfig::default(),
             mempool: MempoolConfig::default(),
             serve: ServeConfig::default(),
-            relay: None,
             logging: LoggingConfig::default(),
             telemetry: None,
             health: HealthConfig::default(),
@@ -3351,6 +3419,51 @@ mod tests {
             genesis.dijkstra_path,
             Some(PathBuf::from("/etc/node/genesis/dijkstra.json"))
         );
+    }
+
+    #[test]
+    fn genesis_entries_and_paths_walk_configured_eras_in_order() {
+        let mut genesis = GenesisConfig::in_dir(Path::new("/g"));
+        assert_eq!(
+            genesis.entries().collect::<Vec<_>>(),
+            vec![
+                (GenesisEra::Byron, Path::new("/g/byron.json")),
+                (GenesisEra::Shelley, Path::new("/g/shelley.json")),
+                (GenesisEra::Alonzo, Path::new("/g/alonzo.json")),
+                (GenesisEra::Conway, Path::new("/g/conway.json")),
+            ]
+        );
+        assert_eq!(genesis.paths().count(), 4);
+
+        genesis.set_path(GenesisEra::Dijkstra, PathBuf::from("/g/dijkstra.json"));
+        assert_eq!(
+            genesis.paths().collect::<Vec<_>>(),
+            vec![
+                Path::new("/g/byron.json"),
+                Path::new("/g/shelley.json"),
+                Path::new("/g/alonzo.json"),
+                Path::new("/g/conway.json"),
+                Path::new("/g/dijkstra.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_in_dir_includes_optional_genesis_only_when_present() {
+        let dir =
+            std::env::temp_dir().join(format!("dolos-config-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let without = GenesisConfig::discover_in_dir(&dir);
+        assert_eq!(without.dijkstra_path, None);
+
+        let dijkstra = dir.join("dijkstra.json");
+        std::fs::write(&dijkstra, b"{}").unwrap();
+        let with = GenesisConfig::discover_in_dir(&dir);
+        assert_eq!(with.dijkstra_path.as_deref(), Some(dijkstra.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

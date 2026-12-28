@@ -1019,6 +1019,7 @@ fn invalid_parent_sub_transactions_change_nothing() {
     assert_eq!(rolling.withdrawals, 0);
     assert_eq!(rolling.treasury_donations, 0);
     assert_eq!(rolling.gathered_fees, 500_000);
+    assert_eq!(rolling.direct_deposits, 0);
 
     // Rollback restores Block 0 exactly.
     domain.rollback(&point0).unwrap();
@@ -2250,4 +2251,440 @@ async fn sealed_dijkstra_batch_rows_repair_on_rewrite_over_old_order() {
         .unwrap()
         .next()
         .is_none());
+}
+
+fn sum_live_utxos(domain: &ToyDomain) -> u64 {
+    domain
+        .state()
+        .iter_utxos()
+        .unwrap()
+        .map(|row| {
+            let (_, val) = row.unwrap();
+            let era = Era::try_from(val.output.0).unwrap();
+            MultiEraOutput::decode(era, val.cbor())
+                .unwrap()
+                .value()
+                .coin()
+        })
+        .sum()
+}
+
+/// Top-level and sub-transaction direct deposits accumulate in `RollingStats`,
+/// undo cleanly on rollback before the boundary, and move from `pots.utxos` to
+/// `pots.rewards` across EWRAP and ESTART with zero supply drift.
+#[test]
+fn dijkstra_direct_deposits_conserve_pots_across_epoch_boundary_and_rollback() {
+    let mut genesis = dolos_cardano::include::preview::load();
+    genesis.force_protocol = Some(12);
+    genesis.shelley.epoch_length = Some(500);
+    genesis.shelley.security_param = Some(5);
+    genesis.byron.protocol_consts.k = 5;
+    let max_supply = genesis.shelley.max_lovelace_supply.unwrap();
+
+    let domain = ToyDomain::new_with_genesis(Arc::new(genesis), None, None);
+
+    let initial_epoch = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+    let initial_pots = initial_epoch.initial_pots.clone();
+    let key_deposit = initial_epoch
+        .pparams
+        .unwrap_live()
+        .key_deposit()
+        .expect("key deposit");
+    assert!(initial_pots.is_consistent(max_supply));
+    assert_eq!(initial_pots.utxos, sum_live_utxos(&domain));
+
+    let fee0 = 200_000u64;
+    let fee1 = 200_000u64;
+    let top_deposit = 300_000u64;
+    let sub_deposit = 450_000u64;
+    let needed = 2 * key_deposit + fee0 + fee1 + top_deposit + sub_deposit + 5_000_000;
+
+    let (funding_ref, funding_coin) = domain
+        .state()
+        .iter_utxos()
+        .unwrap()
+        .map(|row| {
+            let (txo, val) = row.unwrap();
+            let era = Era::try_from(val.output.0).unwrap();
+            let coin = MultiEraOutput::decode(era, val.cbor())
+                .unwrap()
+                .value()
+                .coin();
+            (txo, coin)
+        })
+        .find(|(_, coin)| *coin >= needed)
+        .expect("genesis funding UTxO");
+
+    let addr_change = shelley_addr(0xa0, 0xa0);
+
+    // Block 0 (slot 10): register stake accounts 0xa1 and 0xa2.
+    let change0 = funding_coin - fee0 - 2 * key_deposit;
+    let tx0 = dijkstra::BlockTransaction {
+        transaction_body: KeepRaw::from(dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![tx_input(funding_ref.0, funding_ref.1 as u64)]),
+            outputs: MaybeIndefArray::Def(vec![post_alonzo_output(&addr_change, change0, None)]),
+            fee: fee0,
+            certificates: Some(
+                dijkstra::NonEmptySet::try_from(vec![
+                    dijkstra::Certificate::Reg(stake_cred(0xa1), key_deposit),
+                    dijkstra::Certificate::Reg(stake_cred(0xa2), key_deposit),
+                ])
+                .unwrap(),
+            ),
+            ..empty_tx_body(fee0)
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+        success: true,
+    };
+
+    let (point0, raw0) = dijkstra_block(10, 1, None, vec![tx0]);
+    let block0 = MultiEraBlock::decode(&raw0).unwrap();
+    let tx0_hash = block_ledger_txs(&block0).next().unwrap().1.hash();
+
+    domain.roll_forward(raw0).unwrap();
+    let rolling_after_0 = read_epoch_rolling(&domain);
+    assert_eq!(rolling_after_0.direct_deposits, 0);
+
+    // Block 1 (slot 20): top-level direct deposit to 0xa1 + sub-tx direct deposit
+    // to 0xa2.
+    let change1 = change0 - fee1 - top_deposit - sub_deposit;
+    let sub = dijkstra::SubTransaction {
+        sub_transaction_body: KeepRaw::from(dijkstra::SubTransactionBody {
+            direct_deposits: Some(BTreeMap::from([(reward_account_bytes(0xa2), sub_deposit)])),
+            ..empty_sub_tx_body()
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+    };
+    let tx1 = dijkstra::BlockTransaction {
+        transaction_body: KeepRaw::from(dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![tx_input(tx0_hash, 0)]),
+            outputs: MaybeIndefArray::Def(vec![post_alonzo_output(&addr_change, change1, None)]),
+            fee: fee1,
+            direct_deposits: Some(BTreeMap::from([(reward_account_bytes(0xa1), top_deposit)])),
+            sub_transactions: Some(dijkstra::NonEmptySet::try_from(vec![sub]).unwrap()),
+            ..empty_tx_body(fee1)
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+        success: true,
+    };
+
+    let (point1, raw1) = dijkstra_block(20, 2, hash_of(&point0), vec![tx1]);
+    domain.roll_forward(raw1.clone()).unwrap();
+    assert_eq!(
+        read_epoch_rolling(&domain).direct_deposits,
+        top_deposit + sub_deposit
+    );
+
+    // Rollback before the boundary undoes direct_deposits cleanly.
+    domain.rollback(&point0).unwrap();
+    assert_eq!(read_epoch_rolling(&domain).direct_deposits, 0);
+    assert_eq!(read_epoch_rolling(&domain), rolling_after_0);
+
+    // Re-roll Block 1, then cross epoch 0 -> 1 at slot 510 (EWRAP + ESTART).
+    domain.roll_forward(raw1).unwrap();
+    assert_eq!(
+        read_epoch_rolling(&domain).direct_deposits,
+        top_deposit + sub_deposit
+    );
+
+    let (_point2, raw2) = dijkstra_block(510, 3, hash_of(&point1), vec![]);
+    domain.roll_forward(raw2).unwrap();
+
+    let epoch_after = dolos_cardano::load_epoch::<ToyDomain>(domain.state()).unwrap();
+    assert_eq!(epoch_after.number, 1);
+
+    let archived_epoch_0 = domain
+        .archive()
+        .iter_logs_typed::<dolos_cardano::EpochState>(None)
+        .unwrap()
+        .map(|row| row.unwrap().2)
+        .filter(|e| e.number == 0)
+        .last()
+        .expect("archived epoch 0");
+    assert_eq!(
+        archived_epoch_0.rolling.unwrap_live().direct_deposits,
+        top_deposit + sub_deposit
+    );
+
+    assert_eq!(
+        epoch_after.initial_pots.rewards,
+        initial_pots.rewards + top_deposit + sub_deposit
+    );
+    assert_eq!(
+        read_account(&domain, 0xa1)
+            .unwrap()
+            .stake
+            .unwrap_live()
+            .rewards_sum,
+        top_deposit
+    );
+    assert_eq!(
+        read_account(&domain, 0xa2)
+            .unwrap()
+            .stake
+            .unwrap_live()
+            .rewards_sum,
+        sub_deposit
+    );
+    assert_eq!(epoch_after.initial_pots.utxos, sum_live_utxos(&domain));
+    assert!(epoch_after.initial_pots.is_consistent(max_supply));
+}
+
+/// A WAL written before `EpochStatsUpdateV2` (variant index 10) opens at
+/// `CURRENT_WAL_VERSION` without wiping, replays cleanly via `catch_up_stores`,
+/// and rolls back cleanly across both V2 and legacy entries.
+#[test]
+fn pre_change_wal_epoch_stats_update_opens_and_replays() {
+    use dolos_core::{
+        builtin::{MemoryArchiveStore, MemoryStateStore},
+        cache::TieredCache,
+        config::{HistoryConfig, MempoolConfig, RedbWalConfig, StorageConfig},
+        ChainLogic as _, Domain, DomainError, LogValue, QueryLimiter, TipEvent, WalStore as _,
+    };
+    use dolos_redb3::{
+        cache::RedbCacheTier,
+        wal::{Needed, RedbWalStore},
+    };
+    use dolos_testing::toy_domain::{Mempool, TipSubscription};
+    use std::sync::RwLock;
+
+    #[derive(Clone)]
+    struct ReplayDomain {
+        wal: RedbWalStore<dolos_cardano::CardanoDelta>,
+        state: MemoryStateStore,
+        archive: MemoryArchiveStore,
+        chain: Arc<RwLock<dolos_cardano::CardanoLogic>>,
+        mempool: Mempool,
+        storage_config: StorageConfig,
+        history_config: HistoryConfig,
+        mempool_config: MempoolConfig,
+        genesis: Arc<Genesis>,
+        query_limiter: QueryLimiter,
+        cache: TieredCache<RedbCacheTier>,
+    }
+
+    impl Domain for ReplayDomain {
+        type Entity = dolos_cardano::CardanoEntity;
+        type EntityDelta = dolos_cardano::CardanoDelta;
+        type Wal = RedbWalStore<dolos_cardano::CardanoDelta>;
+        type Archive = MemoryArchiveStore;
+        type State = MemoryStateStore;
+        type Chain = dolos_cardano::CardanoLogic;
+        type WorkUnit = dolos_cardano::CardanoWorkUnit;
+        type TipSubscription = TipSubscription;
+        type Mempool = Mempool;
+        type Cache = TieredCache<RedbCacheTier>;
+
+        fn storage_config(&self) -> &StorageConfig {
+            &self.storage_config
+        }
+        fn history_config(&self) -> &HistoryConfig {
+            &self.history_config
+        }
+        fn mempool_config(&self) -> &MempoolConfig {
+            &self.mempool_config
+        }
+        fn genesis(&self) -> Arc<Genesis> {
+            self.genesis.clone()
+        }
+        fn query_limiter(&self) -> &QueryLimiter {
+            &self.query_limiter
+        }
+        fn read_chain(&self) -> std::sync::RwLockReadGuard<'_, Self::Chain> {
+            self.chain.read().expect("chain lock poisoned")
+        }
+        fn write_chain(&self) -> std::sync::RwLockWriteGuard<'_, Self::Chain> {
+            self.chain.write().expect("chain lock poisoned")
+        }
+        fn wal(&self) -> &Self::Wal {
+            &self.wal
+        }
+        fn state(&self) -> &Self::State {
+            &self.state
+        }
+        fn archive(&self) -> &Self::Archive {
+            &self.archive
+        }
+        fn mempool(&self) -> &Self::Mempool {
+            &self.mempool
+        }
+        fn cache(&self) -> &Self::Cache {
+            &self.cache
+        }
+        fn watch_tip(&self, _: Option<ChainPoint>) -> Result<Self::TipSubscription, DomainError> {
+            unimplemented!("not needed for replay test")
+        }
+        fn notify_tip(&self, _: TipEvent) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal_path = dir.path().join("wal.redb");
+
+    let domain = ToyDomain::new_with_genesis(preview_dijkstra_genesis(), None, None)
+        .with_persistent_wal(&wal_path)
+        .unwrap();
+
+    let addr = shelley_addr(0xb0, 0xb1);
+    let seed_ref = TxoRef([0xe1; 32].into(), 0);
+    seed_utxo(&domain, seed_ref.clone(), &addr, 10_000_000);
+    seed_account(&domain, 0xb1, 10_000_000, 0);
+
+    // Block 0 (slot 10): written normally with V2 delta.
+    let (point0, raw0) = dijkstra_block(10, 1, None, vec![]);
+    domain.roll_forward(raw0).unwrap();
+    let rolling_after_0 = read_epoch_rolling(&domain);
+
+    // Block 1 (slot 20): deserialize raw pre-change bincode bytes of legacy
+    // EpochStatsUpdate (variant 10, exact field layout written by prior builds)
+    // and append to the WAL without applying it to state/archive.
+    let (point1, raw1) = dijkstra_block(20, 2, hash_of(&point0), vec![]);
+    let mut encoded_delta = Vec::new();
+    encoded_delta.extend_from_slice(&10u32.to_le_bytes()); // variant EpochStatsUpdate
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // epoch
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // block_fees
+    encoded_delta.extend_from_slice(&0i64.to_le_bytes()); // utxo_delta
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // new_accounts
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // removed_accounts
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // withdrawals
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // drep_deposits
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // proposal_deposits
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // drep_refunds
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // treasury_donations
+    encoded_delta.extend_from_slice(&1u32.to_le_bytes()); // non_overlay_blocks_minted
+    encoded_delta.extend_from_slice(&0u64.to_le_bytes()); // tx_count
+    encoded_delta.extend_from_slice(&0u128.to_le_bytes()); // output
+    encoded_delta.extend_from_slice(&20u64.to_le_bytes()); // block_slot
+    encoded_delta.push(0u8); // was_new = false
+    encoded_delta.extend_from_slice(&10u64.to_le_bytes()); // prev_first_block_slot
+    encoded_delta.extend_from_slice(&10u64.to_le_bytes()); // prev_last_block_slot
+
+    let legacy_delta: dolos_cardano::CardanoDelta = bincode::deserialize(&encoded_delta).unwrap();
+    #[allow(deprecated)]
+    {
+        assert!(matches!(
+            legacy_delta,
+            dolos_cardano::CardanoDelta::EpochStatsUpdate(_)
+        ));
+    }
+
+    domain
+        .wal()
+        .append_entries(&[(
+            point1.clone(),
+            LogValue {
+                block: raw1.to_vec(),
+                delta: vec![legacy_delta],
+                inputs: HashMap::new(),
+            },
+        )])
+        .unwrap();
+
+    let state = domain.state().clone();
+    let archive = domain.archive().clone();
+    let genesis = domain.genesis().clone();
+    let storage_config = domain.storage_config().clone();
+    let history_config = *domain.history_config();
+    let mempool_config = domain.mempool_config().clone();
+    let query_limiter = domain.query_limiter().clone();
+    let cache = domain.cache().clone();
+    drop(domain);
+
+    // Verify `open_replaying` admits the WAL at CURRENT_WAL_VERSION without
+    // wiping or returning `WalError::Kept`.
+    let reopened = RedbWalStore::<dolos_cardano::CardanoDelta>::open_replaying(
+        &wal_path,
+        &RedbWalConfig::default(),
+        &[Some(10)],
+        &[Needed {
+            from: 11,
+            through: None,
+            by: "state".into(),
+        }],
+    )
+    .expect("pre-change WAL opens cleanly without wipe or Kept error");
+    assert_eq!(reopened.find_tip().unwrap().unwrap().0, point1);
+
+    let chain = dolos_cardano::CardanoLogic::initialize::<ReplayDomain>(
+        dolos_cardano::CardanoLogicConfig::default(),
+        &state,
+        &genesis,
+    )
+    .unwrap();
+    let replayed_domain = ReplayDomain {
+        wal: reopened,
+        state,
+        archive,
+        chain: Arc::new(RwLock::new(chain)),
+        mempool: Mempool::default(),
+        storage_config,
+        history_config,
+        mempool_config,
+        genesis,
+        query_limiter,
+        cache,
+    };
+
+    dolos_core::bootstrap::catch_up_stores(&replayed_domain).unwrap();
+    *replayed_domain.write_chain() = dolos_cardano::CardanoLogic::initialize::<ReplayDomain>(
+        dolos_cardano::CardanoLogicConfig::default(),
+        replayed_domain.state(),
+        &replayed_domain.genesis(),
+    )
+    .unwrap();
+    assert_eq!(
+        replayed_domain.state().read_cursor().unwrap(),
+        Some(point1.clone())
+    );
+    let rolling_after_1 = dolos_cardano::load_epoch::<ReplayDomain>(replayed_domain.state())
+        .unwrap()
+        .rolling
+        .unwrap_live()
+        .clone();
+    assert_eq!(
+        rolling_after_1.blocks_minted,
+        rolling_after_0.blocks_minted + 1
+    );
+    assert_eq!(rolling_after_1.last_block_slot, 20);
+    assert_eq!(rolling_after_1.direct_deposits, 0);
+
+    // Roll a new Dijkstra Block 2 (slot 30) with a direct deposit
+    // (EpochStatsUpdateV2), then roll back across both the V2 and legacy V1 WAL
+    // entries to Block 0.
+    let deposit = 123_456u64;
+    let fee2 = 200_000u64;
+    let tx2 = dijkstra::BlockTransaction {
+        transaction_body: KeepRaw::from(dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(vec![tx_input(seed_ref.0, 0)]),
+            outputs: MaybeIndefArray::Def(vec![post_alonzo_output(
+                &addr,
+                10_000_000 - fee2 - deposit,
+                None,
+            )]),
+            fee: fee2,
+            direct_deposits: Some(BTreeMap::from([(reward_account_bytes(0xb1), deposit)])),
+            ..empty_tx_body(fee2)
+        }),
+        transaction_witness_set: KeepRaw::from(empty_witness_set()),
+        auxiliary_data: Nullable::Null,
+        success: true,
+    };
+    let (_point2, raw2) = dijkstra_block(30, 3, hash_of(&point1), vec![tx2]);
+    replayed_domain.roll_forward(raw2).unwrap();
+    let rolling_after_2 = dolos_cardano::load_epoch::<ReplayDomain>(replayed_domain.state())
+        .unwrap()
+        .rolling
+        .unwrap_live()
+        .clone();
+    assert_eq!(rolling_after_2.direct_deposits, deposit);
+
+    replayed_domain.rollback(&point0).unwrap();
+    let rolling_after_rollback = dolos_cardano::load_epoch::<ReplayDomain>(replayed_domain.state())
+        .unwrap()
+        .rolling
+        .unwrap_live()
+        .clone();
+    assert_eq!(rolling_after_rollback, rolling_after_0);
 }

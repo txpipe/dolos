@@ -75,9 +75,6 @@ extra_fees_lovelace = 0
 listen_address = "[::]:6543"
 permissive_cors = true
 
-[relay]
-listen_address = "[::]:6544"
-
 [logging]
 level = "info"
 filter = "fjall=warn"

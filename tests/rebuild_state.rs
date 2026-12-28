@@ -435,15 +435,7 @@ fn sync_across_sealed_epochs_from(
         ..dolos_core::config::GenesisConfig::in_dir(root)
     };
 
-    let genesis = dolos_core::Genesis::from_file_paths(
-        &files.byron_path,
-        &files.shelley_path,
-        &files.alonzo_path,
-        &files.conway_path,
-        files.dijkstra_path.as_deref(),
-        files.force_protocol,
-    )
-    .unwrap();
+    let genesis = dolos_core::Genesis::from_file_paths(&files).unwrap();
 
     // plain, balanced txs, as the period-log seal tests run them
     node.sync_chain(

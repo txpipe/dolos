@@ -69,6 +69,7 @@ The node checks the file's `compatibility` declaration before anything else, and
 | `serve.minibf.url`, `serve.trp.extra_fees` | `serve.minibf.public_url`, `serve.trp.extra_fees_lovelace` |
 | `logging.max_level`, `include_*` | `logging.level` and `logging.filter` (see [logging](#logging)) |
 | `telemetry.enabled` | the `[telemetry]` table's presence |
+| `[relay]` | removed, with no replacement: follow a `cardano-node` for node-to-node |
 | `/etc/dolos/daemon.toml` merged under `dolos.toml`; `_` between levels in environment variables | one file, `--config` or `./dolos.toml`; `DOLOS_` with `__` between levels |
 
 Any other field the file does not know is refused, naming the field.
@@ -252,7 +253,7 @@ Along the way, every command that prints a report or records takes `--format tex
 
 ### From `v2-beta.1` to `v2-beta.6`
 
-`v2-beta.6` splits declarative volume convergence (`dolos bootstrap`) from imperative one-off pulls (`dolos sync`) and store repair (`dolos data`). Stores and configurations from `v2-beta.1` still open under `v2-beta.6`, while the retired CLI commands, flags and `[stelae]` table below are removed with no alias:
+`v2-beta.6` splits declarative volume convergence (`dolos bootstrap`) from imperative one-off pulls (`dolos sync`) and store repair (`dolos data`). Stores and configurations from `v2-beta.1` still open under `v2-beta.6`, while the retired CLI commands, flags and `[stelae]` and `[relay]` tables below are removed with no alias:
 
 | retired in `v2-beta.6` | replacement |
 | ---------------------- | ----------- |
@@ -269,6 +270,7 @@ Along the way, every command that prints a report or records takes `--format tex
 | `dolos sync rollback` | `dolos data rollback` |
 | `dolos sync dump` | `dolos data dump wal` |
 | `[stelae]` in `dolos.toml` | `[bootstrap.stelae]` (`credentials` stay `--registry-user`, `--registry-credentials-file`, `DOLOS_STELAE_*`) |
+| `[relay]` in `dolos.toml`, `dolos init --enable-relay` | removed, with no replacement: follow a `cardano-node` for node-to-node |
 
 ### Bootstrap and existing data
 

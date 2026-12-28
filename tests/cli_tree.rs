@@ -291,6 +291,19 @@ fn removed_commands_are_unknown() {
     }
 }
 
+#[test]
+fn removed_enable_relay_flag_is_refused() {
+    let output = dolos(&["init", "--enable-relay", "true"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("unexpected argument '--enable-relay'"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+}
+
 /// The reference page heads a section with each command of the tree, and
 /// with nothing else.
 #[test]

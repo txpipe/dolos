@@ -186,6 +186,7 @@ pub fn live_pots(epoch: &EpochState) -> Option<Pots> {
         drep_refunds: rolling.drep_refunds,
         proposal_deposits: rolling.proposal_deposits,
         treasury_donations: rolling.treasury_donations,
+        direct_deposits: rolling.direct_deposits,
         deposit_per_account: pparams.key_deposit(),
         deposit_per_pool: Some(pparams.pool_deposit_or_default()),
         ..PotDelta::neutral(protocol, protocol)
@@ -257,6 +258,7 @@ pub fn handed_off_pots(closing: &EpochState) -> Result<Pots, Unreplayable> {
         drep_refunds: rolling.drep_refunds,
         proposal_deposits: rolling.proposal_deposits,
         treasury_donations: rolling.treasury_donations,
+        direct_deposits: rolling.direct_deposits,
         deposit_per_account: pparams.key_deposit(),
         deposit_per_pool: Some(pparams.pool_deposit_or_default()),
         reserve_mirs: end.reserve_mirs,
@@ -1742,6 +1744,34 @@ mod tests {
         assert_eq!(replayed.utxos, 300);
         assert_eq!(replayed.fees, 200);
         assert!(replayed.is_consistent(MAX_SUPPLY));
+    }
+
+    #[test]
+    fn live_and_handed_off_pots_credit_direct_deposits() {
+        let mut initial = quiet_pots();
+        initial.utxos = 1_000;
+        initial.reserves = MAX_SUPPLY - 1_000 - 3 * 2_000_000 - 1_000_000;
+
+        let mut closing = closed(42, initial.clone());
+        closing.pparams = EpochValue::with_live(42, pparams_at(12));
+        closing.rolling = EpochValue::with_live(
+            42,
+            RollingStats {
+                consumed_utxos: 250,
+                direct_deposits: 250,
+                ..Default::default()
+            },
+        );
+
+        let live = live_pots(&closing).expect("live pots");
+        assert_eq!(live.utxos, 750);
+        assert_eq!(live.rewards, initial.rewards + 250);
+        assert!(live.is_consistent(MAX_SUPPLY));
+
+        let handed = handed_off_pots(&closing).expect("handed off pots");
+        assert_eq!(handed.utxos, 750);
+        assert_eq!(handed.rewards, initial.rewards + 250);
+        assert!(handed.is_consistent(MAX_SUPPLY));
     }
 
     /// A snapshot EWRAP never closed carries no end stats, so the hand-off

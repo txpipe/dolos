@@ -135,9 +135,6 @@ permissive_cors = true
 max_optimize_rounds = 10
 extra_fees_lovelace = 200000
 
-[relay]
-listen_address = "[::]:30031"
-
 [logging]
 level = "info"
 filter = "dolos=debug,fjall=warn"
@@ -581,14 +578,6 @@ listen_address = "[::]:50051"
 listen_address = "[::]:8164"
 extra_fees_lovelace = 200000
 ```
-
-## `relay`
-
-Inbound connections from other nodes over the Ouroboros node-to-node protocols. Off unless present.
-
-| field | type | default |
-| ----- | ---- | ------- |
-| `listen_address` | string, `IP:PORT` | required |
 
 ## `logging`
 

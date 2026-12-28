@@ -59,13 +59,6 @@ pub async fn run(config: RootConfig, _args: &Args) -> miette::Result<()> {
         domain.clone(),
         exit.clone(),
     );
-    dolos::relay::load_drivers(
-        &drivers,
-        config.relay,
-        network_magic,
-        domain.clone(),
-        exit.clone(),
-    );
 
     let outcome = crate::common::monitor_drivers(drivers, exit.clone()).await;
 

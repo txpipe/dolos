@@ -10,7 +10,6 @@ use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
 use dolos::health::check::{self, Bounds, Endpoint, Failure, Mode};
-use dolos::health::Command;
 use dolos_core::config::RootConfig;
 
 use crate::output::{emit, Format, FormatArgs, Probe, Usage};
@@ -112,9 +111,7 @@ pub fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
     );
 
     if verdict.passed && args.check_ports {
-        let command = verdict.status.as_ref().map(|status| status.command);
-
-        if let Err(failure) = endpoints(config, command).and_then(|ends| check::ports(&ends)) {
+        if let Err(failure) = endpoints(config).and_then(|ends| check::ports(&ends)) {
             verdict.fail(failure);
         }
     }
@@ -130,12 +127,8 @@ pub fn run(config: &RootConfig, args: &Args) -> miette::Result<()> {
     }
 }
 
-/// Each serving listener the configuration enables, by name. The relay
-/// listens only under `daemon`.
-fn endpoints(
-    config: &RootConfig,
-    command: Option<Command>,
-) -> Result<Vec<(&'static str, Endpoint)>, Failure> {
+/// Each serving listener the configuration enables, by name.
+fn endpoints(config: &RootConfig) -> Result<Vec<(&'static str, Endpoint)>, Failure> {
     let serve = &config.serve;
     let mut endpoints = Vec::new();
 
@@ -168,9 +161,6 @@ fn endpoints(
     }
     if let Some(trp) = &serve.trp {
         named("trp", &trp.listen_address.to_string())?;
-    }
-    if let (Some(relay), Some(Command::Daemon)) = (&config.relay, command) {
-        named("relay", &relay.listen_address)?;
     }
 
     #[cfg(unix)]

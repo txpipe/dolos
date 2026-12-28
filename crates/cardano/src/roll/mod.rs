@@ -1004,7 +1004,7 @@ mod tests {
     };
     use pallas::ledger::primitives::{StakeCredential, UnitInterval};
 
-    use crate::model::{EpochStatsUpdate, PParamValue as Val, PoolKey};
+    use crate::model::{EpochStatsUpdateV2, PParamValue as Val, PoolKey};
     use crate::{CardanoDelta, OwnedMultiEraBlock};
 
     use super::*;
@@ -1175,14 +1175,14 @@ mod tests {
             .collect()
     }
 
-    fn epoch_stats(deltas: &WorkDeltas) -> EpochStatsUpdate {
+    fn epoch_stats(deltas: &WorkDeltas) -> EpochStatsUpdateV2 {
         deltas
             .entities
             .iter()
             .filter(|(key, _)| key.ns() == "epochs")
             .flat_map(|(_, group)| group.iter())
             .find_map(|delta| match delta {
-                CardanoDelta::EpochStatsUpdate(stats) => Some((**stats).clone()),
+                CardanoDelta::EpochStatsUpdateV2(stats) => Some((**stats).clone()),
                 _ => None,
             })
             .expect("epoch stats delta")

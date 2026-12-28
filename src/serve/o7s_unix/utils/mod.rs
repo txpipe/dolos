@@ -10,6 +10,6 @@ pub use era_history::{load_chain_summary, load_era_history_response};
 pub use pools::{
     build_pool_state_response, build_stake_pool_params_response, build_stake_pools_response,
 };
-pub use protocol_params::{build_protocol_params, encode_protocol_params_response};
+pub use protocol_params::build_protocol_params;
 pub use stake_snapshots::build_stake_snapshots_response;
 pub use utxo::build_utxo_by_address_response;

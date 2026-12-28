@@ -3,7 +3,6 @@ pub mod cli;
 pub mod engine;
 pub mod health;
 pub mod prelude;
-pub mod relay;
 pub mod serve;
 pub mod service;
 pub mod sync;
@@ -17,5 +16,5 @@ pub use dolos_core as core;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod test_logs;
