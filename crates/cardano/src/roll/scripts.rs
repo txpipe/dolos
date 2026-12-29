@@ -934,8 +934,24 @@ pub(crate) mod tests {
         assert_eq!(staged(&stores.state), before);
     }
 
-    pub(crate) fn dijkstra_script_tx() -> (Vec<u8>, Hash<28>, Hash<28>, Hash<28>, Hash<28>, Hash<28>)
-    {
+    pub(crate) struct DijkstraScriptFixture {
+        pub cbor: Vec<u8>,
+        pub ref_v4: Hash<28>,
+        pub ref_v4_bytes: Vec<u8>,
+        pub wit_v4: Hash<28>,
+        pub wit_v4_bytes: Vec<u8>,
+        pub wit_native: Hash<28>,
+        pub aux_native: Hash<28>,
+        pub aux_native_bytes: Vec<u8>,
+        pub aux_v2: Hash<28>,
+        pub aux_v2_bytes: Vec<u8>,
+        pub aux_v3: Hash<28>,
+        pub aux_v3_bytes: Vec<u8>,
+        pub aux_v4: Hash<28>,
+        pub aux_v4_bytes: Vec<u8>,
+    }
+
+    pub(crate) fn dijkstra_script_tx() -> DijkstraScriptFixture {
         use pallas::{
             codec::utils::MaybeIndefArray,
             ledger::primitives::{dijkstra, StakeCredential},
@@ -943,6 +959,10 @@ pub(crate) mod tests {
 
         let ref_plutus_v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x01]));
         let wit_plutus_v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x02]));
+        let aux_plutus_v2 =
+            PlutusScript::<2>(Bytes::from(vec![0x46, 0x01, 0x00, 0x00, 0x22, 0x26, 0x20]));
+        let aux_plutus_v3 =
+            PlutusScript::<3>(Bytes::from(vec![0x46, 0x01, 0x00, 0x00, 0x22, 0x26, 0x30]));
         let aux_plutus_v4 = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80, 0x03]));
         let wit_native = dijkstra::NativeScript::ScriptRequireGuard(StakeCredential::AddrKeyhash(
             Hash::from([0x11; 28]),
@@ -1001,9 +1021,16 @@ pub(crate) mod tests {
             plutus_v4_script: dijkstra::NonEmptySet::from_vec(vec![wit_plutus_v4.clone()]),
         };
 
-        // #6.259({1: [aux_native_raw], 5: [aux_plutus_v4]})
-        let mut aux_raw = vec![0xd9, 0x01, 0x03, 0xa2, 0x01, 0x81];
+        // #6.259({1: [aux_native_raw], 3: [aux_plutus_v2], 4: [aux_plutus_v3], 5:
+        // [aux_plutus_v4]})
+        let mut aux_raw = vec![0xd9, 0x01, 0x03, 0xa4, 0x01, 0x81];
         aux_raw.extend_from_slice(aux_native_raw);
+        aux_raw.push(0x03);
+        aux_raw.push(0x81);
+        aux_raw.extend_from_slice(&minicbor::to_vec(&aux_plutus_v2).unwrap());
+        aux_raw.push(0x04);
+        aux_raw.push(0x81);
+        aux_raw.extend_from_slice(&minicbor::to_vec(&aux_plutus_v3).unwrap());
         aux_raw.push(0x05);
         aux_raw.push(0x81);
         aux_raw.extend_from_slice(&minicbor::to_vec(&aux_plutus_v4).unwrap());
@@ -1023,30 +1050,41 @@ pub(crate) mod tests {
             success: true,
         };
 
-        (
-            minicbor::to_vec(tx).expect("encode dijkstra tx"),
-            ref_plutus_v4.compute_hash(),
-            wit_plutus_v4.compute_hash(),
-            wit_native.compute_hash(),
-            pallas_extras::native_script_hash(aux_native_raw),
-            aux_plutus_v4.compute_hash(),
-        )
+        DijkstraScriptFixture {
+            cbor: minicbor::to_vec(tx).expect("encode dijkstra tx"),
+            ref_v4: ref_plutus_v4.compute_hash(),
+            ref_v4_bytes: ref_plutus_v4.0.to_vec(),
+            wit_v4: wit_plutus_v4.compute_hash(),
+            wit_v4_bytes: wit_plutus_v4.0.to_vec(),
+            wit_native: wit_native.compute_hash(),
+            aux_native: pallas_extras::native_script_hash(aux_native_raw),
+            aux_native_bytes: aux_native_raw.to_vec(),
+            aux_v2: aux_plutus_v2.compute_hash(),
+            aux_v2_bytes: aux_plutus_v2.0.to_vec(),
+            aux_v3: aux_plutus_v3.compute_hash(),
+            aux_v3_bytes: aux_plutus_v3.0.to_vec(),
+            aux_v4: aux_plutus_v4.compute_hash(),
+            aux_v4_bytes: aux_plutus_v4.0.to_vec(),
+        }
     }
 
     #[test]
     fn a_dijkstra_tx_lists_plutus_v4_and_dijkstra_native_scripts() {
         use pallas::ledger::traverse::Era;
 
-        let (cbor, ref_v4, wit_v4, wit_native, aux_native, aux_v4) = dijkstra_script_tx();
-        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("decode dijkstra tx");
+        let fixture = dijkstra_script_tx();
+        let tx =
+            MultiEraTx::decode_for_era(Era::Dijkstra, &fixture.cbor).expect("decode dijkstra tx");
 
-        let mut witnesses = vec![wit_v4, wit_native];
+        let mut witnesses = vec![fixture.wit_v4, fixture.wit_native];
         witnesses.sort();
 
-        let mut expected = vec![ref_v4];
+        let mut expected = vec![fixture.ref_v4];
         expected.extend(witnesses);
-        expected.push(aux_native);
-        expected.push(aux_v4);
+        expected.push(fixture.aux_native);
+        expected.push(fixture.aux_v2);
+        expected.push(fixture.aux_v3);
+        expected.push(fixture.aux_v4);
 
         assert_eq!(tx_script_hashes(&tx), expected);
     }

@@ -1658,24 +1658,24 @@ mod tests {
 
     #[test]
     fn dijkstra_script_and_utxo_tags_match_script_hashes() {
-        use pallas::ledger::traverse::Era;
+        use pallas::ledger::traverse::{Era, MultiEraBlock};
         use std::collections::BTreeSet;
 
-        let (cbor, ref_v4, _, _, _, _) = crate::roll::scripts::tests::dijkstra_script_tx();
-        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+        let fixture = crate::roll::scripts::tests::dijkstra_script_tx();
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &fixture.cbor).unwrap();
+
+        let (_, block_cbor) =
+            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(100, 1, None, &[&fixture.cbor]);
+        let block = MultiEraBlock::decode(&block_cbor).unwrap();
 
         let mut builder = CardanoIndexDeltaBuilder::new();
-        builder.start_block(1, vec![0xaa; 32], Some(1));
-        builder.add_tx_scripts(&tx);
+        builder.index_block(&block, &std::collections::HashMap::new());
 
         for (_, output) in tx.produces() {
-            if let Some(script_ref) = output.multi_era_script_ref() {
-                builder.add_script_hash(script_ref.hash().to_vec());
-            }
             let out_tags = utxo_tags(&output);
             assert!(out_tags
                 .iter()
-                .any(|t| t.dimension == utxo::SCRIPT_REF && t.key == ref_v4.to_vec()));
+                .any(|t| t.dimension == utxo::SCRIPT_REF && t.key == fixture.ref_v4.to_vec()));
         }
 
         let tagged: BTreeSet<Vec<u8>> = builder
@@ -1685,6 +1685,21 @@ mod tests {
             .filter(|tag| tag.dimension == archive::SCRIPT)
             .map(|tag| tag.key.clone())
             .collect();
+
+        for expected in [
+            fixture.ref_v4,
+            fixture.wit_v4,
+            fixture.wit_native,
+            fixture.aux_native,
+            fixture.aux_v2,
+            fixture.aux_v3,
+            fixture.aux_v4,
+        ] {
+            assert!(
+                tagged.contains(expected.as_slice()),
+                "missing archive::SCRIPT tag for {expected}"
+            );
+        }
 
         let counted: BTreeSet<Vec<u8>> = crate::roll::scripts::tx_script_hashes(&tx)
             .iter()
