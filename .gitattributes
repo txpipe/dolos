@@ -1,0 +1,4 @@
+# Embedded genesis files are hashed as raw bytes (e.g. shelley_hash) and
+# written verbatim by `dolos config write-genesis`; preserve exact bytes on
+# every platform.
+crates/cardano/src/include/**/*.json -text
