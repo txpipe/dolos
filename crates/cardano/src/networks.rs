@@ -484,4 +484,47 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn embedded_genesis_files_preserve_canonical_bytes() {
+        for (network, expected_shelley_hash) in [
+            (
+                &MAINNET,
+                "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81",
+            ),
+            (
+                &PREPROD,
+                "162d29c4e1cf6b8a84f2d692e67a3ac6bc7851bc3e6e4afe64d15778bed8bd86",
+            ),
+            (
+                &PREVIEW,
+                "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
+            ),
+        ] {
+            let genesis = network.genesis();
+            assert_eq!(
+                genesis.shelley_hash.to_string(),
+                expected_shelley_hash,
+                "{} shelley_hash mismatch",
+                network.name
+            );
+        }
+
+        for (label, files) in [
+            ("mainnet", MAINNET.genesis_files),
+            ("preprod", PREPROD.genesis_files),
+            ("preview", PREVIEW.genesis_files),
+            ("devnet", include::devnet::FILES),
+        ] {
+            for file in files {
+                if let Some(bytes) = file.bytes() {
+                    assert!(
+                        !bytes.contains(&b'\r'),
+                        "{label} {:?} contains CR byte",
+                        file.era
+                    );
+                }
+            }
+        }
+    }
 }
