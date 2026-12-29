@@ -189,6 +189,11 @@ pub struct PotDelta {
     #[n(25)]
     #[cbor(default)]
     pub treasury_withdrawals: Lovelace,
+
+    /// Direct deposits into reward accounts during the epoch (Dijkstra+).
+    #[n(26)]
+    #[cbor(default)]
+    pub direct_deposits: Lovelace,
 }
 
 impl PotDelta {
@@ -220,6 +225,7 @@ impl PotDelta {
             avvm_reclamation: 0,
             treasury_mirs: 0,
             treasury_withdrawals: 0,
+            direct_deposits: 0,
         }
     }
 
@@ -407,6 +413,7 @@ pub fn apply_shelley_delta(mut pots: Pots, incentives: &EpochIncentives, delta: 
 
     // rewards pot
     pots.rewards = add!(pots.rewards, delta.effective_rewards);
+    pots.rewards = add!(pots.rewards, delta.direct_deposits);
     pots.rewards = sub!(pots.rewards, delta.withdrawals);
     pots.rewards = add!(
         pots.rewards,
@@ -687,6 +694,68 @@ mod tests {
         assert_eq!(after.reserves, pots.reserves);
         assert_eq!(after.utxos, pots.utxos);
         assert_eq!(after.fees, pots.fees);
+    }
+
+    #[test]
+    fn direct_deposits_move_utxos_to_rewards() {
+        let pots = Pots {
+            reserves: 8_000_000_000_000_000,
+            treasury: 1_000_000_000_000_000,
+            fees: 0,
+            utxos: 35_999_000_000_000_000,
+            rewards: 1_000_000_000_000,
+            pool_count: 0,
+            account_count: 0,
+            deposit_per_pool: 0,
+            deposit_per_account: 0,
+            nominal_deposits: 0,
+            drep_deposits: 0,
+            proposal_deposits: 0,
+        };
+
+        assert!(pots.is_consistent(MAX_SUPPLY));
+
+        let deposit = 2_500_000;
+        let delta = PotDelta {
+            consumed_utxos: deposit,
+            direct_deposits: deposit,
+            ..PotDelta::neutral(12, 12)
+        };
+
+        let after = apply_delta(pots.clone(), &EpochIncentives::default(), &delta);
+
+        assert!(after.is_consistent(MAX_SUPPLY));
+        assert_eq!(after.utxos, pots.utxos - deposit);
+        assert_eq!(after.rewards, pots.rewards + deposit);
+        assert_eq!(after.reserves, pots.reserves);
+        assert_eq!(after.treasury, pots.treasury);
+        assert_eq!(after.fees, pots.fees);
+    }
+
+    #[test]
+    fn direct_deposits_can_be_withdrawn_in_the_same_epoch() {
+        for (opening_rewards, deposit, withdrawal) in
+            [(0, 250, 250), (100, 250, 350), (0, 250, 100)]
+        {
+            let pots = Pots {
+                utxos: MAX_SUPPLY - opening_rewards,
+                rewards: opening_rewards,
+                ..Default::default()
+            };
+            let delta = PotDelta {
+                produced_utxos: withdrawal,
+                consumed_utxos: deposit,
+                direct_deposits: deposit,
+                withdrawals: withdrawal,
+                ..PotDelta::neutral(12, 12)
+            };
+
+            let after = apply_delta(pots.clone(), &EpochIncentives::default(), &delta);
+
+            assert_eq!(after.rewards, opening_rewards + deposit - withdrawal);
+            assert_eq!(after.utxos, pots.utxos - deposit + withdrawal);
+            assert!(after.is_consistent(MAX_SUPPLY));
+        }
     }
 
     // TODO: add property based testing that ensures that the pots are

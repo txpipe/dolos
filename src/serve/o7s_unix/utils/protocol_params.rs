@@ -1,6 +1,6 @@
 use crate::prelude::*;
 use dolos_cardano::load_effective_pparams;
-use pallas::codec::utils::{AnyCbor, AnyUInt, KeyValuePairs};
+use pallas::codec::utils::{AnyUInt, KeyValuePairs};
 use pallas::network::miniprotocols::localstate::queries_v16 as q16;
 
 pub fn build_protocol_params<D: Domain>(domain: &D) -> Result<q16::ProtocolParam, Error> {
@@ -109,18 +109,11 @@ fn to_q16_drep_voting_thresholds(
     }
 }
 
-/// Encode a `GetCurrentPParams` response with Pallas's cost-model wire format,
-/// including unknown language keys such as PlutusV4 at key `3`.
-pub fn encode_protocol_params_response(params: &q16::ProtocolParam) -> AnyCbor {
-    AnyCbor::from_encode((params,))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use dolos_cardano::{load_epoch, PParamValue};
-    use dolos_core::{StateStore as _, StateWriter as _};
     use dolos_testing::toy_domain::ToyDomain;
     use pallas::codec::{minicbor, utils::AnyCbor};
 
@@ -130,19 +123,13 @@ mod tests {
     fn build_protocol_params_encodes_plutus_v4_under_language_3() {
         let domain = ToyDomain::new(None, None);
 
-        // Baseline without unknown cost models matches Pallas's derived encoding
-        // byte-for-byte.
+        // Baseline without unknown cost models round-trips through Pallas's
+        // encoder.
         let baseline = build_protocol_params(&domain).unwrap();
-        assert_eq!(
-            encode_protocol_params_response(&baseline).as_slice(),
-            AnyCbor::from_encode((baseline.clone(),)).as_slice()
-        );
-        let mut baseline_trailing_none = baseline;
-        baseline_trailing_none.minfee_refscript_cost_per_byte = None;
-        assert_eq!(
-            encode_protocol_params_response(&baseline_trailing_none).as_slice(),
-            AnyCbor::from_encode((baseline_trailing_none,)).as_slice()
-        );
+        let baseline_wire = AnyCbor::from_encode((baseline.clone(),));
+        let (decoded_baseline,): (q16::ProtocolParam,) =
+            minicbor::decode(baseline_wire.as_ref()).unwrap();
+        assert_eq!(decoded_baseline, baseline);
 
         let v4_model = vec![100_788, -900, 420];
         let other_unknown: BTreeMap<u64, Vec<i64>> = [(4, vec![42, 43])].into_iter().collect();
@@ -171,7 +158,7 @@ mod tests {
 
         // Verify the wire encoding served by `GetCurrentPParams` preserves key 3 and
         // key 4.
-        let encoded = encode_protocol_params_response(&params);
+        let encoded = AnyCbor::from_encode((params.clone(),));
         let (decoded,): (q16::ProtocolParam,) = minicbor::decode(encoded.as_ref()).unwrap();
         assert_eq!(decoded, params);
         let decoded_models = decoded

@@ -434,9 +434,6 @@ permissive_cors = true
 max_optimize_rounds = 10
 extra_fees_lovelace = 200000
 
-[relay]
-listen_address = "127.0.0.1:30031"
-
 [logging]
 level = "info"
 filter = "dolos=info,fjall=warn"

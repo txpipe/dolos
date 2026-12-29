@@ -67,7 +67,6 @@ The project follows a modular workspace architecture with clear separation of co
 - **Key Modules**:
   - `sync`: Chain synchronization from upstream nodes
   - `serve`: gRPC (UTxO RPC) and Ouroboros network services
-  - `relay`: Upstream relay connection handling
   - `mempool`: Transaction mempool implementation
   - `facade`: High-level domain operations (extends `dolos-core` facade)
 - **CLI Commands**: daemon, sync, serve, bootstrap (mithril/stelae/immutabledb), data

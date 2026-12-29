@@ -12,8 +12,7 @@ use crate::serve::o7s_unix::utils;
 use utils::{
     build_account_state_response, build_pool_state_response, build_protocol_params,
     build_stake_pool_params_response, build_stake_pools_response, build_stake_snapshots_response,
-    build_utxo_by_address_response, encode_protocol_params_response, load_chain_summary,
-    load_era_history_response,
+    build_utxo_by_address_response, load_chain_summary, load_era_history_response,
 };
 
 fn era_index_for_protocol(protocol: u16) -> u16 {
@@ -186,7 +185,7 @@ impl<D: Domain> Session<D> {
             ))) => {
                 info!(?era, "GetCurrentPParams query");
                 let pparams = build_protocol_params(&self.domain)?;
-                encode_protocol_params_response(&pparams)
+                AnyCbor::from_encode((pparams,))
             }
             Ok(q16::Request::GetSystemStart) => {
                 debug!("GetSystemStart query");

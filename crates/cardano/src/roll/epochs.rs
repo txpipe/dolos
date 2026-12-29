@@ -8,7 +8,7 @@ use pallas::ledger::{
 
 use super::WorkDeltas;
 use crate::{
-    owned::OwnedMultiEraOutput, pallas_extras, roll::BlockVisitor, EpochStatsUpdate, Lovelace,
+    owned::OwnedMultiEraOutput, pallas_extras, roll::BlockVisitor, EpochStatsUpdateV2, Lovelace,
     NoncesUpdate, PParamsSet,
 };
 
@@ -95,7 +95,7 @@ fn define_tx_fees(
 
 #[derive(Clone, Default)]
 pub struct EpochStateVisitor {
-    stats_delta: Option<EpochStatsUpdate>,
+    stats_delta: Option<EpochStatsUpdateV2>,
     nonces_delta: Option<NoncesUpdate>,
 }
 
@@ -124,7 +124,7 @@ impl BlockVisitor for EpochStateVisitor {
         epoch_start: u64,
         _: u16,
     ) -> Result<(), ChainError> {
-        self.stats_delta = Some(EpochStatsUpdate {
+        self.stats_delta = Some(EpochStatsUpdateV2 {
             epoch,
             block_slot: block.header().slot(),
             ..Default::default()
@@ -264,6 +264,18 @@ impl BlockVisitor for EpochStateVisitor {
         amount: u64,
     ) -> Result<(), ChainError> {
         self.stats_delta.as_mut().unwrap().withdrawals += amount;
+        Ok(())
+    }
+
+    fn visit_direct_deposit(
+        &mut self,
+        _: &mut WorkDeltas,
+        _: &MultiEraBlock,
+        _: &MultiEraTx,
+        _: &[u8],
+        amount: u64,
+    ) -> Result<(), ChainError> {
+        self.stats_delta.as_mut().unwrap().direct_deposits += amount;
         Ok(())
     }
 

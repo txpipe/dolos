@@ -216,6 +216,14 @@ impl StateStore {
     /// Never lowers the recorded format, and leaves unmarked stores (those
     /// without a recorded format key) untouched.
     pub fn require_format(&self, format: u32) -> Result<(), Error> {
+        self.require_format_with(format, |batch, mode| batch.durability(Some(mode)).commit())
+    }
+
+    fn require_format_with(
+        &self,
+        format: u32,
+        commit: impl FnOnce(fjall::OwnedWriteBatch, PersistMode) -> Result<(), fjall::Error>,
+    ) -> Result<(), Error> {
         self.writable()?;
 
         let Some(persisted) = self.format()? else {
@@ -224,7 +232,7 @@ impl StateStore {
         if format > persisted {
             let mut batch = self.db.batch();
             batch.insert(&self.cursor, FORMAT_KEY, format.to_be_bytes());
-            batch.durability(Some(PersistMode::SyncAll)).commit()?;
+            commit(batch, PersistMode::SyncAll)?;
         }
 
         Ok(())
@@ -708,6 +716,60 @@ mod tests {
         store.require_format(2).unwrap();
         assert_eq!(store.identity().unwrap(), None);
         assert_eq!(store.format().unwrap(), None);
+    }
+
+    #[test]
+    fn store_require_format_commits_with_sync_all_before_drop_and_surfaces_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let marked = dir.path().join("marked");
+        let unmarked = dir.path().join("unmarked");
+
+        let store = StateStore::open(&marked, Preset::Standard).unwrap();
+        store.record_identity("v2-beta.1", 1).unwrap();
+
+        // Inject a commit failure: error propagates and format stays at 1.
+        let err = store
+            .require_format_with(2, |_batch, mode| {
+                assert!(matches!(mode, PersistMode::SyncAll), "got {mode:?}");
+                Err(fjall::Error::Io(std::io::Error::other("sync failed")))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("sync failed"), "{err}");
+        assert_eq!(store.format().unwrap(), Some(1));
+
+        // Capture the persist mode before drop/shutdown.
+        let mut observed_mode = None;
+        store
+            .require_format_with(2, |batch, mode| {
+                observed_mode = Some(mode);
+                batch.durability(Some(mode)).commit()
+            })
+            .unwrap();
+        assert!(
+            matches!(observed_mode, Some(PersistMode::SyncAll)),
+            "expected SyncAll, got {observed_mode:?}"
+        );
+        assert_eq!(store.format().unwrap(), Some(2));
+
+        // No-op when target <= persisted.
+        let mut called = false;
+        store
+            .require_format_with(2, |_, _| {
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!called);
+
+        // No-op on unmarked store.
+        let unmarked_store = StateStore::open(&unmarked, Preset::Standard).unwrap();
+        unmarked_store
+            .require_format_with(2, |_, _| {
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!called);
     }
 
     /// A cursor committed and persisted is there when the store is reopened

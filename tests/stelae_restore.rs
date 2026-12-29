@@ -2025,6 +2025,29 @@ fn bootstrap_into_empty_format_1_stores_raises_recorded_format() {
     }
 
     assert_ok(&restored.bootstrap_from(&format!("file://{}", snapshot.display())));
+
+    // Inspect both stores over raw read-only views before Contents::read or
+    // any other writable open could raise their recorded format.
+    {
+        let state_view =
+            dolos_fjall::StateStore::open_view(&state_path, dolos_fjall::Preset::Standard).unwrap();
+        assert_eq!(state_view.identity().unwrap().as_deref(), Some("v2-beta.1"));
+        assert_eq!(state_view.format().unwrap(), Some(STORE_FORMAT));
+
+        let archive_view = dolos_fjall::archive::ArchiveStore::open_view(
+            dolos_cardano::model::build_log_schema(),
+            &archive_path,
+            None,
+            dolos_fjall::Preset::Standard,
+        )
+        .unwrap();
+        assert_eq!(
+            archive_view.identity().unwrap().as_deref(),
+            Some("v2-beta.1")
+        );
+        assert_eq!(archive_view.format().unwrap(), Some(STORE_FORMAT));
+    }
+
     assert_eq!(Contents::read(&restored), before);
     assert_ok(&restored.run(&["data", "status"]));
 

@@ -514,6 +514,7 @@ pub enum CardanoDelta {
     CommitteeReseat(Box<CommitteeReseat>),
     PoolCalidusUpdate(Box<PoolCalidusUpdate>),
     DirectDeposit(Box<DirectDeposit>),
+    EpochStatsUpdateV2(Box<EpochStatsUpdateV2>),
 }
 
 /// The payload of a retired delta variant, which holds the variant's index so
@@ -570,7 +571,6 @@ delta_from!(StakeDeregistration);
 delta_from!(PoolRegistration);
 delta_from!(PoolDeRegistration);
 delta_from!(MintedBlocksInc);
-delta_from!(EpochStatsUpdate);
 delta_from!(DRepRegistration);
 delta_from!(DRepUnRegistration);
 delta_from!(DRepActivity);
@@ -589,6 +589,7 @@ delta_from!(PoolDepositRefund);
 #[allow(deprecated)]
 mod legacy_delta_from {
     use super::*;
+    delta_from!(EpochStatsUpdate);
     delta_from!(EpochTransition);
     delta_from!(EpochWrapUp);
     delta_from!(EpochWrapUpV2);
@@ -641,6 +642,7 @@ delta_from!(CommitteeDissolve);
 delta_from!(CommitteeReseat);
 delta_from!(PoolCalidusUpdate);
 delta_from!(DirectDeposit);
+delta_from!(EpochStatsUpdateV2);
 
 #[allow(deprecated)]
 impl dolos_core::EntityDelta for CardanoDelta {
@@ -723,6 +725,7 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeReseat(x) => x.key(),
             Self::PoolCalidusUpdate(x) => x.key(),
             Self::DirectDeposit(x) => x.key(),
+            Self::EpochStatsUpdateV2(x) => x.key(),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -808,6 +811,7 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeReseat(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::PoolCalidusUpdate(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::DirectDeposit(x) => Self::downcast_apply(x.as_mut(), entity),
+            Self::EpochStatsUpdateV2(x) => Self::downcast_apply(x.as_mut(), entity),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -893,6 +897,7 @@ impl dolos_core::EntityDelta for CardanoDelta {
             Self::CommitteeReseat(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::PoolCalidusUpdate(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::DirectDeposit(x) => Self::downcast_undo(x.as_ref(), entity),
+            Self::EpochStatsUpdateV2(x) => Self::downcast_undo(x.as_ref(), entity),
             Self::RetiredMintStatsUpdate(x)
             | Self::RetiredMetadataTxUpdate(x)
             | Self::RetiredDRepAnchorUpdate(x)
@@ -915,6 +920,8 @@ mod wal_tests {
             // retired, never reused
             (8, CardanoDelta::RetiredMintStatsUpdate(RetiredDelta)),
             (9, CardanoDelta::RetiredMetadataTxUpdate(RetiredDelta)),
+            #[allow(deprecated)]
+            (10, EpochStatsUpdate::default().into()),
             (45, CardanoDelta::RetiredDRepAnchorUpdate(RetiredDelta)),
             (58, CardanoDelta::RetiredDRepPowerUpdate(RetiredDelta)),
             (
@@ -1037,6 +1044,7 @@ mod wal_tests {
                 79,
                 DirectDeposit::new(StakeCredential::AddrKeyhash([0xbb; 28].into()), 500_000).into(),
             ),
+            (80, EpochStatsUpdateV2::default().into()),
         ];
 
         for (index, delta) in deltas {

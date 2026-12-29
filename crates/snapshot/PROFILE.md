@@ -1,8 +1,8 @@
 # The `io.txpipe.dolos.cardano` profile
 
 **Status: frozen for the diff chain** — profile version 1, payload
-media-type version 1 (`.v1`), every namespace at schema revision 1, all
-unchanged. Decision 0071 froze this profile for Dolos v2; decision 0080
+media-type version 1 (`.v1`), `epochs` at schema revision 2 and every other
+namespace at schema revision 1. Decision 0071 froze this profile for Dolos v2; decision 0080
 reopened it for the diff chain and the blocks profile, edited in place with no
 version bump; this commit of the document freezes it again, and the baseline
 decision names it. Every change from here on follows decision 0026: an
@@ -175,7 +175,7 @@ Namespace names follow one grammar. A name says what a row is, and the suffix sa
 
 `state-pools` carries `PoolState` values. Field 4, `calidus`, is the pool's highest-nonce CIP-151 registration signed by its cold key in a valid transaction, as `[pub_key, nonce, tx_hash, slot]`: the 32-byte public key, or null for a revocation (an all-zero key), the registration's nonce, and the transaction and slot that made it. A registration replaces it only with a higher nonce, so a revocation keeps its nonce. It is absent before any registration.
 
-`epochs` carries `EpochState` values: the tip in `state-epochs`, and in `log-epochs` each closed epoch as EWRAP left it, keyed at the epoch's start. Field 12, `active_stake`, is the epoch's active stake: the distribution frozen when epoch `number - 2` closed, summed when the epoch opened. Fields 9, 10 and 11 (`ewrap_progress`, `estart_progress`, `rupd_progress`), 13 (`estart_tally`) and 14 (`ewrap_finalized`) are the sync cursors, crash-recovery state a boundary pass keeps while it runs. They are null, and field 14 false, in every published row: EWRAP writes the `log-epochs` row with them cleared, and the boundary check refuses a tip that has any set.
+`epochs` carries `EpochState` values: the tip in `state-epochs`, and in `log-epochs` each closed epoch as EWRAP left it, keyed at the epoch's start. Field 12, `active_stake`, is the epoch's active stake: the distribution frozen when epoch `number - 2` closed, summed when the epoch opened. Fields 9, 10 and 11 (`ewrap_progress`, `estart_progress`, `rupd_progress`), 13 (`estart_tally`) and 14 (`ewrap_finalized`) are the sync cursors, crash-recovery state a boundary pass keeps while it runs. They are null, and field 14 false, in every published row: EWRAP writes the `log-epochs` row with them cleared, and the boundary check refuses a tip that has any set. At schema revision 2, `RollingStats` appends field 16, `direct_deposits` (defaulting to `0` when reading revision 1 rows), recording total lovelace deposited directly into reward accounts during the epoch.
 
 `proposals` carries `ProposalState` values, live in `state-proposals` and final in `log-proposals`. Field 3, the action, is one of seven variants, `ParamChange`, `HardFork`, `TreasuryWithdrawal`, `NoConfidence`, `UpdateCommittee`, `NewConstitution` and `Info`, at indexes 0 to 6. Field 9, `proposed_in`, the epoch the proposal was submitted in, is always present. Fields 10 to 12 (`parent`, `purpose`, `anchor`) are null when the action has none, and fields 13 to 15 hold the committee, DRep and pool votes.
 
