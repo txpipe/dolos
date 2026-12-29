@@ -2,7 +2,8 @@ use dolos_core::ChainError;
 
 use crate::{
     ewrap::{AccountId, BoundaryWork, DRepId},
-    AccountState, CardanoDelta, DRepDelegatorDrop, DRepExpiration, DRepState, PoolDelegatorRetire,
+    AccountState, CardanoDelta, DRepDelegatorDrop, DRepExpiration, DRepState,
+    PoolDelegatorRetireV2,
 };
 
 #[derive(Default)]
@@ -31,7 +32,7 @@ impl super::BoundaryVisitor for BoundaryVisitor {
 
         if let Some(pool) = account.delegated_pool_at(current_epoch) {
             if ctx.retiring_pools.contains_key(pool) {
-                self.change(PoolDelegatorRetire::new(id.clone(), current_epoch));
+                self.change(PoolDelegatorRetireV2::new(id.clone(), *pool, current_epoch));
             }
         }
 

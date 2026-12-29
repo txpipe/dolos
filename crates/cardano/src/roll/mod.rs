@@ -886,6 +886,9 @@ pub(crate) fn compute_delta<D: Domain>(
     );
 
     let ledger = crate::load_epoch::<D>(state)?;
+    if ledger.rolling.next().is_some() {
+        return Err(dolos_core::BrokenInvariant::InvalidEpochState.into());
+    }
     let active_params = ledger.pparams.unwrap_live().clone();
 
     // Governance dormancy context for the DRep visitor: the dormant-epoch
@@ -1265,6 +1268,84 @@ mod tests {
             treasury_value: None,
             donation: None,
         }
+    }
+
+    #[test]
+    fn missing_withdrawal_account_is_rejected_before_commits() {
+        use dolos_core::{ArchiveStore as _, DomainError, KeyRange, SyncExt as _, WalStore as _};
+        use dolos_testing::toy_domain::ToyDomain;
+
+        let domain = ToyDomain::new(None, None);
+        let credential = StakeCredential::AddrKeyhash([0xe0; 28].into());
+        let key = crate::AccountKey::from(&credential);
+        assert!(domain
+            .state()
+            .read_entity_typed::<crate::AccountState>(&key)
+            .unwrap()
+            .is_none());
+
+        let snapshot = || {
+            let entities = crate::model::build_schema()
+                .keys()
+                .map(|ns| {
+                    let rows = domain
+                        .state()
+                        .iter_entities(ns, KeyRange::all())
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect::<BTreeMap<_, _>>();
+                    (*ns, rows)
+                })
+                .collect::<BTreeMap<_, _>>();
+            let logs = crate::model::build_log_schema()
+                .keys()
+                .map(|ns| {
+                    let rows = domain
+                        .archive()
+                        .iter_logs(ns, KeyRange::all())
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .collect::<BTreeMap<_, _>>();
+                    (*ns, rows)
+                })
+                .collect::<BTreeMap<_, _>>();
+            (
+                entities,
+                domain.state().read_cursor().unwrap(),
+                domain
+                    .state()
+                    .iter_utxos()
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect::<BTreeMap<_, _>>(),
+                domain
+                    .wal()
+                    .iter_blocks(None, None)
+                    .unwrap()
+                    .collect::<Vec<_>>(),
+                domain.archive().get_tip().unwrap(),
+                logs,
+            )
+        };
+        let before = snapshot();
+        let mut transaction = bare_tx_body(0);
+        transaction.withdrawals = Some(BTreeMap::from([(vec![0xe0; 29].into(), 1)]));
+        let (_, block) = dolos_testing::blocks::make_conway_block_with_txs_at(
+            1,
+            0,
+            None,
+            vec![(transaction, true)],
+            None,
+        );
+
+        let error = domain.roll_forward(block).unwrap_err();
+        assert!(matches!(
+            error,
+            DomainError::ChainError(ChainError::StateError(StateError::InvariantViolation(
+                InvariantViolation::EntityNotFound(ref missing)
+            ))) if missing == &dolos_core::NsKey::of::<crate::AccountState>(&key)
+        ));
+        assert_eq!(snapshot(), before);
     }
 
     /// The ledger's cleanup compares a vote's position with its DRep's

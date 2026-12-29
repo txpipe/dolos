@@ -130,7 +130,7 @@ impl super::BoundaryVisitor for BoundaryVisitor {
         // `ewrap_progress` is left at `Some(total, total)` from the last
         // `EWrapProgress` shard, so with `ewrap_finalized` the
         // EwrapWorkUnit can short-circuit a replay if a crash lands
-        // between EWRAP finalize and ESTART finalize; `EpochTransitionV2`
+        // between EWRAP finalize and ESTART finalize; `EpochTransitionV3`
         // (run at ESTART finalize) is the single writer that clears both.
         let final_stats = define_end_stats(ctx);
 

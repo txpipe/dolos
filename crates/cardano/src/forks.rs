@@ -1,4 +1,4 @@
-use crate::{utils::float_to_rational, PParamValue, PParamsSet};
+use crate::{utils::float_to_rational, PParamValue, PParamsSet, ShallowEpochValue};
 use dolos_core::{ChainError, Genesis};
 use pallas::{
     crypto::hash::Hash,
@@ -283,19 +283,27 @@ pub fn intra_era_hardfork(current: &PParamsSet, target: u16) -> PParamsSet {
 /// The highest protocol major `migrate_pparams_version` can reach.
 pub const LATEST_PROTOCOL: u16 = 12;
 
-/// Check that a protocol transition from `from` to `to` is supported and that
-/// the genesis carries everything it needs, without mutating any state.
-pub fn validate_pparams_transition(
-    from: u16,
-    to: u16,
+/// Migrate the post-rotation live parameter set if `pparams` schedules an era
+/// transition, returning `Ok(None)` when no protocol major bump is scheduled.
+///
+/// The migration takes the exact parameter set `default_transition` installs as
+/// `live` (the scheduled `next` value), so build sites and pre-write checks
+/// consult `migrate_pparams_version` directly rather than a duplicate table.
+pub fn migrate_scheduled_pparams(
+    pparams: &ShallowEpochValue<PParamsSet>,
     genesis: &Genesis,
-) -> Result<(), ChainError> {
-    match (from, to) {
-        (0..=10, _) if to == from + 1 => Ok(()),
-        (11, 12) if genesis.dijkstra.is_some() => Ok(()),
-        (11, 12) => Err(ChainError::MissingDijkstraGenesis { from, to }),
-        _ => Err(ChainError::UnsupportedProtocolTransition { from, to }),
-    }
+) -> Result<Option<PParamsSet>, ChainError> {
+    let (Some(transition), Some(post_rotation)) = (pparams.era_transition(), pparams.next()) else {
+        return Ok(None);
+    };
+
+    migrate_pparams_version(
+        transition.prev_version.into(),
+        transition.new_version.into(),
+        post_rotation,
+        genesis,
+    )
+    .map(Some)
 }
 
 // Source: https://github.com/cardano-foundation/CIPs/blob/master/CIP-0059/feature-table.md

@@ -985,6 +985,11 @@ impl dolos_core::EntityDelta for DirectDeposit {
     }
 }
 
+/// Legacy variant of `PoolDelegatorRetire` — kept verbatim so WAL rows carrying
+/// variant index 28 still decode and replay. New commit paths must construct
+/// `PoolDelegatorRetireV2` instead, which carries the retired pool resolved at
+/// the build site.
+#[deprecated(note = "kept for WAL replay; emit `PoolDelegatorRetireV2` instead")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolDelegatorRetire {
     pub(crate) delegator: AccountKey,
@@ -995,6 +1000,7 @@ pub struct PoolDelegatorRetire {
     pub(crate) prev_retired_pool: Option<PoolHash>,
 }
 
+#[allow(deprecated)]
 impl PoolDelegatorRetire {
     pub fn new(delegator: AccountKey, epoch: Epoch) -> Self {
         Self {
@@ -1006,6 +1012,7 @@ impl PoolDelegatorRetire {
     }
 }
 
+#[allow(deprecated)]
 impl dolos_core::EntityDelta for PoolDelegatorRetire {
     type Entity = AccountState;
 
@@ -1044,6 +1051,62 @@ impl dolos_core::EntityDelta for PoolDelegatorRetire {
             unreachable!("account delegated to pool")
         };
         entity.retired_pool = Some(pool);
+    }
+
+    fn undo(&self, entity: &mut Option<AccountState>) {
+        let entity = entity.as_mut().expect("existing account");
+        entity.pool = self.prev_pool.clone().expect("apply captured pool");
+        entity.retired_pool = self.prev_retired_pool;
+    }
+}
+
+/// V2 of `PoolDelegatorRetire` — carries the retired `pool` resolved by the
+/// boundary visitor (`ewrap::drops::BoundaryVisitor`) so `apply` writes the
+/// decided result without re-reading `entity.pool.live()`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolDelegatorRetireV2 {
+    pub(crate) delegator: AccountKey,
+    pub(crate) pool: PoolHash,
+    pub(crate) epoch: Epoch,
+
+    // undo
+    pub(crate) prev_pool: Option<EpochValue<PoolDelegation>>,
+    pub(crate) prev_retired_pool: Option<PoolHash>,
+}
+
+impl PoolDelegatorRetireV2 {
+    pub fn new(delegator: AccountKey, pool: PoolHash, epoch: Epoch) -> Self {
+        Self {
+            delegator,
+            pool,
+            epoch,
+            prev_pool: None,
+            prev_retired_pool: None,
+        }
+    }
+}
+
+impl dolos_core::EntityDelta for PoolDelegatorRetireV2 {
+    type Entity = AccountState;
+
+    fn key(&self) -> NsKey {
+        NsKey::of::<AccountState>(&self.delegator)
+    }
+
+    fn apply(&mut self, entity: &mut Option<AccountState>) {
+        let entity = entity.as_mut().expect("account should exist");
+
+        debug!(delegator=%self.delegator, pool=%self.pool, "retiring pool delegator");
+
+        // save undo info
+        self.prev_pool = Some(entity.pool.clone());
+        self.prev_retired_pool = entity.retired_pool;
+
+        // apply changes
+        entity
+            .pool
+            .schedule(self.epoch, Some(PoolDelegation::NotDelegated));
+        entity.retired_pool = Some(self.pool);
     }
 
     fn undo(&self, entity: &mut Option<AccountState>) {
@@ -1369,8 +1432,17 @@ pub(super) mod prop_tests {
                 },
             )),
             replay_case((any_account_state().prop_map(Some), any_withdrawal_inc())),
+            #[allow(deprecated)]
             replay_case(
                 (any_account_with_active_pool(), any_pool_delegator_retire()).prop_map(
+                    |(entity, mut delta)| {
+                        delta.epoch = entity.pool.epoch().expect("generated at epoch position");
+                        (Some(entity), delta)
+                    },
+                ),
+            ),
+            replay_case(
+                (any_account_state(), any_pool_delegator_retire_v2()).prop_map(
                     |(entity, mut delta)| {
                         delta.epoch = entity.pool.epoch().expect("generated at epoch position");
                         (Some(entity), delta)
@@ -1507,11 +1579,22 @@ pub(super) mod prop_tests {
     }
 
     prop_compose! {
+        #[allow(deprecated)]
         fn any_pool_delegator_retire()(
             pool in root::any_hash_28(),
             epoch in root::any_epoch(),
         ) -> PoolDelegatorRetire {
             PoolDelegatorRetire::new(AccountKey(StakeCredential::AddrKeyhash(pool)), epoch)
+        }
+    }
+
+    prop_compose! {
+        fn any_pool_delegator_retire_v2()(
+            cred in root::any_hash_28(),
+            pool in root::any_pool_hash(),
+            epoch in root::any_epoch(),
+        ) -> PoolDelegatorRetireV2 {
+            PoolDelegatorRetireV2::new(AccountKey(StakeCredential::AddrKeyhash(cred)), pool, epoch)
         }
     }
 
@@ -1640,9 +1723,19 @@ pub(super) mod prop_tests {
         }
 
         #[test]
+        #[allow(deprecated)]
         fn pool_delegator_retire_roundtrip(
             entity in any_account_with_active_pool(),
             mut delta in any_pool_delegator_retire(),
+        ) {
+            delta.epoch = entity.pool.epoch().expect("generated at epoch position");
+            assert_delta_roundtrip(Some(entity), delta);
+        }
+
+        #[test]
+        fn pool_delegator_retire_v2_roundtrip(
+            entity in any_account_state(),
+            mut delta in any_pool_delegator_retire_v2(),
         ) {
             delta.epoch = entity.pool.epoch().expect("generated at epoch position");
             assert_delta_roundtrip(Some(entity), delta);
@@ -1877,5 +1970,29 @@ mod key_tests {
     #[should_panic(expected = "must divide")]
     fn shard_ranges_refuse_a_non_divisor() {
         AccountKey::shard_ranges(0, 3);
+    }
+
+    #[test]
+    fn pool_delegator_retire_v2_writes_carried_pool_without_reading_live_delegation() {
+        use dolos_core::EntityDelta as _;
+
+        let cred = StakeCredential::AddrKeyhash([0xaa; 28].into());
+        let key = AccountKey(cred.clone());
+        let pool: PoolHash = [0xbb; 28].into();
+
+        let mut account = AccountState::new(5, cred);
+        account.pool = EpochValue::with_live(5, PoolDelegation::NotDelegated);
+        let before = account.clone();
+
+        let mut entity = Some(account);
+        let mut delta = PoolDelegatorRetireV2::new(key, pool, 5);
+        delta.apply(&mut entity);
+
+        let after = entity.as_ref().unwrap();
+        assert_eq!(after.retired_pool, Some(pool));
+        assert_eq!(after.pool.next(), Some(&PoolDelegation::NotDelegated));
+
+        delta.undo(&mut entity);
+        assert_eq!(entity, Some(before));
     }
 }

@@ -663,7 +663,9 @@ impl dolos_core::ChainLogic for CardanoLogic {
         let has_transition = deltas.iter().any(|delta| {
             matches!(
                 delta,
-                CardanoDelta::EpochTransition(_) | CardanoDelta::EpochTransitionV2(_)
+                CardanoDelta::EpochTransition(_)
+                    | CardanoDelta::EpochTransitionV2(_)
+                    | CardanoDelta::EpochTransitionV3(_)
             )
         });
         let epoch = if needs_mint_epoch || !has_transition {
@@ -683,6 +685,16 @@ impl dolos_core::ChainLogic for CardanoLogic {
                         block.slot(), initialized.number
                     )));
                 }
+                if initialized.rolling.next().is_some()
+                    && deltas.iter().any(|delta| {
+                        matches!(
+                            delta,
+                            CardanoDelta::EpochStatsUpdate(_) | CardanoDelta::EpochStatsUpdateV2(_)
+                        )
+                    })
+                {
+                    return Err(dolos_core::BrokenInvariant::InvalidEpochState.into());
+                }
             }
             Some(epoch)
         } else {
@@ -694,12 +706,26 @@ impl dolos_core::ChainLogic for CardanoLogic {
             match delta {
                 CardanoDelta::MintedBlocksInc(delta) => {
                     delta.epoch = epoch.expect("a minting delta has a block epoch");
+                    if !has_transition {
+                        if let Some(pool) =
+                            state.read_entity_typed::<PoolState>(&PoolKey(delta.operator))?
+                        {
+                            if !pool.snapshot.is_at_epoch(delta.epoch) {
+                                return Err(ChainError::PoolSnapshotLagging {
+                                    pool: hex::encode(delta.operator),
+                                    pool_epoch: pool.snapshot.epoch(),
+                                    current_epoch: delta.epoch,
+                                });
+                            }
+                        }
+                    }
                 }
                 CardanoDelta::EpochTransition(delta) => {
                     if let Some(transition) = &delta.era_transition {
-                        forks::validate_pparams_transition(
+                        forks::migrate_pparams_version(
                             transition.prev_version.into(),
                             transition.new_version.into(),
+                            &PParamsSet::default(),
                             &genesis,
                         )?;
                     }
@@ -707,9 +733,10 @@ impl dolos_core::ChainLogic for CardanoLogic {
                 }
                 CardanoDelta::EpochTransitionV2(delta) => {
                     if let Some(transition) = &delta.era_transition {
-                        forks::validate_pparams_transition(
+                        forks::migrate_pparams_version(
                             transition.prev_version.into(),
                             transition.new_version.into(),
+                            &PParamsSet::default(),
                             &genesis,
                         )?;
                     }
@@ -1096,6 +1123,284 @@ mod replay_tests {
             };
             assert!(Arc::ptr_eq(restored.as_ref().unwrap(), &genesis));
             assert_eq!(bincode::serialize(&deltas).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn prepare_replay_replays_epoch_transition_v3_without_genesis() {
+        use dolos_core::{Entity as _, EntityDelta as _};
+
+        // Build a protocol 11 -> 12 (Dijkstra) transition using Preview's
+        // genesis, then replay the WAL row when no Dijkstra genesis is present.
+        let preview_genesis = crate::include::preview::load();
+        let initial = forks::from_byron_genesis(&preview_genesis.byron);
+        let pv11 = forks::force_pparams_version(&initial, &preview_genesis, 0, 11).unwrap();
+        let scheduled = pv11.clone().with(PParamValue::ProtocolVersion((12, 0)));
+
+        let mut pparams = ShallowEpochValue::with_live(0, pv11);
+        pparams.schedule(0, Some(scheduled));
+
+        let before = EpochState {
+            number: 0,
+            initial_pots: pots::Pots::default(),
+            rolling: ShallowEpochValue::with_live(0, RollingStats::default()),
+            pparams,
+            ..Default::default()
+        };
+
+        let migrated = forks::migrate_scheduled_pparams(&before.pparams, &preview_genesis).unwrap();
+        assert_eq!(migrated.as_ref().unwrap().protocol_major(), Some(12));
+        assert!(migrated.as_ref().unwrap().cost_models_plutus_v4().is_some());
+
+        let mut first_entity = Some(before.clone());
+        let mut first_delta =
+            EpochTransitionV3::new(1, before.initial_pots.clone(), migrated, Some(55));
+        first_delta.apply(&mut first_entity);
+
+        let encoded = bincode::serialize(&vec![CardanoDelta::from(first_delta)]).unwrap();
+        let mut replayed_deltas: Vec<CardanoDelta> = bincode::deserialize(&encoded).unwrap();
+
+        // Replay with an empty state store and a genesis carrying no Dijkstra
+        // config: `EpochTransitionV3` must need neither.
+        let mut no_dijkstra = crate::include::devnet::load();
+        no_dijkstra.dijkstra = None;
+        let empty_state = MemoryStateStore::new();
+
+        CardanoLogic::prepare_replay(
+            &empty_state,
+            Arc::new(no_dijkstra),
+            &vec![],
+            &mut replayed_deltas,
+        )
+        .unwrap();
+        assert_eq!(bincode::serialize(&replayed_deltas).unwrap(), encoded);
+
+        let mut replayed_entity: Option<CardanoEntity> = Some(before.clone().into());
+        replayed_deltas[0].apply(&mut replayed_entity);
+
+        let Some(CardanoEntity::EpochState(replayed_epoch)) = replayed_entity.as_ref() else {
+            panic!("expected EpochState");
+        };
+        assert_eq!(
+            EpochState::encode_entity(replayed_epoch).1,
+            EpochState::encode_entity(first_entity.as_ref().unwrap()).1
+        );
+        assert_eq!(
+            replayed_epoch.pparams.unwrap_live().protocol_major(),
+            Some(12)
+        );
+        assert!(replayed_epoch
+            .pparams
+            .unwrap_live()
+            .cost_models_plutus_v4()
+            .is_some());
+
+        replayed_deltas[0].undo(&mut replayed_entity);
+        let Some(CardanoEntity::EpochState(undone_epoch)) = replayed_entity.as_ref() else {
+            panic!("expected EpochState");
+        };
+        assert_eq!(
+            EpochState::encode_entity(undone_epoch).1,
+            EpochState::encode_entity(&before).1
+        );
+    }
+
+    #[test]
+    fn prepare_replay_restores_minting_context_with_epoch_transition_v3() {
+        let domain = ToyDomain::new(None, None);
+        let initialized = domain
+            .state()
+            .read_entity_typed::<EpochState>(&())
+            .unwrap()
+            .unwrap();
+        let epoch = initialized.number + 1;
+        let summary = eras::load_chain_summary_from_state(domain.state()).unwrap();
+        let (_, block) = make_conway_block(summary.epoch_start(epoch));
+
+        let deltas = vec![
+            CardanoDelta::from(EpochTransitionV3::new(
+                epoch,
+                pots::Pots::default(),
+                None,
+                None,
+            )),
+            CardanoDelta::from(MintedBlocksInc {
+                operator: [1; 28].into(),
+                count: 1,
+                epoch,
+            }),
+        ];
+        let encoded = bincode::serialize(&deltas).unwrap();
+        let mut deltas: Vec<CardanoDelta> = bincode::deserialize(&encoded).unwrap();
+
+        CardanoLogic::prepare_replay(domain.state(), domain.genesis(), &block, &mut deltas)
+            .unwrap();
+
+        let CardanoDelta::MintedBlocksInc(delta) = &deltas[1] else {
+            panic!("the delta is not a minting delta");
+        };
+        assert_eq!(delta.epoch, epoch);
+        assert_eq!(bincode::serialize(&deltas).unwrap(), encoded);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn prepare_replay_rejects_legacy_transitions_via_migration_table() {
+        let mut no_dijkstra = crate::include::preview::load();
+        no_dijkstra.dijkstra = None;
+        let genesis = Arc::new(no_dijkstra);
+        let state = MemoryStateStore::new();
+
+        for (from, to, expect_missing_dijkstra) in [(11u16, 12u16, true), (12u16, 13u16, false)] {
+            let transition = Some(EraTransition {
+                prev_version: EraKey::from(from),
+                new_version: EraKey::from(to),
+            });
+            let legacy_cases = [
+                CardanoDelta::from(EpochTransition::new(
+                    1,
+                    pots::Pots::default(),
+                    transition.clone(),
+                    None,
+                )),
+                CardanoDelta::from(EpochTransitionV2::new(
+                    1,
+                    pots::Pots::default(),
+                    transition,
+                    None,
+                    None,
+                )),
+            ];
+            for delta in legacy_cases {
+                let mut deltas = vec![delta];
+                let err =
+                    CardanoLogic::prepare_replay(&state, genesis.clone(), &vec![], &mut deltas)
+                        .unwrap_err();
+                if expect_missing_dijkstra {
+                    assert!(matches!(
+                        err,
+                        ChainError::MissingDijkstraGenesis { from: 11, to: 12 }
+                    ));
+                } else {
+                    assert!(matches!(
+                        err,
+                        ChainError::UnsupportedProtocolTransition { from: 12, to: 13 }
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_replay_rejects_lagging_pool_and_mid_boundary_epoch_state() {
+        let domain = ToyDomain::new(None, None);
+        let summary = eras::load_chain_summary_from_state(domain.state()).unwrap();
+        let (_, block) = make_conway_block(summary.epoch_start(2) + 1);
+
+        // Seed EpochState at epoch 2 with a PoolState lagging at epoch 1.
+        let operator: PoolHash = [0x42; 28].into();
+        let writer = domain.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(
+                &(),
+                &EpochState {
+                    number: 2,
+                    rolling: ShallowEpochValue::with_live(2, RollingStats::default()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        writer
+            .write_entity_typed(
+                &PoolKey(operator),
+                &PoolState {
+                    operator,
+                    snapshot: EpochValue::with_live(
+                        1,
+                        PoolSnapshot {
+                            is_retired: false,
+                            is_new: false,
+                            blocks_minted: 0,
+                            params: PoolParams {
+                                vrf_keyhash: [0u8; 32].into(),
+                                pledge: 0,
+                                cost: 0,
+                                margin: pallas::ledger::primitives::conway::RationalNumber {
+                                    numerator: 0,
+                                    denominator: 1,
+                                },
+                                reward_account: vec![],
+                                pool_owners: vec![],
+                                relays: vec![],
+                                pool_metadata: None,
+                            },
+                            stake: None,
+                            delegators: None,
+                            live_pledge: None,
+                        },
+                    ),
+                    retiring_epoch: None,
+                    deposit: 0,
+                    calidus: None,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        let mut deltas = vec![CardanoDelta::from(MintedBlocksInc {
+            operator,
+            count: 1,
+            epoch: 0,
+        })];
+        let err =
+            CardanoLogic::prepare_replay(domain.state(), domain.genesis(), &block, &mut deltas)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            ChainError::PoolSnapshotLagging {
+                pool_epoch: Some(1),
+                current_epoch: 2,
+                ..
+            }
+        ));
+
+        // Now schedule `rolling.next` on EpochState (mid-boundary) and replay
+        // `EpochStatsUpdateV2` and legacy `EpochStatsUpdate`.
+        let mut rolling = ShallowEpochValue::with_live(2, RollingStats::default());
+        rolling.schedule(2, Some(RollingStats::default()));
+        let writer = domain.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(
+                &(),
+                &EpochState {
+                    number: 2,
+                    rolling,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+
+        #[allow(deprecated)]
+        let stats_cases = [
+            CardanoDelta::from(EpochStatsUpdateV2 {
+                epoch: 2,
+                ..Default::default()
+            }),
+            CardanoDelta::from(EpochStatsUpdate {
+                epoch: 2,
+                ..Default::default()
+            }),
+        ];
+        for stats in stats_cases {
+            let mut deltas = vec![stats];
+            let err =
+                CardanoLogic::prepare_replay(domain.state(), domain.genesis(), &block, &mut deltas)
+                    .unwrap_err();
+            assert!(matches!(
+                err,
+                ChainError::BrokenInvariant(dolos_core::BrokenInvariant::InvalidEpochState)
+            ));
         }
     }
 }
