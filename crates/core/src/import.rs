@@ -61,7 +61,15 @@ impl<D: Domain> ImportExt for D {
                 drain_pending_work::<D>(&mut *chain, self, observe)?;
             }
 
-            last = chain.receive_block(block)?;
+            match chain.receive_block(block) {
+                Ok(slot) => last = slot,
+                Err(error) => {
+                    // Commit buffered predecessors before surfacing the error so
+                    // the store ends cleanly at the block before the failing one.
+                    drain_pending_work::<D>(&mut *chain, self, observe)?;
+                    return Err(error.into());
+                }
+            }
         }
 
         // One last drain to ensure we're up to date
