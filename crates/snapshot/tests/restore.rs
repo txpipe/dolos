@@ -3095,3 +3095,156 @@ fn restoring_new_parameter_values_round_trips_without_raising_format() {
             == Some(1_048_576)));
     }
 }
+
+fn dijkstra_utxo_roundtrip<B: ToyStores>() {
+    use dolos_cardano::indexes::utxo_dimensions;
+    use dolos_core::{EraCbor, UtxoPosition};
+    use pallas::codec::utils::{Bytes, CborWrap};
+    use pallas::ledger::addresses::{
+        Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart,
+    };
+    use pallas::ledger::primitives::{dijkstra, PlutusScript};
+    use pallas::ledger::traverse::{ComputeHash, Era, MultiEraOutput};
+
+    let payment_hash = [0x11; 28];
+    let stake_hash = [0x22; 28];
+    let shelley_addr = ShelleyAddress::new(
+        Network::Testnet,
+        ShelleyPaymentPart::Key(payment_hash.into()),
+        ShelleyDelegationPart::Key(stake_hash.into()),
+    );
+    let stake_addr = dolos_cardano::pallas_extras::shelley_address_to_stake_address(&shelley_addr)
+        .expect("base address carries a stake credential");
+    let v4_script = PlutusScript::<4>(Bytes::from(vec![0xd8, 0x79, 0x80]));
+    let script_hash = v4_script.compute_hash();
+
+    let output_cbor = minicbor::to_vec(dijkstra::PostAlonzoTransactionOutput {
+        address: shelley_addr.to_vec().into(),
+        value: dijkstra::Value::Coin(2_000_000),
+        datum_option: None,
+        script_ref: Some(CborWrap(dijkstra::ScriptRef::PlutusV4Script(v4_script))),
+    })
+    .unwrap();
+    // Confirm the fixture requires Dijkstra decoding (Conway refuses Plutus V4).
+    assert!(MultiEraOutput::decode(Era::Conway, &output_cbor).is_err());
+    assert_eq!(
+        MultiEraOutput::decode(Era::Dijkstra, &output_cbor)
+            .unwrap()
+            .era(),
+        Era::Dijkstra
+    );
+
+    let era = u16::from(Era::Dijkstra);
+    assert_eq!(era, 8);
+
+    let positioned_ref = TxoRef([0xd8; 32].into(), 0);
+    let positioned_val = UtxoValue::new(
+        EraCbor(era, output_cbor.clone()),
+        Some(UtxoPosition::new(42, 1)),
+    );
+    let unpositioned_ref = TxoRef([0xd9; 32].into(), 2);
+    let unpositioned_val = UtxoValue::new(EraCbor(era, output_cbor), None);
+
+    let domain: ToyDomain<B> = harness();
+    let delta = UtxoSetDelta {
+        produced_utxo: [
+            (
+                positioned_ref.clone(),
+                std::sync::Arc::new(positioned_val.clone()),
+            ),
+            (
+                unpositioned_ref.clone(),
+                std::sync::Arc::new(unpositioned_val.clone()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let writer = domain.state().start_writer().unwrap();
+    writer.apply_utxoset(&delta).unwrap();
+    writer
+        .apply_utxo_tags(&utxo_index_delta_from_utxo_delta(&delta))
+        .unwrap();
+    writer.commit().unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    export_to(temp.path(), &domain);
+
+    let blank = Blank::<B>::open();
+    restore_into(temp.path(), magic_of(&domain), &blank, shredded()).unwrap();
+
+    assert_stores_match(&blank, &domain);
+
+    let restored_utxos = utxos_of(blank.state());
+    for (txo, expected) in [
+        (&positioned_ref, &positioned_val),
+        (&unpositioned_ref, &unpositioned_val),
+    ] {
+        let actual = restored_utxos.get(txo).expect("restored Dijkstra UTxO");
+        assert_eq!(actual, expected);
+        assert_eq!(actual.era(), 8);
+        let decoded = MultiEraOutput::try_from(actual).unwrap();
+        assert_eq!(decoded.era(), Era::Dijkstra);
+    }
+
+    for (dimension, key) in [
+        (utxo_dimensions::ADDRESS, shelley_addr.to_vec()),
+        (utxo_dimensions::PAYMENT, shelley_addr.payment().to_vec()),
+        (utxo_dimensions::STAKE, stake_addr.to_vec()),
+        (utxo_dimensions::SCRIPT_REF, script_hash.to_vec()),
+    ] {
+        let tagged = blank.state().utxos_by_tag(dimension, &key).unwrap();
+        assert!(
+            tagged.contains(&positioned_ref),
+            "missing positioned Dijkstra UTxO under {dimension}"
+        );
+        assert!(
+            tagged.contains(&unpositioned_ref),
+            "missing unpositioned Dijkstra UTxO under {dimension}"
+        );
+    }
+}
+
+#[test]
+fn dijkstra_utxos_roundtrip_on_memory() {
+    dijkstra_utxo_roundtrip::<MemoryStores>();
+}
+
+#[test]
+fn dijkstra_utxos_roundtrip_on_fjall() {
+    dijkstra_utxo_roundtrip::<FjallStores>();
+}
+
+#[test]
+fn era_9_utxo_is_refused_on_restore() {
+    use dolos_core::EraCbor;
+
+    let domain: ToyDomain<MemoryStores> = harness();
+    let delta = UtxoSetDelta {
+        produced_utxo: [(
+            TxoRef([0xe9; 32].into(), 0),
+            std::sync::Arc::new(UtxoValue::new(EraCbor(9, vec![0xa0]), None)),
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let writer = domain.state().start_writer().unwrap();
+    writer.apply_utxoset(&delta).unwrap();
+    writer.commit().unwrap();
+
+    let temp = tempfile::tempdir().unwrap();
+    export_to(temp.path(), &domain);
+
+    let blank = Blank::<MemoryStores>::open();
+    let err = restore_into(temp.path(), magic_of(&domain), &blank, shredded()).unwrap_err();
+    assert!(
+        matches!(err, Error::MalformedRecord { .. })
+            && err
+                .to_string()
+                .contains("era 9 is outside 1 (Byron) to 8 (Dijkstra)"),
+        "{err:?}"
+    );
+    assert!(blank.state().read_cursor().unwrap().is_none());
+}

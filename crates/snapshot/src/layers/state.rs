@@ -157,9 +157,9 @@ pub fn as_utxo(record: &StateRecord) -> Result<(TxoRef, UtxoValue), Error> {
 }
 
 /// The eras a `utxos` value may carry: Pallas's encoding of
-/// `MultiEraOutput::era()`, Byron 1 to Conway 7. A store reads the number back
-/// as a Pallas era and has no answer for any other.
-const UTXO_ERAS: std::ops::RangeInclusive<Era> = 1..=7;
+/// `MultiEraOutput::era()`, Byron 1 to Dijkstra 8. A store reads the number
+/// back as a Pallas era and has no answer for any other.
+const UTXO_ERAS: std::ops::RangeInclusive<Era> = 1..=8;
 
 /// The `utxos` value: `[era: uint, body: bytes, slot: uint, tx_index: uint]`,
 /// the creation position last. A UTxO no block produced has no position and
@@ -206,7 +206,7 @@ pub fn decode_utxo_value(bytes: &[u8]) -> Result<UtxoValue, Error> {
         .ok_or_else(|| {
             Error::malformed(
                 STATE,
-                format!("era {era} is outside 1 (Byron) to 7 (Conway)"),
+                format!("era {era} is outside 1 (Byron) to 8 (Dijkstra)"),
             )
         })?;
     let body = blob(STATE, "body", &mut decoder)?.to_vec();
@@ -562,12 +562,13 @@ mod tests {
         }
     }
 
-    /// The era is one of Pallas's seven, and a CBOR uint on the wire, so the
-    /// decoder refuses every other number, including the ones past a `u16`.
-    /// The wire bytes are built directly, which is how an unknown era arrives.
+    /// The era is a known Pallas era (`UTXO_ERAS`), and a CBOR uint on the
+    /// wire, so the decoder refuses every other number, including the ones
+    /// past a `u16`. The wire bytes are built directly, which is how an
+    /// unknown era arrives.
     #[test]
     fn an_out_of_range_era_is_refused() {
-        for era in [0, 8, u64::from(u16::MAX), u64::from(u16::MAX) + 1, u64::MAX] {
+        for era in [0, 9, u64::from(u16::MAX), u64::from(u16::MAX) + 1, u64::MAX] {
             let wire = frame::encode(|e| {
                 e.array(2)?.u64(era)?.bytes(&[])?;
                 Ok(())
@@ -576,9 +577,28 @@ mod tests {
 
             let err = decode_utxo_value(wire.as_bytes()).unwrap_err();
             assert!(
-                matches!(err, Error::MalformedRecord { .. }),
+                matches!(err, Error::MalformedRecord { .. })
+                    && err
+                        .to_string()
+                        .contains("outside 1 (Byron) to 8 (Dijkstra)"),
                 "{era}: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn utxo_eras_matches_byron_through_dijkstra() {
+        use dolos_cardano::pallas::ledger::traverse::Era as PallasEra;
+
+        let byron = u16::from(PallasEra::Byron);
+        let dijkstra = u16::from(PallasEra::Dijkstra);
+        assert_eq!(*UTXO_ERAS.start(), byron);
+        assert_eq!(*UTXO_ERAS.end(), dijkstra);
+
+        for position in [None, Some(UtxoPosition::new(962, 1))] {
+            let value = UtxoValue::new(EraCbor(dijkstra, vec![0xa0]), position);
+            let encoded = encode_utxo_value(&value).unwrap();
+            assert_eq!(decode_utxo_value(encoded.as_bytes()).unwrap(), value);
         }
     }
 
