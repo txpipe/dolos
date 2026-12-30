@@ -482,6 +482,79 @@ fn check_exits_3_on_a_cursor_mismatch() {
     );
 }
 
+#[test]
+fn certified_block_findings_reach_the_cli_report_and_exit_3() {
+    use dolos_cardano::model::{EraBoundary, EraKey, EraState};
+    use dolos_testing::blocks::make_dijkstra_block_with_raw_txs;
+
+    let node = Node::new();
+    let (previous, previous_body) = make_conway_block_with_prev(999, None, 0);
+    let (affected, body) = make_dijkstra_block_with_raw_txs(1_000, 1, previous.hash(), &[], true);
+    {
+        let stores = node::open_data_stores(&node.config);
+        let state = stores.state.start_writer().unwrap();
+        state
+            .write_entity_typed(
+                &EraKey::from(12u16),
+                &EraState {
+                    start: EraBoundary {
+                        epoch: 0,
+                        slot: 1_000,
+                        timestamp: 0,
+                    },
+                    end: None,
+                    epoch_length: 100,
+                    slot_length: 1,
+                    protocol: 12,
+                },
+            )
+            .unwrap();
+        state.commit().unwrap();
+        let archive = stores.archive.start_writer().unwrap();
+        archive.apply(&previous, &previous_body).unwrap();
+        archive.apply(&affected, &body).unwrap();
+        archive.commit().unwrap();
+    }
+
+    let rollback = format!(
+        "rollback target is previous block at slot 999 ({})",
+        previous.hash().unwrap(),
+    );
+    let text = dolos(&node, &["data", "check", "--check", "certified-blocks"]);
+    assert_eq!(text.status.code(), Some(3), "{}", stderr(&text));
+    let said = stdout(&text);
+    assert!(said.contains("[certified-blocks]"), "{said}");
+    assert!(said.contains("at slot 1000"), "{said}");
+    assert!(
+        said.contains(&affected.hash().unwrap().to_string()),
+        "{said}"
+    );
+    assert!(said.contains(&rollback), "{said}");
+
+    let json = dolos(
+        &node,
+        &[
+            "data",
+            "check",
+            "--check",
+            "certified-blocks",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(json.status.code(), Some(3), "{}", stderr(&json));
+    let report: serde_json::Value = serde_json::from_str(stdout(&json).trim()).unwrap();
+    assert_eq!(report["checks"][0]["check"], "certified-blocks");
+    let issues = report["checks"][0]["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{report}");
+    let detail = issues[0].as_str().unwrap();
+    assert!(
+        detail.contains(&affected.hash().unwrap().to_string()),
+        "{detail}"
+    );
+    assert!(detail.contains(&rollback), "{detail}");
+}
+
 /// A WAL this release can't read is checked as an empty one, with one
 /// warning on stderr saying so, and left as it was.
 #[test]

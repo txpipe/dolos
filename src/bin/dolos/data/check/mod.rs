@@ -27,11 +27,12 @@ use crate::output::{FormatArgs, Unhealthy};
 
 mod accounts;
 mod archive;
+mod certified;
 mod cursors;
 mod epoch_log;
 mod totals;
 
-/// The five checks, cheapest first.
+/// The checks, cheapest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CheckKind {
@@ -39,6 +40,8 @@ pub enum CheckKind {
     Cursors,
     /// the archive's blocks form a chain
     ArchiveContinuity,
+    /// Leios-certified blocks carry their transactions
+    CertifiedBlocks,
     /// account epoch positions agree with the live epoch
     AccountEpochs,
     /// the archive's epoch log is contiguous and complete
@@ -48,9 +51,10 @@ pub enum CheckKind {
 }
 
 impl CheckKind {
-    const ALL: [CheckKind; 5] = [
+    const ALL: [CheckKind; 6] = [
         CheckKind::Cursors,
         CheckKind::ArchiveContinuity,
+        CheckKind::CertifiedBlocks,
         CheckKind::AccountEpochs,
         CheckKind::EpochLog,
         CheckKind::Totals,
@@ -60,6 +64,7 @@ impl CheckKind {
         match self {
             CheckKind::Cursors => "cursors",
             CheckKind::ArchiveContinuity => "archive-continuity",
+            CheckKind::CertifiedBlocks => "certified-blocks",
             CheckKind::AccountEpochs => "account-epochs",
             CheckKind::EpochLog => "epoch-log",
             CheckKind::Totals => "totals",
@@ -248,6 +253,7 @@ pub fn run(
         let found = match check {
             CheckKind::Cursors => cursors::run(&stores).map(CheckResult::from),
             CheckKind::ArchiveContinuity => archive::run(&stores, &progress).map(CheckResult::from),
+            CheckKind::CertifiedBlocks => certified::run(&stores, &progress).map(CheckResult::from),
             CheckKind::AccountEpochs => accounts::run(&stores, &progress).map(CheckResult::from),
             CheckKind::EpochLog => epoch_log::run(&stores).map(CheckResult::from),
             CheckKind::Totals => totals::run(&stores, &genesis, &progress),
@@ -337,6 +343,8 @@ mod tests {
             domain.archive().get_range(None, None).unwrap(),
             |_| {},
         ));
+
+        issues.extend(certified::check_stores(domain.state(), domain.archive(), |_| {}).unwrap());
 
         issues.extend(accounts::check_shard_cursors(&epoch));
 

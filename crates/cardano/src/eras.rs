@@ -262,13 +262,26 @@ impl ChainSummary {
     /// A hard fork can jump over a version, so this is a threshold rather
     /// than an equality check.
     fn first_epoch_with_protocol(&self, protocol: u16) -> Option<u64> {
+        self.first_era_with_protocol(protocol)
+            .map(|era| era.start.epoch)
+    }
+
+    /// Start slot of the first era whose protocol is at least `protocol`.
+    /// A hard fork can jump over a version, so this is a threshold rather
+    /// than an equality check.
+    pub fn first_slot_with_protocol(&self, protocol: u16) -> Option<BlockSlot> {
+        self.first_era_with_protocol(protocol)
+            .map(|era| era.start.slot)
+    }
+
+    fn first_era_with_protocol(&self, protocol: u16) -> Option<&EraState> {
         for (era_protocol, era) in self.iter_past_with_protocol() {
             if *era_protocol >= protocol {
-                return Some(era.start.epoch);
+                return Some(era);
             }
         }
         match self.protocols.last() {
-            Some(last) if *last >= protocol => Some(self.edge().start.epoch),
+            Some(last) if *last >= protocol => Some(self.edge()),
             _ => None,
         }
     }
@@ -642,5 +655,32 @@ mod tests {
         recent.append_era(6, era(6, 0));
         recent.append_era(9, era(9, 100));
         assert_eq!(recent.first_mary_epoch(), Some(0));
+    }
+
+    #[test]
+    fn first_slot_with_protocol_finds_era_entry_slot() {
+        // empty summary
+        assert_eq!(ChainSummary::default().first_slot_with_protocol(12), None);
+
+        // eras below threshold
+        let mut summary = ChainSummary::default();
+        summary.append_era(2, era(2, 0));
+        summary.append_era(9, era(9, 300));
+        summary.append_era(11, era(11, 400));
+        assert_eq!(summary.first_slot_with_protocol(12), None);
+
+        // matching era at the edge
+        summary.append_era(12, era(12, 500));
+        assert_eq!(summary.first_slot_with_protocol(12), Some(500 * 100));
+
+        // matching era in the past with a later era
+        summary.append_era(13, era(13, 600));
+        assert_eq!(summary.first_slot_with_protocol(12), Some(500 * 100));
+
+        // hard fork that jumps over protocol 12
+        let mut jumped = ChainSummary::default();
+        jumped.append_era(11, era(11, 400));
+        jumped.append_era(13, era(13, 480));
+        assert_eq!(jumped.first_slot_with_protocol(12), Some(480 * 100));
     }
 }

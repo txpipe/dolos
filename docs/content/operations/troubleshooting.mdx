@@ -173,3 +173,25 @@ the <name> port <address> does not accept: <error>
 ```
 
 With `--check-ports`, a listener the configuration enables refused a connection or did not accept it within 2 seconds, or its address does not resolve. Check the node's logs for the listener failing to bind, and that the address in the configuration is the one it listens on.
+
+## `dolos data check` — certified blocks without transactions
+
+```
+[certified-blocks] certified block <hash> at slot <slot> carries a Leios certificate with no transactions; rollback target is previous block at slot <prev_slot> (<prev_hash>)
+```
+
+**Meaning.** In Dijkstra (protocol 12 and later), an endorser block is never empty, so a stored block that carries a Leios certificate and zero transactions lost its transactions. This happens when a build without endorser-block fetching commits a certifying block empty, or when a store is restored from a snapshot exported from such a store. Left in place, syncing later stops with `InputNotFound` when a block spends an output the endorser block created.
+
+**What to do.** Upgrade to a build that fetches endorser blocks. If the WAL still holds the previous block of the first finding, roll back to that point and resume:
+
+```sh
+dolos data rollback --slot S --hash H --yes
+```
+
+If the WAL no longer holds that block, reset the data directory and bootstrap from a snapshot taken by a build that fetches endorser blocks (or sync from genesis):
+
+```sh
+dolos data reset --yes
+```
+
+**What does not help.** `dolos data rebuild` does not help because the local archive already holds the empty block. A snapshot exported from an affected store carries the same empty blocks and is affected too.

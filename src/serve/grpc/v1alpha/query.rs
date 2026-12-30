@@ -1350,7 +1350,8 @@ mod tests {
             include_str!("../../../../crates/cardano/test_data/dijkstra-subtx.tx").trim(),
         )
         .unwrap();
-        let (point, raw_block) = make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx]);
+        let (point, raw_block) =
+            make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx], false);
         let block = MultiEraBlock::decode(&raw_block).unwrap();
         let parent_hash = block.txs()[0].hash();
         let sub_hash = block.txs()[0].sub_transactions()[0].hash();

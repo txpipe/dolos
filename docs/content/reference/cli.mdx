@@ -362,7 +362,7 @@ Audits the consistency of the stores at rest and reports every disagreement it f
 
 | flag | meaning |
 | ---- | ------- |
-| `--check NAME` | repeatable; all of them when omitted. `cursors` (the WAL, archive and state tips agree), `archive-continuity` (the archive's blocks chain), `account-epochs`, `epoch-log` (the epoch log is contiguous and complete), `totals` (pot totals and delegation referents; scans the whole UTxO set) |
+| `--check NAME` | repeatable; all of them when omitted. `cursors` (the WAL, archive and state tips agree), `archive-continuity` (the archive's blocks chain), `certified-blocks` (Leios-certified blocks carry their transactions), `account-epochs`, `epoch-log` (the epoch log is contiguous and complete), `totals` (pot totals and delegation referents; scans the whole UTxO set) |
 | `--format text\|json` | how to print the report |
 
 - **Opens:** observes.
