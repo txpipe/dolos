@@ -2179,9 +2179,7 @@ fn a_following_sync_keeps_its_tips_and_its_advance_in_the_status_file() {
     stages.teardown();
 }
 
-// ============================================================================
 // Leios-certified blocks (pull stage + LeiosFetch + apply stage)
-// ============================================================================
 
 fn dijkstra_domain(root: &Path, retry: RetryConfig) -> (RootConfig, DomainAdapter) {
     let mut config = RootConfig::new(ChainConfig::known("preview"));
