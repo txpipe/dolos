@@ -101,8 +101,9 @@ A `utxos` value's `era` is a number from the table below. For an output a block 
 | 5 | Alonzo |
 | 6 | Babbage |
 | 7 | Conway |
+| 8 | Dijkstra |
 
-A UTxO no block produced carries the era of how it was built: 1 for a Byron genesis or AVVM output, 7 for a Shelley-genesis output, and for a configured UTxO the era its configuration names, 7 when it names none. A configured era must be one of 1 to 7, and a restore refuses any other. A configured UTxO enters the state only when a node bootstraps from genesis, and before restore only the configuration's u16 type limits its era: era 0 bootstraps and the publisher writes it as configured, so snapshots carrying it do not restore; an era from 8 to 65535 panics the genesis bootstrap ("era out of range"), so it is never published.
+A UTxO no block produced carries the era of how it was built: 1 for a Byron genesis or AVVM output, 7 for a Shelley-genesis output, and for a configured UTxO the era its configuration names, 7 when it names none. A configured era must be one of 1 to 8, and a restore refuses any other. A configured UTxO enters the state only when a node bootstraps from genesis, and before restore only the configuration's u16 type limits its era: era 0 bootstraps and the publisher writes it as configured, so snapshots carrying it do not restore; an era from 9 to 65535 panics the genesis bootstrap ("era out of range"), so it is never published.
 
 Key kinds: every key below is built from these, and a credential has a different encoding in each kind that carries one. The encodings are fixed as tabled; none is converted into another.
 
