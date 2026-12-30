@@ -1351,7 +1351,7 @@ mod tests {
         )
         .unwrap();
         let (point, raw_block) =
-            make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx], false);
+            make_dijkstra_block_with_raw_txs(853_600, 10, None, &[&raw_tx], false, None);
         let block = MultiEraBlock::decode(&raw_block).unwrap();
         let parent_hash = block.txs()[0].hash();
         let sub_hash = block.txs()[0].sub_transactions()[0].hash();

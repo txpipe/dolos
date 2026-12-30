@@ -158,6 +158,7 @@ pub(super) mod testing {
             None,
             &[&tx_cbor],
             false,
+            None,
         );
 
         let app = TestApp::new_with_cfg_and_setup(SyntheticBlockConfig::default(), |domain, _| {

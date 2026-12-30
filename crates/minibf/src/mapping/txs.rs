@@ -1822,6 +1822,7 @@ pub(crate) mod tx_cbor_tests {
             None,
             &[&tx_cbor],
             false,
+            None,
         );
 
         let mut pparams = PParamsSet::default();

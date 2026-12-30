@@ -476,13 +476,15 @@ pub fn make_byron_block(
 const DIJKSTRA_BLOCK_WRAPPER: u16 = 8;
 
 /// Build a Dijkstra block carrying raw four-element `block_transaction`
-/// entries.
+/// entries, an optional Leios certificate, and an optional endorser-block
+/// announcement in its header.
 pub fn make_dijkstra_block_with_raw_txs(
     slot: BlockSlot,
     block_number: u64,
     prev_hash: Option<Hash<32>>,
     raw_txs: &[&[u8]],
     with_leios_cert: bool,
+    eb_announcement: Option<pallas::ledger::primitives::dijkstra::EbReferencesAnnouncement>,
 ) -> (ChainPoint, RawBlock) {
     use pallas::codec::utils::{MaybeIndefArray, Nullable};
     use pallas::ledger::primitives::dijkstra;
@@ -514,7 +516,10 @@ pub fn make_dijkstra_block_with_raw_txs(
                 self_reported_software_tag: 0,
             },
             block_body_contains_leios_cert: with_leios_cert,
-            eb_references_announcement: Nullable::Null,
+            eb_references_announcement: match eb_announcement {
+                Some(announcement) => Nullable::Some(announcement),
+                None => Nullable::Null,
+            },
         }),
         body_signature: Bytes::from(vec![0x18]),
     };
@@ -543,6 +548,38 @@ pub fn make_dijkstra_block_with_raw_txs(
     (ChainPoint::Specific(slot, hash), Arc::new(raw_bytes))
 }
 
+/// Encode a Leios endorser block reference map and its matching header
+/// announcement for `raw_txs` (each a four-element Dijkstra
+/// `block_transaction` CBOR).
+pub fn make_endorser_block(
+    raw_txs: &[&[u8]],
+) -> (
+    Vec<u8>,
+    pallas::ledger::primitives::dijkstra::EbReferencesAnnouncement,
+) {
+    use pallas::codec::utils::KeyValuePairs;
+    use pallas::crypto::hash::Hasher;
+    use pallas::ledger::primitives::dijkstra;
+
+    let pairs: Vec<(Hash<32>, u32)> = raw_txs
+        .iter()
+        .map(|tx| {
+            (
+                Hasher::<256>::hash(tx),
+                u32::try_from(tx.len()).expect("tx fits in u32"),
+            )
+        })
+        .collect();
+    let eb = dijkstra::EndorserBlock(KeyValuePairs::Def(pairs));
+    let eb_bytes = pallas::codec::minicbor::to_vec(&eb).unwrap();
+    let announcement = dijkstra::EbReferencesAnnouncement {
+        eb_hash: Hasher::<256>::hash(&eb_bytes),
+        eb_size: u32::try_from(eb_bytes.len()).expect("endorser block fits in u32"),
+    };
+
+    (eb_bytes, announcement)
+}
+
 #[cfg(test)]
 mod tests {
     use pallas::ledger::traverse::{Era, MultiEraBlock};
@@ -567,7 +604,8 @@ mod tests {
 
         let raw_tx =
             hex::decode(include_str!("../../cardano/test_data/dijkstra-subtx.tx").trim()).unwrap();
-        let (_, wrapped) = make_dijkstra_block_with_raw_txs(853_600, 1, None, &[&raw_tx], false);
+        let (_, wrapped) =
+            make_dijkstra_block_with_raw_txs(853_600, 1, None, &[&raw_tx], false, None);
         let wrapped_block = MultiEraBlock::decode(&wrapped).unwrap();
         assert_eq!(wrapped_block.era(), Era::Dijkstra);
         assert!(wrapped_block.leios_certificate().is_none());
@@ -579,12 +617,24 @@ mod tests {
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].sub_transactions().len(), 1);
 
-        let (_, certified) = make_dijkstra_block_with_raw_txs(853_601, 2, None, &[&raw_tx], true);
+        let (_, announcement) = make_endorser_block(&[&raw_tx]);
+        let (_, certified) = make_dijkstra_block_with_raw_txs(
+            853_601,
+            2,
+            None,
+            &[&raw_tx],
+            true,
+            Some(announcement.clone()),
+        );
         let certified_block = MultiEraBlock::decode(&certified).unwrap();
         assert!(certified_block.leios_certificate().is_some());
         assert_eq!(
             certified_block.header().block_body_contains_leios_cert(),
             Some(true)
+        );
+        assert_eq!(
+            certified_block.header().eb_references_announcement(),
+            Some(&announcement)
         );
     }
 }

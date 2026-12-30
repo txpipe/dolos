@@ -1777,6 +1777,28 @@ fn a_session_cause_says_what_the_multiplexer_saw() {
         submitted.to_string().ends_with(": the connection closed"),
         "{submitted}"
     );
+
+    let leios_closed = retry::Failure::new(
+        "leios-fetch failed",
+        &pallas::network::miniprotocols::leiosfetch::ClientError::Plexer(Plexer::AgentDequeue),
+    );
+    assert_eq!(
+        leios_closed.to_string(),
+        "leios-fetch failed: error while sending or receiving data through the multiplexer: the \
+         connection closed"
+    );
+
+    let leios_decode = retry::Failure::new(
+        "leios-fetch failed",
+        &pallas::network::miniprotocols::leiosfetch::ClientError::Plexer(Plexer::Decoding(
+            "bad cbor".into(),
+        )),
+    );
+    assert_eq!(
+        leios_decode.to_string(),
+        "leios-fetch failed: error while sending or receiving data through the multiplexer: a \
+         message did not decode: bad cbor"
+    );
 }
 
 #[tokio::test]
@@ -1987,6 +2009,7 @@ fn an_answer_at_the_tip_is_no_progress_until_the_stores_hold_it() {
         SyncLimit::Follow,
         progress.clone(),
         domain.wal().clone(),
+        domain.archive().clone(),
     );
 
     // Nothing applies what the stage pulls, as if the apply stage hung.
@@ -2154,4 +2177,731 @@ fn a_following_sync_keeps_its_tips_and_its_advance_in_the_status_file() {
 
     drop(file);
     stages.teardown();
+}
+
+// ============================================================================
+// Leios-certified blocks (pull stage + LeiosFetch + apply stage)
+// ============================================================================
+
+fn dijkstra_domain(root: &Path, retry: RetryConfig) -> (RootConfig, DomainAdapter) {
+    let mut config = RootConfig::new(ChainConfig::known("preview"));
+    config.storage.path = root.to_path_buf();
+    config.storage.state = StateStoreConfig::ephemeral();
+    config.storage.archive = ArchiveStoreConfig::ephemeral();
+    config.sync.retry = retry;
+
+    let mut genesis = dolos_cardano::networks::PREVIEW.genesis();
+    genesis.force_protocol = Some(12);
+    let domain = DomainBuilder::new(&config, Arc::new(genesis))
+        .build()
+        .unwrap();
+
+    (config, domain)
+}
+
+fn dijkstra_addr(seed: u8) -> Vec<u8> {
+    use pallas::ledger::addresses::{
+        Address, Network, ShelleyAddress, ShelleyDelegationPart, ShelleyPaymentPart,
+    };
+
+    Address::Shelley(ShelleyAddress::new(
+        Network::Testnet,
+        ShelleyPaymentPart::Key([seed; 28].into()),
+        ShelleyDelegationPart::Key([seed.wrapping_add(0x40); 28].into()),
+    ))
+    .to_vec()
+}
+
+/// Build a valid four-element Dijkstra `block_transaction` spending `inputs`
+/// and producing one coin output at `addr_seed`, optionally carrying `pad`
+/// bytes of auxiliary metadata to control serialized size.
+fn make_dijkstra_raw_tx(
+    inputs: Vec<(pallas::crypto::hash::Hash<32>, u64)>,
+    addr_seed: u8,
+    coin: u64,
+    pad: usize,
+) -> (TxHash, Vec<u8>) {
+    use pallas::codec::minicbor;
+    use pallas::codec::utils::{Bytes, KeepRaw, MaybeIndefArray, Nullable};
+    use pallas::ledger::primitives::{alonzo, babbage, conway, dijkstra, TransactionInput};
+    use pallas::ledger::traverse::{Era, MultiEraTx};
+
+    let output = dijkstra::TransactionOutput::PostAlonzo(KeepRaw::from(
+        babbage::GenPostAlonzoTransactionOutput {
+            address: dijkstra_addr(addr_seed).into(),
+            value: conway::Value::Coin(coin),
+            datum_option: None,
+            script_ref: None,
+        },
+    ));
+
+    let auxiliary_data = if pad > 0 {
+        let chunks = (0..pad.div_ceil(64))
+            .map(|i| {
+                let len = (pad - i * 64).min(64);
+                alonzo::Metadatum::Bytes(Bytes::from(vec![addr_seed; len]))
+            })
+            .collect();
+        let aux = dijkstra::AuxiliaryData::Shelley(
+            [(1u64, alonzo::Metadatum::Array(chunks))]
+                .into_iter()
+                .collect(),
+        );
+        Nullable::Some(KeepRaw::from(aux))
+    } else {
+        Nullable::Null
+    };
+
+    let tx = dijkstra::BlockTransaction {
+        transaction_body: KeepRaw::from(dijkstra::TransactionBody {
+            inputs: dijkstra::Set::from(
+                inputs
+                    .into_iter()
+                    .map(|(transaction_id, index)| TransactionInput {
+                        transaction_id,
+                        index,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            outputs: MaybeIndefArray::Def(vec![output]),
+            fee: 200_000,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            guards: None,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+            sub_transactions: None,
+            required_top_level_guards: None,
+            direct_deposits: None,
+            account_balance_intervals: None,
+            starting_account_balance_intervals: None,
+        }),
+        transaction_witness_set: KeepRaw::from(dijkstra::WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: None,
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+            plutus_v4_script: None,
+        }),
+        auxiliary_data,
+        success: true,
+    };
+
+    let raw = minicbor::to_vec(&tx).unwrap();
+    let decoded = MultiEraTx::decode_for_era(Era::Dijkstra, &raw).unwrap();
+    (decoded.hash(), raw)
+}
+
+fn archived_tx_hashes(domain: &DomainAdapter, slot: u64) -> Vec<TxHash> {
+    let body = domain
+        .archive()
+        .get_block_by_slot(&slot)
+        .unwrap()
+        .expect("block stored in archive");
+    let block = pallas::ledger::traverse::MultiEraBlock::decode(&body).unwrap();
+    assert!(block.leios_certificate().is_some());
+    block.txs().iter().map(|tx| tx.hash()).collect()
+}
+
+fn wal_tx_hashes(domain: &DomainAdapter, point: &ChainPoint) -> Vec<TxHash> {
+    let entry = domain
+        .wal()
+        .read_entry(point)
+        .unwrap()
+        .expect("block stored in WAL");
+    let block = pallas::ledger::traverse::MultiEraBlock::decode(&entry.block).unwrap();
+    block.txs().iter().map(|tx| tx.hash()).collect()
+}
+
+#[test]
+fn a_certified_block_inlines_endorser_txs_spends_their_output_and_undoes_on_rollback() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+    let (tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (tx_b_hash, tx_b) = make_dijkstra_raw_tx(vec![], 2, 3_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a, &tx_b]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let (tx_spend_hash, tx_spend) = make_dijkstra_raw_tx(vec![(tx_a_hash, 0)], 3, 4_800_000, 0);
+    let (p3, b3) = make_dijkstra_block_with_raw_txs(3, 3, p2.hash(), &[&tx_spend], false, None);
+
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2, b3],
+        endorser_blocks: [(
+            eb_key,
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: vec![tx_a, tx_b],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+
+    let (progress, stages) = start(&config, &peer, SyncLimit::Follow, &domain);
+
+    wait_until("block 3 is committed", Duration::from_secs(30), || {
+        state_cursor(&domain).as_ref() == Some(&p3) || stages.any_ended()
+    });
+    assert!(
+        !stages.any_ended(),
+        "sync failed: {:?}",
+        progress.upstream_failure()
+    );
+
+    assert_eq!(archived_tx_hashes(&domain, 2), [tx_a_hash, tx_b_hash]);
+    assert_eq!(wal_tx_hashes(&domain, &p2), [tx_a_hash, tx_b_hash]);
+
+    let ref_a = TxoRef(tx_a_hash, 0);
+    let ref_b = TxoRef(tx_b_hash, 0);
+    let ref_spend = TxoRef(tx_spend_hash, 0);
+    let utxos = domain
+        .state()
+        .get_utxos(vec![ref_a.clone(), ref_b.clone(), ref_spend.clone()])
+        .unwrap();
+    assert!(
+        !utxos.contains_key(&ref_a),
+        "tx_a output was spent by block 3"
+    );
+    assert!(utxos.contains_key(&ref_b), "tx_b output is live");
+    assert!(utxos.contains_key(&ref_spend), "block 3 output is live");
+
+    // Roll back to the announcing block and verify the certifying block's
+    // endorser transactions and the spending block are completely undone.
+    peer.roll_back_to(&p1);
+
+    wait_until(
+        "stores roll back to the announcing block",
+        Duration::from_secs(30),
+        || state_cursor(&domain).as_ref() == Some(&p1) && wal_tip(&domain).as_ref() == Some(&p1),
+    );
+    stages.teardown();
+
+    assert!(domain.archive().get_block_by_slot(&1).unwrap().is_some());
+    assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+    assert!(domain.archive().get_block_by_slot(&3).unwrap().is_none());
+
+    let utxos = domain
+        .state()
+        .get_utxos(vec![ref_a, ref_b, ref_spend])
+        .unwrap();
+    assert!(utxos.is_empty(), "rolled-back outputs remain: {utxos:?}");
+}
+
+#[test]
+fn a_wrong_endorser_block_and_a_wrong_transaction_each_lose_the_session_and_commit_nothing() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let (tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let (_p3, b3) = make_dijkstra_block_with_raw_txs(3, 3, p2.hash(), &[], false, None);
+
+    let mut wrong_eb = eb_bytes.clone();
+    *wrong_eb.last_mut().unwrap() ^= 0x01;
+
+    let mut wrong_tx = tx_a.clone();
+    *wrong_tx.last_mut().unwrap() ^= 0x01;
+
+    let cases = [
+        (
+            "wrong endorser block",
+            ServedEndorserBlock {
+                eb_bytes: wrong_eb,
+                txs: vec![tx_a.clone()],
+            },
+            "checking endorser block",
+        ),
+        (
+            "wrong transaction",
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: vec![wrong_tx],
+            },
+            "checking transactions",
+        ),
+    ];
+
+    for (label, served, expected_cause) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+        // Commit the announcing block first so the peer sends [b2, b3] in one
+        // batch after intersection at p1.
+        domain.roll_forward(b1.clone()).unwrap();
+        assert_eq!(state_cursor(&domain), Some(p1.clone()));
+
+        let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+        let peer = peer(PeerOptions {
+            custom_blocks: vec![b1.clone(), b2.clone(), b3.clone()],
+            endorser_blocks: [(eb_key, served)].into_iter().collect(),
+            ..Default::default()
+        });
+
+        let (progress, stages) = catch_up(&config, &peer, &domain);
+        assert!(stages.ended("pull"), "{label}");
+        stages.teardown();
+
+        assert!(!progress.succeeded(SyncLimit::CatchUp), "{label}");
+        let failure = progress
+            .upstream_failure()
+            .unwrap_or_else(|| panic!("{label}: expected upstream failure"));
+        assert!(!failure.stranded, "{label}: {failure}");
+        assert!(
+            failure.message.contains(expected_cause),
+            "{label}: {failure}"
+        );
+
+        // Nothing from the certifying block on was sent or committed.
+        assert_eq!(state_cursor(&domain), Some(p1.clone()), "{label}");
+        assert_eq!(wal_tip(&domain), Some(p1.clone()), "{label}");
+        assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+        assert!(domain.archive().get_block_by_slot(&3).unwrap().is_none());
+        assert!(domain
+            .state()
+            .get_utxos(vec![TxoRef(tx_a_hash, 0)])
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn a_restarted_pull_reads_the_announcement_from_wal_then_from_archive() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let (tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+
+    for reset_wal in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+        // First run commits only the announcing block.
+        let peer_initial = peer(PeerOptions {
+            custom_blocks: vec![b1.clone()],
+            ..Default::default()
+        });
+        let (progress, stages) = catch_up(&config, &peer_initial, &domain);
+        stages.teardown();
+        assert!(progress.succeeded(SyncLimit::CatchUp));
+        assert_eq!(state_cursor(&domain), Some(p1.clone()));
+
+        if reset_wal {
+            let held = domain
+                .wal()
+                .iter_logs(None, None)
+                .unwrap()
+                .map(|(point, _)| point)
+                .collect_vec();
+            domain.wal().remove_points(&held).unwrap();
+            wal_holding(&domain, std::slice::from_ref(&p1));
+            assert!(domain
+                .wal()
+                .read_entry(&p1)
+                .unwrap()
+                .unwrap()
+                .block
+                .is_empty());
+        } else {
+            assert!(!domain
+                .wal()
+                .read_entry(&p1)
+                .unwrap()
+                .unwrap()
+                .block
+                .is_empty());
+        }
+
+        // Restart the pull stage against a peer now holding the certifying block.
+        let peer_next = peer(PeerOptions {
+            custom_blocks: vec![b1.clone(), b2.clone()],
+            endorser_blocks: [(
+                eb_key.clone(),
+                ServedEndorserBlock {
+                    eb_bytes: eb_bytes.clone(),
+                    txs: vec![tx_a.clone()],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        let (progress, stages) = catch_up(&config, &peer_next, &domain);
+        stages.teardown();
+
+        assert!(
+            progress.succeeded(SyncLimit::CatchUp),
+            "reset_wal={reset_wal}: {:?}",
+            progress.upstream_failure()
+        );
+        assert_eq!(state_cursor(&domain), Some(p2.clone()));
+        assert_eq!(archived_tx_hashes(&domain, 2), [tx_a_hash]);
+        assert!(domain
+            .state()
+            .get_utxos(vec![TxoRef(tx_a_hash, 0)])
+            .unwrap()
+            .contains_key(&TxoRef(tx_a_hash, 0)));
+    }
+}
+
+#[test]
+fn a_certified_block_after_an_unstored_intersection_strands_the_session() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(3));
+
+    let (_tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (_p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+
+    // Commit p1 to state, then reset the WAL to empty bytes and clear the
+    // archive so neither store holds p1's block bytes.
+    domain.roll_forward(b1.clone()).unwrap();
+    domain
+        .archive()
+        .truncate_front(&ChainPoint::Origin)
+        .unwrap();
+    assert!(domain.archive().get_block_by_slot(&1).unwrap().is_none());
+    let held = domain
+        .wal()
+        .iter_logs(None, None)
+        .unwrap()
+        .map(|(point, _)| point)
+        .collect_vec();
+    domain.wal().remove_points(&held).unwrap();
+    wal_holding(&domain, std::slice::from_ref(&p1));
+
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2],
+        endorser_blocks: [(
+            eb_key,
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: vec![tx_a],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+
+    let (progress, stages) = catch_up(&config, &peer, &domain);
+    assert!(stages.ended("pull"));
+    stages.teardown();
+
+    assert!(!progress.succeeded(SyncLimit::CatchUp));
+    assert_eq!(peer.intersects(), 1, "stranded store does not retry");
+    let failure = progress
+        .upstream_failure()
+        .expect("the upstream was given up");
+    assert!(failure.stranded, "{failure}");
+    assert!(failure.message.contains("not stored"), "{failure}");
+    assert!(failure.message.contains("dolos bootstrap"), "{failure}");
+}
+
+#[test]
+fn a_pending_rollback_replacing_a_certifier_commits_the_second_with_its_transactions() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::{ChainSyncStep, ServedEndorserBlock};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+    let (tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2a, b2a) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let (p2b, b2b) = make_dijkstra_block_with_raw_txs(3, 2, p1.hash(), &[], true, None);
+    assert_ne!(p2a, p2b);
+
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+    let peer = peer(PeerOptions {
+        scripted_chainsync: vec![
+            ChainSyncStep::RollForward(b1),
+            ChainSyncStep::RollForward(b2a),
+            ChainSyncStep::RollBackward(p1.clone()),
+            ChainSyncStep::RollForward(b2b),
+        ],
+        endorser_blocks: [(
+            eb_key,
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: vec![tx_a],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+
+    let (progress, stages) = catch_up(&config, &peer, &domain);
+    stages.teardown();
+
+    assert!(
+        progress.succeeded(SyncLimit::CatchUp),
+        "{:?}",
+        progress.upstream_failure()
+    );
+    assert_eq!(state_cursor(&domain), Some(p2b.clone()));
+    assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+    assert_eq!(archived_tx_hashes(&domain, 3), [tx_a_hash]);
+    assert_eq!(wal_tx_hashes(&domain, &p2b), [tx_a_hash]);
+    assert!(domain
+        .state()
+        .get_utxos(vec![TxoRef(tx_a_hash, 0)])
+        .unwrap()
+        .contains_key(&TxoRef(tx_a_hash, 0)));
+}
+
+#[test]
+fn a_certified_block_fetches_transactions_in_500kb_bitmap_batches() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+    // 40 transactions of ~15 KB each (~600 KB total) must split across at least
+    // two LeiosFetch bitmap requests of at most 500,000 bytes each.
+    let mut hashes = Vec::with_capacity(40);
+    let mut raw_txs = Vec::with_capacity(40);
+    for i in 0..40u8 {
+        let (h, raw) = make_dijkstra_raw_tx(vec![], i.wrapping_add(1), 2_000_000, 15_000);
+        hashes.push(h);
+        raw_txs.push(raw);
+    }
+
+    let refs: Vec<&[u8]> = raw_txs.iter().map(Vec::as_slice).collect();
+    let (eb_bytes, announcement) = make_endorser_block(&refs);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2],
+        endorser_blocks: [(
+            eb_key,
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: raw_txs.clone(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+
+    let (progress, stages) = catch_up(&config, &peer, &domain);
+    stages.teardown();
+
+    assert!(
+        progress.succeeded(SyncLimit::CatchUp),
+        "{:?}",
+        progress.upstream_failure()
+    );
+    assert_eq!(state_cursor(&domain), Some(p2));
+    assert_eq!(archived_tx_hashes(&domain, 2), hashes);
+
+    let reqs = peer.leios_txs_requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "expected two <=500KB bitmap requests: {reqs:?}"
+    );
+
+    let mut seen_indices = Vec::new();
+    for (_, bitmaps) in &reqs {
+        let mut batch_bytes = 0u64;
+        for (&window, &mask) in &bitmaps.0 {
+            for bit in 0..64 {
+                if (mask & (1u64 << (63 - bit))) != 0 {
+                    let index = usize::from(window) * 64 + bit;
+                    seen_indices.push(index);
+                    batch_bytes += raw_txs[index].len() as u64;
+                }
+            }
+        }
+        assert!(
+            batch_bytes <= 500_000,
+            "batch exceeded 500KB: {batch_bytes}"
+        );
+    }
+    assert_eq!(seen_indices, (0..40).collect_vec());
+}
+
+#[test]
+fn a_certified_block_without_a_previous_announcement_fails_naming_both_points() {
+    use dolos_testing::blocks::make_dijkstra_block_with_raw_txs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+    let (p1, b1) = make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, None);
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2],
+        ..Default::default()
+    });
+
+    let (progress, stages) = catch_up(&config, &peer, &domain);
+    assert!(stages.ended("pull"));
+    stages.teardown();
+
+    assert!(!progress.succeeded(SyncLimit::CatchUp));
+    let failure = progress
+        .upstream_failure()
+        .expect("the upstream was given up");
+    assert!(!failure.stranded, "{failure}");
+    assert!(failure.message.contains(&p1.to_string()), "{failure}");
+    assert!(failure.message.contains(&p2.to_string()), "{failure}");
+}
+
+#[test]
+fn a_peer_that_refuses_v16_is_a_refused_handshake() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = domain_over(temp.path(), no_backoff(0));
+
+    let peer = peer(PeerOptions {
+        initial_blocks: 5,
+        refuse_v16: true,
+        ..Default::default()
+    });
+
+    let (progress, stages) = catch_up(&config, &peer, &domain);
+    assert!(stages.ended("pull"));
+    stages.teardown();
+
+    let failure = progress
+        .upstream_failure()
+        .expect("the upstream was given up");
+    assert!(failure.refused, "{failure}");
+    assert!(
+        failure
+            .message
+            .ends_with("connecting: handshake version not accepted"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn a_stalled_leios_fetch_reply_times_out_and_loses_the_session() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let (_tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (_p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+
+    for (label, stall_block, stall_txs) in
+        [("block reply", true, false), ("txs reply", false, true)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+        domain.roll_forward(b1.clone()).unwrap();
+
+        let peer = peer(PeerOptions {
+            custom_blocks: vec![b1.clone(), b2.clone()],
+            endorser_blocks: [(
+                eb_key.clone(),
+                ServedEndorserBlock {
+                    eb_bytes: eb_bytes.clone(),
+                    txs: vec![tx_a.clone()],
+                },
+            )]
+            .into_iter()
+            .collect(),
+            stall_leios_fetch: stall_block,
+            stall_leios_fetch_txs: stall_txs,
+            ..Default::default()
+        });
+
+        let progress = Arc::new(SyncProgress::over(&domain).unwrap());
+        let mut pull = pull::Stage::new(
+            &config.sync,
+            peer.address().to_string(),
+            PREVIEW_MAGIC,
+            SyncLimit::CatchUp,
+            progress.clone(),
+            domain.wal().clone(),
+            domain.archive().clone(),
+        )
+        .with_leios_fetch_timeout(Duration::from_millis(200));
+        let mut apply = apply::Stage::new(
+            domain.clone(),
+            SyncLimit::CatchUp,
+            progress.clone(),
+            HOUSEKEEPING_INTERVAL,
+        );
+        let (to_apply, from_pull) = gasket::messaging::tokio::mpsc_channel(50);
+        pull.downstream.connect(to_apply);
+        apply.upstream.connect(from_pull);
+
+        let policy = define_gasket_policy(&config.sync.retry);
+        let stages = Stages(vec![
+            gasket::runtime::spawn_stage(pull, policy.clone()),
+            gasket::runtime::spawn_stage(apply, policy),
+        ]);
+
+        wait_until("the pull stage times out", Duration::from_secs(10), || {
+            stages.ended("pull")
+        });
+        stages.teardown();
+
+        let failure = progress
+            .upstream_failure()
+            .unwrap_or_else(|| panic!("{label}: expected upstream failure"));
+        assert!(failure.message.contains("timed out"), "{label}: {failure}");
+        assert_eq!(state_cursor(&domain), Some(p1.clone()), "{label}");
+        assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+    }
 }
