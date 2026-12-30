@@ -192,9 +192,9 @@ mod tests {
     #[test]
     fn empty_certified_block_is_reported_with_previous_point() {
         let tx = sample_dijkstra_tx();
-        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false);
-        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[&tx], true);
-        let (p3, b3) = make_dijkstra_block_with_raw_txs(102, 3, p2.hash(), &[], true);
+        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false, None);
+        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[&tx], true, None);
+        let (p3, b3) = make_dijkstra_block_with_raw_txs(102, 3, p2.hash(), &[], true, None);
 
         let blocks = vec![
             (p1.slot(), b1.as_ref().clone()),
@@ -217,8 +217,8 @@ mod tests {
     fn ordinary_and_inlined_certified_blocks_pass() {
         let tx = sample_dijkstra_tx();
         let (p0, b0) = make_conway_block_with_prev(99, None, 0);
-        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, p0.hash(), &[], false);
-        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[&tx], true);
+        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, p0.hash(), &[], false, None);
+        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[&tx], true, None);
 
         let blocks = vec![
             (p0.slot(), b0.as_ref().clone()),
@@ -232,9 +232,9 @@ mod tests {
 
     #[test]
     fn consecutive_empty_certified_blocks_report_each_immediate_predecessor() {
-        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false);
-        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[], true);
-        let (p3, b3) = make_dijkstra_block_with_raw_txs(102, 3, p2.hash(), &[], true);
+        let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false, None);
+        let (p2, b2) = make_dijkstra_block_with_raw_txs(101, 2, p1.hash(), &[], true, None);
+        let (p3, b3) = make_dijkstra_block_with_raw_txs(102, 3, p2.hash(), &[], true, None);
         let issues = check_certified_blocks(
             vec![
                 (p1.slot(), b1.as_ref().clone()),
@@ -259,12 +259,13 @@ mod tests {
 
     #[test]
     fn stops_listing_after_twenty_and_reports_total() {
-        let (first, first_body) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false);
+        let (first, first_body) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false, None);
         let mut prev = first.hash();
         let mut blocks = vec![(first.slot(), first_body.as_ref().clone())];
 
         for i in 1..=25u64 {
-            let (point, body) = make_dijkstra_block_with_raw_txs(100 + i, 1 + i, prev, &[], true);
+            let (point, body) =
+                make_dijkstra_block_with_raw_txs(100 + i, 1 + i, prev, &[], true, None);
             prev = point.hash();
             blocks.push((point.slot(), body.as_ref().clone()));
         }
@@ -290,7 +291,8 @@ mod tests {
     #[test]
     fn first_block_empty_certified_uses_initial_prev_and_handles_none() {
         let (prev_point, _) = make_conway_block_with_prev(99, None, 0);
-        let (point, body) = make_dijkstra_block_with_raw_txs(100, 1, prev_point.hash(), &[], true);
+        let (point, body) =
+            make_dijkstra_block_with_raw_txs(100, 1, prev_point.hash(), &[], true, None);
 
         let with_prev = check_certified_blocks(
             std::iter::once((point.slot(), body.as_ref().clone())),
@@ -333,7 +335,7 @@ mod tests {
 
     #[test]
     fn undecodable_block_is_reported_and_scan_continues() {
-        let (point, body) = make_dijkstra_block_with_raw_txs(101, 2, None, &[], true);
+        let (point, body) = make_dijkstra_block_with_raw_txs(101, 2, None, &[], true, None);
         let blocks = vec![
             (100, vec![0xFF, 0xFF, 0xFF]),
             (point.slot(), body.as_ref().clone()),
@@ -374,7 +376,7 @@ mod tests {
             .unwrap();
         state_writer.commit().unwrap();
 
-        let (point, body) = make_dijkstra_block_with_raw_txs(1_001, 1, None, &[], true);
+        let (point, body) = make_dijkstra_block_with_raw_txs(1_001, 1, None, &[], true, None);
         let archive_writer = stores.archive().start_writer().unwrap();
         archive_writer.apply(&point, &body).unwrap();
         archive_writer.commit().unwrap();
@@ -410,11 +412,11 @@ mod tests {
             archive_writer.apply(&point, &body).unwrap();
         }
 
-        let (p_ord, b_ord) = make_dijkstra_block_with_raw_txs(1_000, 4, prev, &[], false);
+        let (p_ord, b_ord) = make_dijkstra_block_with_raw_txs(1_000, 4, prev, &[], false, None);
         let (p_inlined, b_inlined) =
-            make_dijkstra_block_with_raw_txs(1_001, 5, p_ord.hash(), &[&tx], true);
+            make_dijkstra_block_with_raw_txs(1_001, 5, p_ord.hash(), &[&tx], true, None);
         let (p_empty, b_empty) =
-            make_dijkstra_block_with_raw_txs(1_002, 6, p_inlined.hash(), &[], true);
+            make_dijkstra_block_with_raw_txs(1_002, 6, p_inlined.hash(), &[], true, None);
 
         archive_writer.apply(&p_ord, &b_ord).unwrap();
         archive_writer.apply(&p_inlined, &b_inlined).unwrap();
@@ -480,7 +482,8 @@ mod tests {
         let archive = stores.archive().start_writer().unwrap();
         let (oldest, old_body) = make_conway_block_with_prev(10, None, 0);
         let (prev, prev_body) = make_conway_block_with_prev(999, oldest.hash(), 1);
-        let (affected, body) = make_dijkstra_block_with_raw_txs(1_000, 2, prev.hash(), &[], true);
+        let (affected, body) =
+            make_dijkstra_block_with_raw_txs(1_000, 2, prev.hash(), &[], true, None);
         archive.apply(&oldest, &old_body).unwrap();
         archive.apply(&prev, &prev_body).unwrap();
         archive.apply(&affected, &body).unwrap();

@@ -1,21 +1,37 @@
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
-use dolos_cardano::consensus::{ChainFragment, RollbackResult};
+use dolos_cardano::consensus::{ChainFragment, ConsensusError, RollbackResult};
 use dolos_core::config::SyncConfig;
-use dolos_core::ChainPoint;
+use dolos_core::{BlockHash, ChainPoint};
 use gasket::framework::*;
 use itertools::Itertools;
-use pallas::ledger::traverse::MultiEraHeader;
-use pallas::network::facades::PeerClient;
+use pallas::ledger::primitives::dijkstra::EbReferencesAnnouncement;
+use pallas::ledger::traverse::{leios, MultiEraBlock, MultiEraHeader};
+use pallas::network::facades::LeiosPeerClient;
 use pallas::network::miniprotocols::chainsync::{HeaderContent, NextResponse, Tip};
-use pallas::network::miniprotocols::Point;
+use pallas::network::miniprotocols::{leiosfetch, Point};
 use tracing::{debug, info, warn};
 
 use super::metrics::UpstreamSessions;
 use super::retry::{Attempts, Failure};
 use super::{SyncLimit, SyncProgress};
-use crate::adapters::WalAdapter;
+use crate::adapters::{ArchiveStoreBackend, WalAdapter};
 use crate::prelude::*;
+
+/// Sent headers kept in memory so rollbacks within the mainnet security
+/// parameter (`k = 2160`) restore the target point's announcement without
+/// waiting for the apply stage to commit it to the WAL.
+const RECENT_HEADERS_CAPACITY: usize = 2_161;
+
+/// Maximum declared transaction bytes requested in one LeiosFetch
+/// `MsgLeiosBlockTxsRequest`.
+const MAX_LEIOS_TXS_REQUEST_BYTES: u64 = 500_000;
+
+/// Maximum wait for a single LeiosFetch reply before losing the session.
+const LEIOS_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn to_traverse(header: &HeaderContent) -> Result<MultiEraHeader<'_>, WorkerError> {
     let out = match header.byron_prefix {
@@ -49,6 +65,215 @@ fn no_intersection(lone: Option<&ChainPoint>, tip: &ChainPoint) -> Failure {
     }
 }
 
+/// What is known about a block header's Leios endorser-block announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Announcement {
+    /// Header decoded (live or from storage).
+    Known(Option<EbReferencesAnnouncement>),
+    /// Neither the WAL nor the archive held the block's bytes.
+    MissingBlock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedPoint {
+    point: ChainPoint,
+    announcement: Announcement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingBlock {
+    point: ChainPoint,
+    has_leios_cert: bool,
+    announcement: Option<EbReferencesAnnouncement>,
+}
+
+struct PendingBatch {
+    prev: TrackedPoint,
+    blocks: Vec<PendingBlock>,
+}
+
+/// Wraps [`ChainFragment`] with bounded in-memory Leios header metadata for
+/// pending headers and the last blocks sent downstream.
+struct HeaderTracker {
+    chain: ChainFragment,
+    /// Oldest first, bounded to `capacity`; its back is always the predecessor
+    /// of `pending[0]` (or the tip when `pending` is empty).
+    sent: VecDeque<TrackedPoint>,
+    /// Parallel to `chain`'s pending batch.
+    pending: Vec<PendingBlock>,
+    capacity: usize,
+}
+
+impl HeaderTracker {
+    fn start(intersection: ChainPoint, announcement: Announcement) -> Self {
+        Self::with_capacity(intersection, announcement, RECENT_HEADERS_CAPACITY)
+    }
+
+    fn with_capacity(
+        intersection: ChainPoint,
+        announcement: Announcement,
+        capacity: usize,
+    ) -> Self {
+        let mut sent = VecDeque::with_capacity(capacity.min(64));
+        sent.push_back(TrackedPoint {
+            point: intersection.clone(),
+            announcement,
+        });
+
+        Self {
+            chain: ChainFragment::start(intersection),
+            sent,
+            pending: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn roll_forward(
+        &mut self,
+        point: ChainPoint,
+        prev_hash: Option<BlockHash>,
+        has_leios_cert: bool,
+        announcement: Option<EbReferencesAnnouncement>,
+    ) -> Result<(), ConsensusError> {
+        self.chain.roll_forward(point.clone(), prev_hash)?;
+        self.pending.push(PendingBlock {
+            point,
+            has_leios_cert,
+            announcement,
+        });
+        Ok(())
+    }
+
+    fn roll_back<E>(
+        &mut self,
+        point: &ChainPoint,
+        lookup: impl FnOnce(&ChainPoint) -> Result<Announcement, E>,
+    ) -> Result<RollbackResult, E> {
+        match self.chain.roll_back(point) {
+            RollbackResult::Handled => {
+                let pos = self
+                    .pending
+                    .iter()
+                    .position(|entry| &entry.point == point)
+                    .expect("pending headers mirror ChainFragment");
+                self.pending.truncate(pos + 1);
+                Ok(RollbackResult::Handled)
+            }
+            RollbackResult::OutOfScope(target) => {
+                self.pending.clear();
+
+                if let Some(pos) = self.sent.iter().rposition(|entry| entry.point == target) {
+                    self.sent.truncate(pos + 1);
+                } else {
+                    let announcement = lookup(&target)?;
+                    self.sent.clear();
+                    self.sent.push_back(TrackedPoint {
+                        point: target.clone(),
+                        announcement,
+                    });
+                }
+
+                Ok(RollbackResult::OutOfScope(target))
+            }
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<PendingBatch> {
+        let points = self.chain.take_pending();
+        let blocks = std::mem::take(&mut self.pending);
+        debug_assert_eq!(points.len(), blocks.len());
+
+        if blocks.is_empty() {
+            return None;
+        }
+
+        let prev = self
+            .sent
+            .back()
+            .cloned()
+            .expect("tracked history always keeps at least one base point");
+
+        for block in &blocks {
+            self.sent.push_back(TrackedPoint {
+                point: block.point.clone(),
+                announcement: Announcement::Known(block.announcement.clone()),
+            });
+            if self.sent.len() > self.capacity {
+                self.sent.pop_front();
+            }
+        }
+
+        Some(PendingBatch { prev, blocks })
+    }
+}
+
+/// Partition declared transaction byte sizes into contiguous index ranges
+/// summing to at most `max_bytes`, rejecting any single oversized transaction.
+fn partition_tx_batches(
+    sizes: &[u32],
+    max_bytes: u64,
+) -> Result<Vec<Range<usize>>, PullProtocolError> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut sum = 0u64;
+
+    for (idx, &size) in sizes.iter().enumerate() {
+        let size = u64::from(size);
+        if size > max_bytes {
+            return Err(PullProtocolError::TransactionTooLarge {
+                index: idx,
+                declared_bytes: size,
+                max_bytes,
+            });
+        }
+        if start < idx && sum.saturating_add(size) > max_bytes {
+            batches.push(start..idx);
+            start = idx;
+            sum = size;
+        } else {
+            sum = sum.saturating_add(size);
+        }
+    }
+
+    if start < sizes.len() {
+        batches.push(start..sizes.len());
+    }
+
+    Ok(batches)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PullProtocolError {
+    #[error(
+        "transaction {index} declares {declared_bytes} bytes, exceeding the leios-fetch request limit of {max_bytes} bytes"
+    )]
+    TransactionTooLarge {
+        index: usize,
+        declared_bytes: u64,
+        max_bytes: u64,
+    },
+    #[error(
+        "previous header {previous} announced no endorser block for certified block {certified}"
+    )]
+    MissingAnnouncement {
+        previous: ChainPoint,
+        certified: ChainPoint,
+    },
+    #[error("block-fetch returned {actual} blocks for {expected} requested headers")]
+    BlockCountMismatch { expected: usize, actual: usize },
+    #[error("expected {expected} transactions in leios-fetch reply for {point}, got {actual}")]
+    TxBatchCountMismatch {
+        point: ChainPoint,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+enum OpenError {
+    Upstream(Failure),
+    Fatal(WorkerError),
+}
+
 // ============================================================================
 // Pull stage
 // ============================================================================
@@ -56,7 +281,7 @@ fn no_intersection(lone: Option<&ChainPoint>, tip: &ChainPoint) -> Failure {
 pub type DownstreamPort = gasket::messaging::OutputPort<PullEvent>;
 
 enum PullResult {
-    Blocks(Vec<ChainPoint>),
+    Blocks(PendingBatch),
     Rollback(ChainPoint),
     Empty,
 }
@@ -67,8 +292,8 @@ pub enum WorkUnit {
 }
 
 pub struct Worker {
-    peer_session: PeerClient,
-    chain: ChainFragment,
+    peer_session: LeiosPeerClient,
+    headers: HeaderTracker,
     /// The tip the peer reported last.
     tip: ChainPoint,
     /// Whether this session delivered something: a block, or the tip.
@@ -137,8 +362,15 @@ impl Worker {
                     let header = to_traverse(&header).or_panic()?;
                     let point = ChainPoint::Specific(header.slot(), header.hash());
                     let prev_hash = header.previous_hash();
+                    let has_leios_cert = header.block_body_contains_leios_cert().unwrap_or(false);
+                    let announcement = header.eb_references_announcement().cloned();
 
-                    if let Err(error) = self.chain.roll_forward(point.clone(), prev_hash) {
+                    if let Err(error) = self.headers.roll_forward(
+                        point.clone(),
+                        prev_hash,
+                        has_leios_cert,
+                        announcement,
+                    ) {
                         return Err(
                             self.lose("the upstream sent a header that does not chain", &error)
                         );
@@ -156,7 +388,10 @@ impl Worker {
 
                     let chain_point = ChainPoint::from(point);
 
-                    match self.chain.roll_back(&chain_point) {
+                    match self
+                        .headers
+                        .roll_back(&chain_point, |p| stage.stored_announcement(p))?
+                    {
                         RollbackResult::OutOfScope(point) => {
                             return Ok(PullResult::Rollback(point))
                         }
@@ -167,36 +402,163 @@ impl Worker {
             }
         }
 
-        let points = self.chain.take_pending();
-
-        if points.is_empty() {
-            Ok(PullResult::Empty)
-        } else {
-            Ok(PullResult::Blocks(points))
+        match self.headers.take_pending() {
+            Some(batch) => Ok(PullResult::Blocks(batch)),
+            None => Ok(PullResult::Empty),
         }
     }
 
-    /// Fetch block bodies for the given points and flush them downstream.
+    fn finish_leios<T>(
+        &mut self,
+        reply: Result<Result<T, leiosfetch::ClientError>, tokio::time::error::Elapsed>,
+        what: &str,
+        stage: &Stage,
+    ) -> Result<T, WorkerError> {
+        match reply {
+            Ok(Ok(value)) => {
+                stage.progress.note_heard();
+                Ok(value)
+            }
+            Ok(Err(error)) => Err(self.lose(&format!("{what} failed"), &error)),
+            Err(elapsed) => Err(self.lose(
+                &format!("{what} timed out after {:?}", stage.leios_fetch_timeout),
+                &elapsed,
+            )),
+        }
+    }
+
+    /// Fetch, verify, and inline the certified endorser block's transactions
+    /// into a certifying block body.
+    async fn inline_certified_block(
+        &mut self,
+        prev: &TrackedPoint,
+        block_point: &ChainPoint,
+        body: BlockBody,
+        stage: &Stage,
+    ) -> Result<BlockBody, WorkerError> {
+        let announcement = match &prev.announcement {
+            Announcement::Known(Some(announcement)) => announcement,
+            Announcement::Known(None) => {
+                return Err(self.lose(
+                    "leios-fetch failed",
+                    &PullProtocolError::MissingAnnouncement {
+                        previous: prev.point.clone(),
+                        certified: block_point.clone(),
+                    },
+                ));
+            }
+            Announcement::MissingBlock => {
+                self.lost = Some(Failure::stranded(format!(
+                    "certified block {block_point} needs the endorser block announced in previous \
+                     block {}, which is not stored in the WAL or archive; reset with \
+                     `dolos data reset --yes` and restore with `dolos bootstrap`",
+                    prev.point
+                )));
+                return Err(WorkerError::Restart);
+            }
+        };
+
+        let eb_point = Point::Specific(prev.point.slot(), announcement.eb_hash.to_vec());
+        let eb_chain_point = ChainPoint::Specific(prev.point.slot(), announcement.eb_hash);
+        let timeout = stage.leios_fetch_timeout;
+
+        let reply = tokio::time::timeout(
+            timeout,
+            self.peer_session.leiosfetch().fetch_block(eb_point.clone()),
+        )
+        .await;
+        let eb_bytes = self.finish_leios(
+            reply,
+            &format!("leios-fetch endorser block {eb_chain_point}"),
+            stage,
+        )?;
+
+        let references = leios::check_endorser_block(announcement, &eb_bytes).map_err(|error| {
+            self.lose(
+                &format!("checking endorser block {eb_chain_point} for {block_point} failed"),
+                &error,
+            )
+        })?;
+
+        let sizes: Vec<u32> = references.iter().map(|(_, size)| *size).collect();
+        let batches = partition_tx_batches(&sizes, MAX_LEIOS_TXS_REQUEST_BYTES)
+            .map_err(|error| self.lose("partitioning leios-fetch transactions failed", &error))?;
+        let mut txs = Vec::with_capacity(references.len());
+
+        for range in batches {
+            let expected = range.len();
+            let bitmaps = leiosfetch::Bitmaps::from_indices(range);
+
+            let reply = tokio::time::timeout(
+                timeout,
+                self.peer_session
+                    .leiosfetch()
+                    .fetch_block_txs(eb_point.clone(), bitmaps),
+            )
+            .await;
+            let batch_txs = self.finish_leios(
+                reply,
+                &format!("leios-fetch transactions for endorser block {eb_chain_point}"),
+                stage,
+            )?;
+
+            if batch_txs.len() != expected {
+                return Err(self.lose(
+                    "leios-fetch transactions failed",
+                    &PullProtocolError::TxBatchCountMismatch {
+                        point: eb_chain_point,
+                        expected,
+                        actual: batch_txs.len(),
+                    },
+                ));
+            }
+
+            txs.extend(batch_txs);
+        }
+
+        leios::check_transactions(&references, &txs).map_err(|error| {
+            self.lose(
+                &format!(
+                    "checking transactions of endorser block {eb_chain_point} for {block_point} \
+                     failed"
+                ),
+                &error,
+            )
+        })?;
+
+        leios::inline_transactions(&body, &txs).map_err(|error| {
+            self.lose(
+                &format!(
+                    "inlining transactions of endorser block {eb_chain_point} into {block_point} \
+                     failed"
+                ),
+                &error,
+            )
+        })
+    }
+
+    /// Fetch block bodies for the given batch, inline any certified endorser
+    /// blocks, and flush them downstream.
     async fn fetch_and_flush(
         &mut self,
-        points: &[ChainPoint],
+        batch: PendingBatch,
         stage: &mut Stage,
     ) -> Result<(), WorkerError> {
         let to_pallas = |cp: &ChainPoint| -> Point {
             Point::try_from(cp.clone()).expect("pending points are always Specific")
         };
 
-        let fetched = match points {
+        let fetched = match batch.blocks.as_slice() {
             [single] => self
                 .peer_session
                 .blockfetch()
-                .fetch_single(to_pallas(single))
+                .fetch_single(to_pallas(&single.point))
                 .await
                 .map(|block| vec![block]),
             [first, .., last] => {
                 self.peer_session
                     .blockfetch()
-                    .fetch_range((to_pallas(first), to_pallas(last)))
+                    .fetch_range((to_pallas(&first.point), to_pallas(&last.point)))
                     .await
             }
             [] => return Ok(()),
@@ -204,9 +566,37 @@ impl Worker {
 
         let blocks = fetched.map_err(|error| self.lose("block-fetch failed", &error))?;
 
+        if blocks.len() != batch.blocks.len() {
+            return Err(self.lose(
+                "block-fetch failed",
+                &PullProtocolError::BlockCountMismatch {
+                    expected: batch.blocks.len(),
+                    actual: blocks.len(),
+                },
+            ));
+        }
+
         debug!(len = blocks.len(), "block batch pulled from peer");
 
-        stage.flush_blocks(blocks).await?;
+        let mut prev = batch.prev;
+        let mut ready = Vec::with_capacity(blocks.len());
+
+        for (header, body) in batch.blocks.into_iter().zip(blocks) {
+            let body = if header.has_leios_cert {
+                self.inline_certified_block(&prev, &header.point, body, stage)
+                    .await?
+            } else {
+                body
+            };
+
+            ready.push(body);
+            prev = TrackedPoint {
+                point: header.point,
+                announcement: Announcement::Known(header.announcement),
+            };
+        }
+
+        stage.flush_blocks(ready).await?;
         self.deliver(stage);
 
         Ok(())
@@ -219,7 +609,7 @@ impl Worker {
         };
 
         match self.pull_headers(max_headers, stage).await? {
-            PullResult::Blocks(points) => self.fetch_and_flush(&points, stage).await?,
+            PullResult::Blocks(batch) => self.fetch_and_flush(batch, stage).await?,
             PullResult::Rollback(point) => stage.flush_rollback(point).await?,
             PullResult::Empty => (),
         }
@@ -247,15 +637,16 @@ impl Worker {
         stage.progress.note_upstream_tip(tip.0.slot_or_default());
     }
 
-    /// Connect to the peer and find the intersection: one attempt.
-    async fn open(stage: &Stage, candidates: Candidates) -> Result<Self, Failure> {
+    /// Connect to the peer at node-to-node version 16 and find the
+    /// intersection: one attempt.
+    async fn open(stage: &Stage, candidates: Candidates) -> Result<Self, OpenError> {
         let Candidates { points, lone } = candidates;
 
         debug!("connecting to peer");
 
-        let mut peer_session = PeerClient::connect(&stage.peer_address, stage.network_magic)
+        let mut peer_session = LeiosPeerClient::connect(&stage.peer_address, stage.network_magic)
             .await
-            .map_err(|error| Failure::connecting(&error))?;
+            .map_err(|error| OpenError::Upstream(Failure::connecting(&error)))?;
 
         info!(
             address = stage.peer_address,
@@ -271,7 +662,10 @@ impl Worker {
             Ok(found) => found,
             Err(error) => {
                 peer_session.abort().await;
-                return Err(Failure::new("finding the intersection", &error));
+                return Err(OpenError::Upstream(Failure::new(
+                    "finding the intersection",
+                    &error,
+                )));
             }
         };
 
@@ -281,14 +675,23 @@ impl Worker {
         let Some(intersection) = point else {
             peer_session.abort().await;
 
-            return Err(no_intersection(lone.as_ref(), &tip));
+            return Err(OpenError::Upstream(no_intersection(lone.as_ref(), &tip)));
         };
 
         info!(?intersection, "found intersection");
 
+        let intersection = ChainPoint::from(intersection);
+        let announcement = match stage.stored_announcement(&intersection) {
+            Ok(announcement) => announcement,
+            Err(error) => {
+                peer_session.abort().await;
+                return Err(OpenError::Fatal(error));
+            }
+        };
+
         Ok(Self {
             peer_session,
-            chain: ChainFragment::start(ChainPoint::from(intersection)),
+            headers: HeaderTracker::start(intersection, announcement),
             tip,
             delivered: false,
             lost: None,
@@ -310,11 +713,12 @@ impl gasket::framework::Worker<Stage> for Worker {
                     stage.progress.note_session_open();
                     return Ok(worker);
                 }
-                Err(failure) => {
+                Err(OpenError::Upstream(failure)) => {
                     stage.sessions.failed();
                     stage.progress.note_session_retrying();
                     stage.attempts.failed(failure).await?
                 }
+                Err(OpenError::Fatal(error)) => return Err(error),
             }
         }
     }
@@ -354,8 +758,9 @@ impl gasket::framework::Worker<Stage> for Worker {
             .unwrap_or_else(|| Failure::message("the session failed".into()));
 
         // A session that delivered something reconnects at once; one that
-        // delivered nothing is a failed attempt.
-        if self.delivered {
+        // delivered nothing is a failed attempt. A stranded store can never
+        // recover by reconnecting, so it gives up at once either way.
+        if self.delivered && !failure.is_stranded() {
             warn!(cause = %failure, "the upstream session ended, reconnecting");
         } else {
             stage.attempts.failed(failure).await?;
@@ -371,7 +776,9 @@ pub struct Stage {
     peer_address: String,
     network_magic: u64,
     block_fetch_batch_size: usize,
+    leios_fetch_timeout: Duration,
     wal: WalAdapter,
+    archive: ArchiveStoreBackend,
     limit: SyncLimit,
     progress: Arc<SyncProgress>,
 
@@ -393,6 +800,7 @@ pub struct Stage {
 }
 
 impl Stage {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &SyncConfig,
         peer_address: String,
@@ -400,6 +808,7 @@ impl Stage {
         limit: SyncLimit,
         progress: Arc<SyncProgress>,
         wal: WalAdapter,
+        archive: ArchiveStoreBackend,
     ) -> Self {
         Self {
             attempts: Attempts::new(
@@ -413,7 +822,9 @@ impl Stage {
             limit,
             progress,
             block_fetch_batch_size: config.pull_batch_size,
+            leios_fetch_timeout: LEIOS_FETCH_TIMEOUT,
             wal,
+            archive,
             downstream: Default::default(),
             sessions: Default::default(),
             blocks: Default::default(),
@@ -421,10 +832,47 @@ impl Stage {
         }
     }
 
+    /// Override the per-reply LeiosFetch timeout in tests.
+    #[cfg(test)]
+    pub(crate) fn with_leios_fetch_timeout(mut self, timeout: Duration) -> Self {
+        self.leios_fetch_timeout = timeout;
+        self
+    }
+
     /// Counts the sessions on `meter` instead of the `dolos` meter.
     #[cfg(test)]
     pub(crate) fn count_sessions_on(&mut self, meter: &opentelemetry::metrics::Meter) {
         self.sessions = UpstreamSessions::on(meter);
+    }
+
+    /// Read the endorser-block announcement of `point` from the WAL, falling
+    /// back to the archive when the WAL entry carries no block bytes.
+    fn stored_announcement(&self, point: &ChainPoint) -> Result<Announcement, WorkerError> {
+        let (slot, hash) = match point {
+            ChainPoint::Origin => return Ok(Announcement::Known(None)),
+            ChainPoint::Slot(_) => return Ok(Announcement::MissingBlock),
+            ChainPoint::Specific(slot, hash) => (slot, hash),
+        };
+
+        if let Some(entry) = self.wal.read_entry(point).or_panic()? {
+            if !entry.block.is_empty() {
+                let block = MultiEraBlock::decode(&entry.block).or_panic()?;
+                return Ok(Announcement::Known(
+                    block.header().eb_references_announcement().cloned(),
+                ));
+            }
+        }
+
+        for body in self.archive.get_blocks_by_slot(slot).or_panic()? {
+            let block = MultiEraBlock::decode(&body).or_panic()?;
+            if block.hash() == *hash {
+                return Ok(Announcement::Known(
+                    block.header().eb_references_announcement().cloned(),
+                ));
+            }
+        }
+
+        Ok(Announcement::MissingBlock)
     }
 
     /// The points the WAL offers for an intersection, Origin when it holds
@@ -476,5 +924,123 @@ impl Stage {
             .or_panic()?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pallas::crypto::hash::Hash;
+
+    use super::*;
+
+    fn hash(byte: u8) -> BlockHash {
+        Hash::new([byte; 32])
+    }
+
+    fn pt(slot: u64, byte: u8) -> ChainPoint {
+        ChainPoint::Specific(slot, hash(byte))
+    }
+
+    fn ann(byte: u8, size: u32) -> EbReferencesAnnouncement {
+        EbReferencesAnnouncement {
+            eb_hash: hash(byte),
+            eb_size: size,
+        }
+    }
+
+    #[test]
+    fn partition_tx_batches_respects_limit_and_handles_edges() {
+        assert!(partition_tx_batches(&[], 500_000).unwrap().is_empty());
+        assert_eq!(
+            partition_tx_batches(&[300_000, 200_000, 1], 500_000).unwrap(),
+            [0..2, 2..3]
+        );
+        assert_eq!(
+            partition_tx_batches(&[300_000, 200_001], 500_000).unwrap(),
+            [0..1, 1..2]
+        );
+        assert!(matches!(
+            partition_tx_batches(&[100, 600_000, 100], 500_000),
+            Err(PullProtocolError::TransactionTooLarge {
+                index: 1,
+                declared_bytes: 600_000,
+                max_bytes: 500_000,
+            })
+        ));
+    }
+
+    #[test]
+    fn header_tracker_restores_announcements_across_pending_and_sent_rollbacks() {
+        let mut tracker =
+            HeaderTracker::with_capacity(pt(10, 10), Announcement::Known(Some(ann(0xA0, 100))), 3);
+
+        tracker
+            .roll_forward(pt(11, 11), Some(hash(10)), false, Some(ann(0xA1, 110)))
+            .unwrap();
+        tracker
+            .roll_forward(pt(12, 12), Some(hash(11)), true, None)
+            .unwrap();
+
+        // Rollback inside pending truncates the first certifier and preserves B1's
+        // announcement.
+        let rb = tracker
+            .roll_back::<()>(&pt(11, 11), |_| {
+                panic!("in-scope rollback does not hit storage")
+            })
+            .unwrap();
+        assert!(matches!(rb, RollbackResult::Handled));
+
+        tracker
+            .roll_forward(pt(13, 13), Some(hash(11)), true, None)
+            .unwrap();
+
+        let batch = tracker.take_pending().unwrap();
+        assert_eq!(batch.prev.point, pt(10, 10));
+        assert_eq!(
+            batch.prev.announcement,
+            Announcement::Known(Some(ann(0xA0, 100)))
+        );
+        assert_eq!(batch.blocks.len(), 2);
+        assert_eq!(batch.blocks[0].point, pt(11, 11));
+        assert_eq!(batch.blocks[0].announcement, Some(ann(0xA1, 110)));
+        assert_eq!(batch.blocks[1].point, pt(13, 13));
+        assert!(batch.blocks[1].has_leios_cert);
+
+        // Out-of-scope rollback to a recently sent block restores from memory without
+        // hitting storage.
+        let rb = tracker
+            .roll_back::<()>(&pt(11, 11), |_| panic!("sent block should be in memory"))
+            .unwrap();
+        assert!(matches!(rb, RollbackResult::OutOfScope(p) if p == pt(11, 11)));
+
+        tracker
+            .roll_forward(pt(14, 14), Some(hash(11)), true, None)
+            .unwrap();
+        let batch = tracker.take_pending().unwrap();
+        assert_eq!(batch.prev.point, pt(11, 11));
+        assert_eq!(
+            batch.prev.announcement,
+            Announcement::Known(Some(ann(0xA1, 110)))
+        );
+
+        // Push past capacity (3) so pt(11, 11) is evicted, then roll back to it -> hits
+        // lookup.
+        tracker
+            .roll_forward(pt(15, 15), Some(hash(14)), false, None)
+            .unwrap();
+        tracker
+            .roll_forward(pt(16, 16), Some(hash(15)), false, None)
+            .unwrap();
+        let _ = tracker.take_pending().unwrap();
+
+        let mut looked_up = None;
+        let rb = tracker
+            .roll_back::<()>(&pt(11, 11), |p| {
+                looked_up = Some(p.clone());
+                Ok(Announcement::Known(Some(ann(0xA1, 110))))
+            })
+            .unwrap();
+        assert!(matches!(rb, RollbackResult::OutOfScope(p) if p == pt(11, 11)));
+        assert_eq!(looked_up, Some(pt(11, 11)));
     }
 }

@@ -4124,7 +4124,7 @@ checksum = "1036865bb9422d3300cf723f657c2851d0e9ab12567854b1f4eba3d77decf564"
 [[package]]
 name = "pallas"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "pallas-addresses",
  "pallas-codec",
@@ -4143,7 +4143,7 @@ dependencies = [
 [[package]]
 name = "pallas-addresses"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "base58",
  "bech32 0.11.1",
@@ -4158,7 +4158,7 @@ dependencies = [
 [[package]]
 name = "pallas-codec"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "hex",
  "minicbor 0.26.4",
@@ -4169,7 +4169,7 @@ dependencies = [
 [[package]]
 name = "pallas-configs"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "base64 0.22.1",
  "num-rational",
@@ -4184,7 +4184,7 @@ dependencies = [
 [[package]]
 name = "pallas-crypto"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "blst",
  "cryptoxide 0.4.4",
@@ -4200,7 +4200,7 @@ dependencies = [
 [[package]]
 name = "pallas-hardano"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "binary-layout",
  "hex",
@@ -4220,7 +4220,7 @@ dependencies = [
 [[package]]
 name = "pallas-network"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "byteorder",
  "hex",
@@ -4237,7 +4237,7 @@ dependencies = [
 [[package]]
 name = "pallas-network2"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "byteorder",
  "chrono",
@@ -4256,7 +4256,7 @@ dependencies = [
 [[package]]
 name = "pallas-plutus"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "dashu-int",
  "hex",
@@ -4272,7 +4272,7 @@ dependencies = [
 [[package]]
 name = "pallas-primitives"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "hex",
  "num-bigint",
@@ -4285,7 +4285,7 @@ dependencies = [
 [[package]]
 name = "pallas-traverse"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "hex",
  "itertools 0.14.0",
@@ -4301,7 +4301,7 @@ dependencies = [
 [[package]]
 name = "pallas-txbuilder"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "hex",
  "pallas-addresses",
@@ -4317,7 +4317,7 @@ dependencies = [
 [[package]]
 name = "pallas-utxorpc"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "pallas-codec",
  "pallas-crypto",
@@ -4332,7 +4332,7 @@ dependencies = [
 [[package]]
 name = "pallas-validate"
 version = "1.6.0"
-source = "git+https://github.com/txpipe/pallas.git?rev=e96ff06e7181b96754de72425d0b8423e7296bbc#e96ff06e7181b96754de72425d0b8423e7296bbc"
+source = "git+https://github.com/txpipe/pallas.git?rev=ea497d5657eb4753fd2d5dda6517cf76306a47c5#ea497d5657eb4753fd2d5dda6517cf76306a47c5"
 dependencies = [
  "amaru-uplc",
  "chrono",

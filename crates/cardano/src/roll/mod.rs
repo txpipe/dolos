@@ -1623,6 +1623,7 @@ mod tests {
                 None,
                 &[&raw_tx],
                 false,
+                None,
             )
             .1
         };

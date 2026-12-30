@@ -1670,6 +1670,7 @@ mod tests {
             None,
             &[&fixture.cbor],
             false,
+            None,
         );
         let block = MultiEraBlock::decode(&block_cbor).unwrap();
 
@@ -1797,6 +1798,7 @@ mod tests {
             None,
             &[&tx_cbor],
             false,
+            None,
         );
         let block = MultiEraBlock::decode(&block_cbor).unwrap();
 

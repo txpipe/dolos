@@ -19,7 +19,7 @@ use dolos_testing::{
     peer::{PeerFixture, PeerOptions},
 };
 
-use crate::adapters::storage::WalStoreBackend;
+use crate::adapters::storage::{ArchiveStoreBackend, WalStoreBackend};
 use crate::sync::{metrics::SyncGauges, SyncLimit, SyncProgress};
 
 struct WitnessStage {
@@ -83,6 +83,7 @@ fn test_mainnet_upstream() {
         crate::sync::SyncLimit::default(),
         Default::default(),
         wal,
+        ArchiveStoreBackend::in_memory(Default::default()).unwrap(),
     );
 
     upstream.downstream.connect(send);
@@ -128,6 +129,7 @@ fn pull_alone(
         SyncLimit::CatchUp,
         progress.clone(),
         WalStoreBackend::in_memory().unwrap(),
+        ArchiveStoreBackend::in_memory(Default::default()).unwrap(),
     );
     pull.count_sessions_on(&recorder.meter("test"));
 

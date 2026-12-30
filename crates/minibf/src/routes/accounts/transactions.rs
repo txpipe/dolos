@@ -1244,7 +1244,7 @@ mod tests {
                 success,
             };
             let raw_tx = minicbor::to_vec(&tx).unwrap();
-            make_dijkstra_block_with_raw_txs(slot, height, None, &[&raw_tx], false)
+            make_dijkstra_block_with_raw_txs(slot, height, None, &[&raw_tx], false, None)
         };
 
         // Block 1: valid parent pays only to foreign address; its child pays to

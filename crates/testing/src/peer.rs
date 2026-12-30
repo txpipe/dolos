@@ -7,6 +7,7 @@
 //! Block `n` sits at slot `n`, chained from block `n - 1`; block 1 has no
 //! parent. The chain never forks.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,14 +16,16 @@ use std::time::{Duration, Instant};
 
 use dolos_core::{ChainPoint, RawBlock};
 use pallas::ledger::traverse::{Era, MultiEraBlock};
-use pallas::network::facades::{KeepAliveLoop, PeerServer};
+use pallas::network::facades::KeepAliveLoop;
 use pallas::network::miniprotocols::{
     blockfetch,
     chainsync::{self, ClientRequest, HeaderContent, Tip},
-    handshake::n2n::VersionTable,
-    txsubmission, Point,
+    handshake::{self, n2n::VersionTable},
+    keepalive, leiosfetch, peersharing, txsubmission, Point, PROTOCOL_N2N_BLOCK_FETCH,
+    PROTOCOL_N2N_CHAIN_SYNC, PROTOCOL_N2N_HANDSHAKE, PROTOCOL_N2N_KEEP_ALIVE,
+    PROTOCOL_N2N_LEIOS_FETCH, PROTOCOL_N2N_PEER_SHARING, PROTOCOL_N2N_TX_SUBMISSION,
 };
-use pallas::network::multiplexer::Bearer;
+use pallas::network::multiplexer::{self, Bearer, RunningPlexer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -32,6 +35,20 @@ use crate::blocks::make_conway_block_with_prev;
 /// The ids a request for transaction bodies asked for, and the bytes of the
 /// bodies the node replied with.
 pub type TxBodiesServed = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+/// An endorser block and its transactions served over LeiosFetch.
+#[derive(Debug, Clone)]
+pub struct ServedEndorserBlock {
+    pub eb_bytes: Vec<u8>,
+    pub txs: Vec<Vec<u8>>,
+}
+
+/// One scripted ChainSync update replayed after the opening rollback.
+#[derive(Debug, Clone)]
+pub enum ChainSyncStep {
+    RollForward(RawBlock),
+    RollBackward(ChainPoint),
+}
 
 /// How a [`PeerFixture`] serves its chain.
 #[derive(Debug, Clone, Default)]
@@ -81,6 +98,21 @@ pub struct PeerOptions {
     /// Close each session with a FIN, as a node does, rather than a reset,
     /// and count the connections the node then closes too.
     pub close_with_fin: bool,
+    /// Prebuilt blocks served instead of synthetic Conway blocks.
+    pub custom_blocks: Vec<RawBlock>,
+    /// Scripted ChainSync steps replayed in order after the opening rollback;
+    /// the chain left after replaying them is served by BlockFetch.
+    pub scripted_chainsync: Vec<ChainSyncStep>,
+    /// Endorser blocks served over LeiosFetch, keyed by
+    /// `(announcing_slot, eb_hash)`.
+    pub endorser_blocks: BTreeMap<ChainPoint, ServedEndorserBlock>,
+    /// Offer only N2N v7..v14 in the handshake, refusing v16 clients.
+    pub refuse_v16: bool,
+    /// Hold LeiosFetch `Block` and `BlockTxs` requests open without replying.
+    pub stall_leios_fetch: bool,
+    /// Hold LeiosFetch `BlockTxs` requests open without replying while still
+    /// answering `Block` requests.
+    pub stall_leios_fetch_txs: bool,
 }
 
 struct Block {
@@ -93,8 +125,14 @@ impl Block {
     fn new(number: u64, parent: Option<&Block>) -> Self {
         let (point, body) =
             make_conway_block_with_prev(number, parent.and_then(|b| b.point.hash()), number);
+        let block = Self::from_raw(body);
+        debug_assert_eq!(block.point, point);
+        block
+    }
 
+    fn from_raw(body: RawBlock) -> Self {
         let block = MultiEraBlock::decode(&body).expect("a synthetic block decodes");
+        let point = ChainPoint::Specific(block.slot(), block.hash());
 
         let header = HeaderContent {
             variant: header_variant(block.era()),
@@ -128,71 +166,187 @@ fn header_variant(era: Era) -> u8 {
     }
 }
 
+struct ChainState {
+    blocks: Vec<Arc<Block>>,
+    /// New chain length after each dynamic [`PeerFixture::roll_back_to`].
+    rollbacks: Vec<usize>,
+}
+
+enum ChainUpdate {
+    Forward {
+        block: Arc<Block>,
+        seen_rollbacks: usize,
+        tip: Tip,
+    },
+    Rollback {
+        point: Point,
+        next: usize,
+        seen_rollbacks: usize,
+        tip: Tip,
+    },
+    AtTip {
+        seen_rollbacks: usize,
+    },
+}
+
 struct Chain {
-    blocks: Mutex<Vec<Arc<Block>>>,
-    length: watch::Sender<usize>,
+    state: Mutex<ChainState>,
+    updates: watch::Sender<u64>,
 }
 
 impl Chain {
-    fn new(initial: u64) -> Self {
-        let chain = Self {
-            blocks: Mutex::new(Vec::new()),
-            length: watch::Sender::new(0),
-        };
+    fn new(options: &PeerOptions) -> Self {
+        let mut blocks: Vec<Arc<Block>> = Vec::new();
 
-        for _ in 0..initial {
-            chain.extend();
+        if !options.scripted_chainsync.is_empty() {
+            for step in &options.scripted_chainsync {
+                match step {
+                    ChainSyncStep::RollForward(raw) => {
+                        blocks.push(Arc::new(Block::from_raw(raw.clone())));
+                    }
+                    ChainSyncStep::RollBackward(ChainPoint::Origin) => blocks.clear(),
+                    ChainSyncStep::RollBackward(point) => {
+                        let pos = blocks
+                            .iter()
+                            .position(|b| &b.point == point)
+                            .expect("scripted rollback target is on the scripted chain");
+                        blocks.truncate(pos + 1);
+                    }
+                }
+            }
+        } else if !options.custom_blocks.is_empty() {
+            blocks.extend(
+                options
+                    .custom_blocks
+                    .iter()
+                    .cloned()
+                    .map(|raw| Arc::new(Block::from_raw(raw))),
+            );
+        } else {
+            for _ in 0..options.initial_blocks {
+                let block = Block::new(blocks.len() as u64 + 1, blocks.last().map(Arc::as_ref));
+                blocks.push(Arc::new(block));
+            }
         }
 
-        chain
+        Self {
+            state: Mutex::new(ChainState {
+                blocks,
+                rollbacks: Vec::new(),
+            }),
+            updates: watch::Sender::new(0),
+        }
     }
 
     fn extend(&self) {
-        let mut blocks = self.blocks.lock().unwrap();
-        let block = Block::new(blocks.len() as u64 + 1, blocks.last().map(Arc::as_ref));
-        blocks.push(Arc::new(block));
-        self.length.send_replace(blocks.len());
+        let mut state = self.state.lock().unwrap();
+        let block = Block::new(
+            state.blocks.len() as u64 + 1,
+            state.blocks.last().map(Arc::as_ref),
+        );
+        state.blocks.push(Arc::new(block));
+        self.updates.send_modify(|rev| *rev += 1);
     }
 
-    fn get(&self, index: usize) -> Option<Arc<Block>> {
-        self.blocks.lock().unwrap().get(index).cloned()
+    fn roll_back_to(&self, point: &ChainPoint) {
+        let mut state = self.state.lock().unwrap();
+        let new_len = match point {
+            ChainPoint::Origin => 0,
+            point => state
+                .blocks
+                .iter()
+                .position(|b| &b.point == point)
+                .map(|pos| pos + 1)
+                .expect("rollback target is on the peer's chain"),
+        };
+        state.blocks.truncate(new_len);
+        state.rollbacks.push(new_len);
+        self.updates.send_modify(|rev| *rev += 1);
     }
 
     fn tip_point(&self) -> ChainPoint {
-        self.blocks
+        self.state
             .lock()
             .unwrap()
+            .blocks
             .last()
             .map_or(ChainPoint::Origin, |block| block.point.clone())
     }
 
-    fn tip(&self) -> Tip {
-        let blocks = self.blocks.lock().unwrap();
-
+    fn tip_of(blocks: &[Arc<Block>]) -> Tip {
         match blocks.last() {
             Some(block) => Tip(block.wire_point(), blocks.len() as u64),
             None => Tip(Point::Origin, 0),
         }
     }
 
-    /// The first of `points` on the chain, and the index of the block after
-    /// it.
-    fn intersect(&self, points: &[Point]) -> Option<(Point, usize)> {
-        let blocks = self.blocks.lock().unwrap();
+    fn tip(&self) -> Tip {
+        let state = self.state.lock().unwrap();
+        Self::tip_of(&state.blocks)
+    }
+
+    fn rollback_count(&self) -> usize {
+        self.state.lock().unwrap().rollbacks.len()
+    }
+
+    /// The first of `points` on the chain, the index of the block after it,
+    /// and the rollback revision observed at that moment.
+    fn intersect(&self, points: &[Point]) -> Option<(Point, usize, usize)> {
+        let state = self.state.lock().unwrap();
+        let seen = state.rollbacks.len();
 
         points.iter().find_map(|point| match point {
-            Point::Origin => Some((Point::Origin, 0)),
-            Point::Specific(..) => blocks
+            Point::Origin => Some((Point::Origin, 0, seen)),
+            Point::Specific(..) => state
+                .blocks
                 .iter()
                 .position(|block| &block.wire_point() == point)
-                .map(|index| (point.clone(), index + 1)),
+                .map(|index| (point.clone(), index + 1, seen)),
         })
+    }
+
+    fn next_update(&self, next: usize, seen_rollbacks: usize) -> ChainUpdate {
+        let state = self.state.lock().unwrap();
+        let latest = state.rollbacks.len();
+        let tip = Self::tip_of(&state.blocks);
+
+        if latest > seen_rollbacks {
+            let min_len = *state.rollbacks[seen_rollbacks..]
+                .iter()
+                .min()
+                .expect("non-empty rollback slice");
+            if min_len < next {
+                let point = if min_len == 0 {
+                    Point::Origin
+                } else {
+                    state.blocks[min_len - 1].wire_point()
+                };
+                return ChainUpdate::Rollback {
+                    point,
+                    next: min_len,
+                    seen_rollbacks: latest,
+                    tip,
+                };
+            }
+        }
+
+        match state.blocks.get(next) {
+            Some(block) => ChainUpdate::Forward {
+                block: block.clone(),
+                seen_rollbacks: latest,
+                tip,
+            },
+            None => ChainUpdate::AtTip {
+                seen_rollbacks: latest,
+            },
+        }
     }
 
     /// The bodies from `from` through `to`, when both are on the chain, with
     /// junk for block `corrupt`.
     fn range(&self, from: &Point, to: &Point, corrupt: Option<u64>) -> Vec<Vec<u8>> {
-        let blocks = self.blocks.lock().unwrap();
+        let state = self.state.lock().unwrap();
+        let blocks = &state.blocks;
         let index = |point: &Point| blocks.iter().position(|b| &b.wire_point() == point);
 
         match (index(from), index(to)) {
@@ -207,15 +361,23 @@ impl Chain {
         }
     }
 
-    async fn wait_for_block(&self, index: usize) -> Arc<Block> {
-        let mut length = self.length.subscribe();
+    async fn wait_for_update(&self, next: usize, mut seen_rollbacks: usize) -> ChainUpdate {
+        let mut updates = self.updates.subscribe();
 
-        length
-            .wait_for(|length| *length > index)
-            .await
-            .expect("the chain outlives its sessions");
-
-        self.get(index).expect("the block was just added")
+        loop {
+            match self.next_update(next, seen_rollbacks) {
+                ChainUpdate::AtTip {
+                    seen_rollbacks: latest,
+                } => {
+                    seen_rollbacks = latest;
+                    updates
+                        .changed()
+                        .await
+                        .expect("the chain outlives its sessions");
+                }
+                update => return update,
+            }
+        }
     }
 }
 
@@ -230,6 +392,8 @@ struct Shared {
     tx_submissions: AtomicUsize,
     tx_id_replies: Mutex<Vec<(usize, Vec<Vec<u8>>)>>,
     tx_bodies_served: Mutex<Vec<TxBodiesServed>>,
+    leios_block_requests: Mutex<Vec<Point>>,
+    leios_txs_requests: Mutex<Vec<(Point, leiosfetch::Bitmaps)>>,
     closed_by_node: AtomicUsize,
     stop: watch::Sender<bool>,
 }
@@ -277,7 +441,7 @@ impl PeerFixture {
         let address = listener.local_addr()?;
 
         let shared = Arc::new(Shared {
-            chain: Chain::new(options.initial_blocks),
+            chain: Chain::new(&options),
             options: options.clone(),
             next_requests: AtomicUsize::new(0),
             headers_sent: AtomicUsize::new(0),
@@ -287,6 +451,8 @@ impl PeerFixture {
             tx_submissions: AtomicUsize::new(0),
             tx_id_replies: Mutex::new(Vec::new()),
             tx_bodies_served: Mutex::new(Vec::new()),
+            leios_block_requests: Mutex::new(Vec::new()),
+            leios_txs_requests: Mutex::new(Vec::new()),
             closed_by_node: AtomicUsize::new(0),
             stop: watch::Sender::new(false),
         });
@@ -376,6 +542,21 @@ impl PeerFixture {
         self.shared.closed_by_node.load(Ordering::SeqCst)
     }
 
+    /// Truncate the peer's chain back to `point` and notify active sessions.
+    pub fn roll_back_to(&self, point: &ChainPoint) {
+        self.shared.chain.roll_back_to(point);
+    }
+
+    /// Every LeiosFetch `BlockRequest` point received, in order.
+    pub fn leios_block_requests(&self) -> Vec<Point> {
+        self.shared.leios_block_requests.lock().unwrap().clone()
+    }
+
+    /// Every LeiosFetch `BlockTxsRequest` received, in order.
+    pub fn leios_txs_requests(&self) -> Vec<(Point, leiosfetch::Bitmaps)> {
+        self.shared.leios_txs_requests.lock().unwrap().clone()
+    }
+
     /// Whether the fixture has stopped, by [`Self::stop`] or after
     /// [`PeerOptions::stop_after_headers`].
     pub fn is_stopped(&self) -> bool {
@@ -447,18 +628,61 @@ async fn serve(
     }
 }
 
+/// Server agents subscribed on one accepted TCP bearer, including LeiosFetch
+/// so every mini-protocol can be driven concurrently in [`session`].
+struct FixtureServer {
+    plexer: RunningPlexer,
+    handshake: handshake::N2NServer,
+    chainsync: chainsync::N2NServer,
+    blockfetch: blockfetch::Server,
+    txsubmission: txsubmission::Server,
+    keepalive: keepalive::Server,
+    _peersharing: peersharing::Server,
+    leiosfetch: leiosfetch::Server,
+}
+
+impl FixtureServer {
+    fn new(bearer: Bearer) -> Self {
+        let mut plexer = multiplexer::Plexer::new(bearer);
+
+        let handshake = handshake::N2NServer::new(plexer.subscribe_server(PROTOCOL_N2N_HANDSHAKE));
+        let chainsync = chainsync::N2NServer::new(plexer.subscribe_server(PROTOCOL_N2N_CHAIN_SYNC));
+        let blockfetch = blockfetch::Server::new(plexer.subscribe_server(PROTOCOL_N2N_BLOCK_FETCH));
+        let txsubmission =
+            txsubmission::Server::new(plexer.subscribe_server(PROTOCOL_N2N_TX_SUBMISSION));
+        let keepalive = keepalive::Server::new(plexer.subscribe_server(PROTOCOL_N2N_KEEP_ALIVE));
+        let _peersharing =
+            peersharing::Server::new(plexer.subscribe_server(PROTOCOL_N2N_PEER_SHARING));
+        let leiosfetch = leiosfetch::Server::new(plexer.subscribe_server(PROTOCOL_N2N_LEIOS_FETCH));
+
+        let plexer = plexer.spawn();
+
+        Self {
+            plexer,
+            handshake,
+            chainsync,
+            blockfetch,
+            txsubmission,
+            keepalive,
+            _peersharing,
+            leiosfetch,
+        }
+    }
+}
+
 /// Answer the handshake, then serve the session. pallas's
 /// `PeerServer::accept` aborts a refused connection right after queueing the
 /// refusal, which the node then rarely reads; this holds it until the node
 /// closes it, or for at most ten seconds.
 async fn handshake((bearer, socket): (Bearer, Option<TcpStream>), magic: u64, shared: Arc<Shared>) {
-    let mut peer = PeerServer::new(bearer);
+    let mut peer = FixtureServer::new(bearer);
 
-    match peer
-        .handshake()
-        .handshake_negotiated(VersionTable::v7_and_above(magic))
-        .await
-    {
+    let mut versions = VersionTable::v7_and_above(magic);
+    if !shared.options.refuse_v16 {
+        versions.values.extend(VersionTable::only_v16(magic).values);
+    }
+
+    match peer.handshake.handshake_negotiated(versions).await {
         Ok(Some(_)) => {
             session(peer, &shared).await;
 
@@ -467,7 +691,7 @@ async fn handshake((bearer, socket): (Bearer, Option<TcpStream>), magic: u64, sh
             }
         }
         Ok(None) => {
-            let closed = peer.chainsync().recv_while_idle();
+            let closed = peer.chainsync.recv_while_idle();
             let _ = tokio::time::timeout(Duration::from_secs(10), closed).await;
             peer.plexer.abort().await;
         }
@@ -475,19 +699,19 @@ async fn handshake((bearer, socket): (Bearer, Option<TcpStream>), magic: u64, sh
     }
 }
 
-async fn session(peer: PeerServer, shared: &Shared) {
+async fn session(peer: FixtureServer, shared: &Shared) {
     // Every agent stays alive for the session: the multiplexer fails the
     // connection on a message for a protocol whose agent was dropped, and the
     // node's submit stage speaks tx-submission.
-    let PeerServer {
+    let FixtureServer {
         plexer,
         chainsync,
         blockfetch,
         keepalive,
         txsubmission,
-        peersharing: _peersharing,
+        leiosfetch,
+        _peersharing,
         handshake: _handshake,
-        ..
     } = peer;
 
     let keepalive = KeepAliveLoop::server(keepalive).spawn();
@@ -497,6 +721,7 @@ async fn session(peer: PeerServer, shared: &Shared) {
         _ = serve_chainsync(chainsync, shared) => (),
         _ = serve_blockfetch(blockfetch, shared) => (),
         _ = serve_txsubmission(txsubmission, shared) => (),
+        _ = serve_leiosfetch(leiosfetch, shared) => (),
     }
 
     keepalive.abort();
@@ -540,6 +765,8 @@ async fn serve_chainsync(
     // A client that asks for the next update without intersecting starts at
     // Origin, announced by a rollback as after any intersection.
     let mut next = 0;
+    let mut seen_rollbacks = chain.rollback_count();
+    let mut scripted_pos = 0;
     let mut rollback = Some(Point::Origin);
     let mut session = None;
     let mut requests = 0;
@@ -564,8 +791,10 @@ async fn serve_chainsync(
                 }
 
                 match chain.intersect(&points) {
-                    Some((point, after)) => {
+                    Some((point, after, rollbacks)) => {
                         next = after;
+                        seen_rollbacks = rollbacks;
+                        scripted_pos = 0;
                         rollback = Some(point.clone());
                         session.get_or_insert_with(|| {
                             shared.sessions.fetch_add(1, Ordering::SeqCst) + 1
@@ -588,37 +817,83 @@ async fn serve_chainsync(
                     continue;
                 }
 
-                let block = match chain.get(next) {
-                    Some(block) => block,
-                    None => {
-                        server.send_await_reply().await?;
-
-                        let block = chain.wait_for_block(next);
-
-                        match options.close_after_await {
-                            Some(delay) => match tokio::time::timeout(delay, block).await {
-                                Ok(block) => block,
-                                Err(_) => return Ok(()),
-                            },
-                            None => block.await,
+                if !options.scripted_chainsync.is_empty() {
+                    if let Some(step) = options.scripted_chainsync.get(scripted_pos) {
+                        scripted_pos += 1;
+                        match step {
+                            ChainSyncStep::RollForward(raw) => {
+                                let block = Block::from_raw(raw.clone());
+                                server.send_roll_forward(block.header, chain.tip()).await?;
+                                headers += 1;
+                                if shared.header_sent() {
+                                    return Ok(());
+                                }
+                            }
+                            ChainSyncStep::RollBackward(point) => {
+                                let wire = Point::try_from(point.clone())
+                                    .expect("scripted rollback point is Origin or Specific");
+                                server.send_roll_backward(wire, chain.tip()).await?;
+                            }
                         }
+                        continue;
                     }
-                };
 
-                server
-                    .send_roll_forward(block.header.clone(), chain.tip())
-                    .await?;
-
-                next += 1;
-                headers += 1;
-
-                if shared.header_sent() {
-                    return Ok(());
+                    server.send_await_reply().await?;
+                    std::future::pending::<()>().await;
                 }
 
-                if session == Some(1) && options.close_first_session_after_headers == Some(headers)
-                {
-                    return Ok(());
+                let update = match chain.next_update(next, seen_rollbacks) {
+                    ChainUpdate::AtTip {
+                        seen_rollbacks: latest,
+                    } => {
+                        seen_rollbacks = latest;
+                        server.send_await_reply().await?;
+
+                        let wait = chain.wait_for_update(next, seen_rollbacks);
+
+                        match options.close_after_await {
+                            Some(delay) => match tokio::time::timeout(delay, wait).await {
+                                Ok(update) => update,
+                                Err(_) => return Ok(()),
+                            },
+                            None => wait.await,
+                        }
+                    }
+                    update => update,
+                };
+
+                match update {
+                    ChainUpdate::Forward {
+                        block,
+                        seen_rollbacks: latest,
+                        tip,
+                    } => {
+                        seen_rollbacks = latest;
+                        server.send_roll_forward(block.header.clone(), tip).await?;
+                        next += 1;
+                        headers += 1;
+
+                        if shared.header_sent() {
+                            return Ok(());
+                        }
+
+                        if session == Some(1)
+                            && options.close_first_session_after_headers == Some(headers)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    ChainUpdate::Rollback {
+                        point,
+                        next: new_next,
+                        seen_rollbacks: latest,
+                        tip,
+                    } => {
+                        next = new_next;
+                        seen_rollbacks = latest;
+                        server.send_roll_backward(point, tip).await?;
+                    }
+                    ChainUpdate::AtTip { .. } => unreachable!("wait_for_update returns an update"),
                 }
             }
         }
@@ -638,6 +913,75 @@ async fn serve_blockfetch(
 
         let bodies = shared.chain.range(&from, &to, shared.options.corrupt_body);
         server.send_block_range(bodies).await?;
+    }
+
+    Ok(())
+}
+
+async fn serve_leiosfetch(
+    mut server: leiosfetch::Server,
+    shared: &Shared,
+) -> Result<(), leiosfetch::ServerError> {
+    while let Some(request) = server.recv_while_idle().await? {
+        if shared.stopped() {
+            return Ok(());
+        }
+
+        match request {
+            leiosfetch::ClientRequest::Block(point) => {
+                shared
+                    .leios_block_requests
+                    .lock()
+                    .unwrap()
+                    .push(point.clone());
+
+                if shared.options.stall_leios_fetch {
+                    std::future::pending::<()>().await;
+                }
+
+                let key = ChainPoint::from(point);
+                let Some(served) = shared.options.endorser_blocks.get(&key) else {
+                    return Ok(());
+                };
+
+                server.send_block(served.eb_bytes.clone()).await?;
+            }
+            leiosfetch::ClientRequest::BlockTxs(point, bitmaps) => {
+                shared
+                    .leios_txs_requests
+                    .lock()
+                    .unwrap()
+                    .push((point.clone(), bitmaps.clone()));
+
+                if shared.options.stall_leios_fetch || shared.options.stall_leios_fetch_txs {
+                    std::future::pending::<()>().await;
+                }
+
+                let key = ChainPoint::from(point);
+                let Some(served) = shared.options.endorser_blocks.get(&key) else {
+                    return Ok(());
+                };
+
+                let mut selected = Vec::new();
+                for (&window, &mask) in &bitmaps.0 {
+                    for bit in 0..64 {
+                        if (mask & (1u64 << (63 - bit))) != 0 {
+                            let index = usize::from(window) * 64 + bit;
+                            let Some(tx) = served.txs.get(index) else {
+                                return Ok(());
+                            };
+                            selected.push(tx.clone());
+                        }
+                    }
+                }
+
+                if selected.is_empty() {
+                    return Ok(());
+                }
+
+                server.send_block_txs(selected).await?;
+            }
+        }
     }
 
     Ok(())

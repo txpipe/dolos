@@ -12,6 +12,7 @@ Dolos speaks the Ouroboros **node-to-node** mini-protocols via Pallas:
 
 - **chainsync** — follows the upstream peer's chain, receiving block headers and rollback notifications as the tip advances.
 - **blockfetch** — fetches the full block bodies for the headers chainsync announced.
+- **leiosfetch** — negotiated at node-to-node version 16; fetches announced Leios endorser blocks and their transactions for blocks that carry a Leios certificate.
 
 ## Staged pipeline
 
@@ -33,11 +34,20 @@ flowchart LR
     submit -- "txsubmission" --> peer
 ```
 
-- **pull** (`pull.rs`) — drives chainsync and blockfetch. It validates header continuity (parent hash, slot order) against a chain fragment, fetches bodies, and emits `PullEvent::RollForward(block)` or `PullEvent::Rollback(point)`.
+- **pull** (`pull.rs`) — connects at node-to-node version 16 and drives chainsync, blockfetch, and leiosfetch. It validates header continuity (parent hash, slot order) against a chain fragment, records each header's endorser-block announcement and certificate flag, fetches bodies, fetches and inlines certified endorser blocks, and emits `PullEvent::RollForward(block)` or `PullEvent::Rollback(point)`.
 - **apply** (`apply.rs`) — consumes those events and applies them to the ledger via the domain's roll-forward / rollback entry points. It also triggers periodic housekeeping.
 - **submit** (`submit.rs`) — the reverse path: it takes transactions from the mempool and offers them to the upstream peer over the txsubmission protocol.
 
 On a local devnet, pull + apply are replaced by an `emulator` stage that produces blocks on an interval instead of fetching them from a peer.
+
+### Leios-certified blocks
+
+A Dijkstra block carrying a Leios certificate arrives over node-to-node blockfetch with an empty transaction list; its transactions belong to the endorser block announced in the previous block's header.
+
+- As headers arrive, pull keeps each header's `eb_references_announcement` and `block_body_contains_leios_cert` flag across the pending batch and a bounded window of recent blocks sent downstream, restoring the target's announcement on rollbacks.
+- After blockfetch and before forwarding a batch downstream, pull fetches the announced endorser block and its transactions (in bitmap requests bounded by declared byte size) over leiosfetch, checks their hashes and sizes against the announcement and reference map, and inlines the transactions into the certifying block's body.
+- Because inlining happens before `apply`, certified blocks stored in the WAL and archive hold those transactions and therefore differ from the empty-body node-to-node wire form (matching the inlined form served to local clients).
+- After a restart or reconnect, pull reads the intersection block's announcement from its WAL entry's block header, falling back to the archive when the WAL entry carries no block bytes (such as after a reset or bootstrap). If neither store holds that block and the next block carries a certificate, sync stops as stranded until storage is reset and restored.
 
 ## Applying a block (roll forward)
 

@@ -438,6 +438,7 @@ pub fn sync(
         limit,
         progress.clone(),
         domain.wal().clone(),
+        domain.archive().clone(),
     );
 
     let mut apply = apply::Stage::new(

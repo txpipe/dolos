@@ -489,7 +489,8 @@ fn certified_block_findings_reach_the_cli_report_and_exit_3() {
 
     let node = Node::new();
     let (previous, previous_body) = make_conway_block_with_prev(999, None, 0);
-    let (affected, body) = make_dijkstra_block_with_raw_txs(1_000, 1, previous.hash(), &[], true);
+    let (affected, body) =
+        make_dijkstra_block_with_raw_txs(1_000, 1, previous.hash(), &[], true, None);
     {
         let stores = node::open_data_stores(&node.config);
         let state = stores.state.start_writer().unwrap();

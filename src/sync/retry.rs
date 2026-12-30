@@ -11,7 +11,9 @@ use std::time::Duration;
 use dolos_core::config::RetryConfig;
 use gasket::framework::WorkerError;
 use pallas::network::facades;
-use pallas::network::miniprotocols::{blockfetch, chainsync, handshake, keepalive, txsubmission};
+use pallas::network::miniprotocols::{
+    blockfetch, chainsync, handshake, keepalive, leiosfetch, txsubmission,
+};
 use pallas::network::multiplexer;
 use tracing::{error, warn};
 
@@ -24,8 +26,9 @@ pub(super) struct Failure {
     /// Whether the peer refused the handshake: it serves another network, or
     /// shares no protocol version with dolos.
     refused: bool,
-    /// Whether the WAL holds one point alone, which the peer, past it, does
-    /// not hold: no retry can find an intersection.
+    /// Whether no retry can recover the store (for example, an unfindable
+    /// intersection or a certified block whose announcing predecessor is not
+    /// stored).
     stranded: bool,
 }
 
@@ -42,12 +45,16 @@ impl Failure {
         }
     }
 
-    /// An intersection no retry can find: the stage gives up at once.
+    /// A store condition no retry can recover: the stage gives up at once.
     pub fn stranded(cause: String) -> Self {
         Self {
             stranded: true,
             ..Self::message(cause)
         }
+    }
+
+    pub fn is_stranded(&self) -> bool {
+        self.stranded
     }
 
     /// A connection that failed, in its handshake or before it. Only a
@@ -80,17 +87,26 @@ impl fmt::Display for Failure {
 /// pallas's mini-protocol errors hold without naming it as their source.
 fn with_sources(error: &(dyn StdError + 'static)) -> String {
     let mut text = error.to_string();
-    let mut last = error;
+    let mut current = error;
 
-    while let Some(cause) = last.source() {
+    loop {
+        if let Some(plexer) = plexer_error(current) {
+            text.push_str(": ");
+            text.push_str(&describe_plexer(plexer));
+            break;
+        }
+
+        let Some(cause) = current.source() else {
+            break;
+        };
+
         text.push_str(": ");
+        if let Some(plexer) = cause.downcast_ref::<multiplexer::Error>() {
+            text.push_str(&describe_plexer(plexer));
+            break;
+        }
         text.push_str(&cause.to_string());
-        last = cause;
-    }
-
-    if let Some(plexer) = plexer_error(last) {
-        text.push_str(": ");
-        text.push_str(&describe_plexer(plexer));
+        current = cause;
     }
 
     text
@@ -102,6 +118,10 @@ fn plexer_error<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a multiplex
     }
 
     if let Some(blockfetch::ClientError::Plexer(inner)) = error.downcast_ref() {
+        return Some(inner);
+    }
+
+    if let Some(leiosfetch::ClientError::Plexer(inner)) = error.downcast_ref() {
         return Some(inner);
     }
 

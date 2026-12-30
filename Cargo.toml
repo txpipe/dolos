@@ -269,7 +269,7 @@ readme = "README.md"
 authors = ["TxPipe <hello@txpipe.io>"]
 
 [workspace.dependencies]
-pallas = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc", features = ["hardano", "phase2", "dijkstra"] }
+pallas = { git = "https://github.com/txpipe/pallas.git", rev = "ea497d5657eb4753fd2d5dda6517cf76306a47c5", features = ["hardano", "phase2", "dijkstra"] }
 # pallas = { git = "https://github.com/txpipe/pallas.git", rev = "a7b5a86", features = ["hardano", "phase2", "unstable"] }
 # pallas = { path = "../pallas/pallas", features = ["hardano", "phase2", "unstable"] }
 
@@ -347,9 +347,9 @@ pre-release-hook = [
 ]
 
 [patch.crates-io]
-pallas = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc" }
-pallas-addresses = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc" }
-pallas-crypto = { git = "https://github.com/txpipe/pallas.git", rev = "e96ff06e7181b96754de72425d0b8423e7296bbc" }
+pallas = { git = "https://github.com/txpipe/pallas.git", rev = "ea497d5657eb4753fd2d5dda6517cf76306a47c5" }
+pallas-addresses = { git = "https://github.com/txpipe/pallas.git", rev = "ea497d5657eb4753fd2d5dda6517cf76306a47c5" }
+pallas-crypto = { git = "https://github.com/txpipe/pallas.git", rev = "ea497d5657eb4753fd2d5dda6517cf76306a47c5" }
 
 [lints.clippy]
 result_large_err = "allow"
