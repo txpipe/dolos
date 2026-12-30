@@ -208,15 +208,24 @@ impl HeaderTracker {
 }
 
 /// Partition declared transaction byte sizes into contiguous index ranges
-/// summing to at most `max_bytes`. A single transaction larger than `max_bytes`
-/// is placed in its own range so fetching always makes progress.
-fn partition_tx_batches(sizes: &[u32], max_bytes: u64) -> Vec<Range<usize>> {
+/// summing to at most `max_bytes`, rejecting any single oversized transaction.
+fn partition_tx_batches(
+    sizes: &[u32],
+    max_bytes: u64,
+) -> Result<Vec<Range<usize>>, PullProtocolError> {
     let mut batches = Vec::new();
     let mut start = 0;
     let mut sum = 0u64;
 
     for (idx, &size) in sizes.iter().enumerate() {
         let size = u64::from(size);
+        if size > max_bytes {
+            return Err(PullProtocolError::TransactionTooLarge {
+                index: idx,
+                declared_bytes: size,
+                max_bytes,
+            });
+        }
         if start < idx && sum.saturating_add(size) > max_bytes {
             batches.push(start..idx);
             start = idx;
@@ -230,11 +239,19 @@ fn partition_tx_batches(sizes: &[u32], max_bytes: u64) -> Vec<Range<usize>> {
         batches.push(start..sizes.len());
     }
 
-    batches
+    Ok(batches)
 }
 
 #[derive(Debug, thiserror::Error)]
 enum PullProtocolError {
+    #[error(
+        "transaction {index} declares {declared_bytes} bytes, exceeding the leios-fetch request limit of {max_bytes} bytes"
+    )]
+    TransactionTooLarge {
+        index: usize,
+        declared_bytes: u64,
+        max_bytes: u64,
+    },
     #[error(
         "previous header {previous} announced no endorser block for certified block {certified}"
     )]
@@ -464,7 +481,8 @@ impl Worker {
         })?;
 
         let sizes: Vec<u32> = references.iter().map(|(_, size)| *size).collect();
-        let batches = partition_tx_batches(&sizes, MAX_LEIOS_TXS_REQUEST_BYTES);
+        let batches = partition_tx_batches(&sizes, MAX_LEIOS_TXS_REQUEST_BYTES)
+            .map_err(|error| self.lose("partitioning leios-fetch transactions failed", &error))?;
         let mut txs = Vec::with_capacity(references.len());
 
         for range in batches {
@@ -932,19 +950,23 @@ mod tests {
 
     #[test]
     fn partition_tx_batches_respects_limit_and_handles_edges() {
-        assert!(partition_tx_batches(&[], 500_000).is_empty());
+        assert!(partition_tx_batches(&[], 500_000).unwrap().is_empty());
         assert_eq!(
-            partition_tx_batches(&[300_000, 200_000, 1], 500_000),
+            partition_tx_batches(&[300_000, 200_000, 1], 500_000).unwrap(),
             [0..2, 2..3]
         );
         assert_eq!(
-            partition_tx_batches(&[300_000, 200_001], 500_000),
+            partition_tx_batches(&[300_000, 200_001], 500_000).unwrap(),
             [0..1, 1..2]
         );
-        assert_eq!(
+        assert!(matches!(
             partition_tx_batches(&[100, 600_000, 100], 500_000),
-            [0..1, 1..2, 2..3]
-        );
+            Err(PullProtocolError::TransactionTooLarge {
+                index: 1,
+                declared_bytes: 600_000,
+                max_bytes: 500_000,
+            })
+        ));
     }
 
     #[test]

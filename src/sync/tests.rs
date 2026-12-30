@@ -2506,7 +2506,7 @@ fn a_restarted_pull_reads_the_announcement_from_wal_then_from_archive() {
     let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
     let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
 
-    for reset_wal in [false, true] {
+    for (reset_wal, wal_only) in [(false, false), (true, false), (false, true)] {
         let temp = tempfile::tempdir().unwrap();
         let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
 
@@ -2546,6 +2546,14 @@ fn a_restarted_pull_reads_the_announcement_from_wal_then_from_archive() {
                 .is_empty());
         }
 
+        if wal_only {
+            domain
+                .archive()
+                .truncate_front(&ChainPoint::Origin)
+                .unwrap();
+            assert!(domain.archive().get_block_by_slot(&1).unwrap().is_none());
+        }
+
         // Restart the pull stage against a peer now holding the certifying block.
         let peer_next = peer(PeerOptions {
             custom_blocks: vec![b1.clone(), b2.clone()],
@@ -2566,7 +2574,7 @@ fn a_restarted_pull_reads_the_announcement_from_wal_then_from_archive() {
 
         assert!(
             progress.succeeded(SyncLimit::CatchUp),
-            "reset_wal={reset_wal}: {:?}",
+            "reset_wal={reset_wal}, wal_only={wal_only}: {:?}",
             progress.upstream_failure()
         );
         assert_eq!(state_cursor(&domain), Some(p2.clone()));
@@ -2701,34 +2709,109 @@ fn a_certified_block_fetches_transactions_in_500kb_bitmap_batches() {
     use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
     use dolos_testing::peer::ServedEndorserBlock;
 
+    for tx_count in [40u8, 80] {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+        // Forty transactions stay in bitmap window 0; eighty require a second
+        // window. Each transaction is about 15 KB.
+        let mut hashes = Vec::with_capacity(usize::from(tx_count));
+        let mut raw_txs = Vec::with_capacity(usize::from(tx_count));
+        for i in 0..tx_count {
+            let (h, raw) = make_dijkstra_raw_tx(vec![], i.wrapping_add(1), 2_000_000, 15_000);
+            hashes.push(h);
+            raw_txs.push(raw);
+        }
+
+        let refs: Vec<&[u8]> = raw_txs.iter().map(Vec::as_slice).collect();
+        let (eb_bytes, announcement) = make_endorser_block(&refs);
+
+        let (p1, b1) =
+            make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+        let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+        let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+
+        let peer = peer(PeerOptions {
+            custom_blocks: vec![b1, b2],
+            endorser_blocks: [(
+                eb_key,
+                ServedEndorserBlock {
+                    eb_bytes,
+                    txs: raw_txs.clone(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+
+        let (progress, stages) = catch_up(&config, &peer, &domain);
+        stages.teardown();
+
+        assert!(
+            progress.succeeded(SyncLimit::CatchUp),
+            "{:?}",
+            progress.upstream_failure()
+        );
+        assert_eq!(state_cursor(&domain), Some(p2));
+        assert_eq!(archived_tx_hashes(&domain, 2), hashes);
+
+        let reqs = peer.leios_txs_requests();
+        assert_eq!(
+            reqs.len(),
+            if tx_count == 40 { 2 } else { 3 },
+            "unexpected <=500KB bitmap requests for {tx_count} transactions: {reqs:?}"
+        );
+
+        let mut seen_indices = Vec::new();
+        for (_, bitmaps) in &reqs {
+            let mut batch_bytes = 0u64;
+            for (&window, &mask) in &bitmaps.0 {
+                for bit in 0..64 {
+                    if (mask & (1u64 << (63 - bit))) != 0 {
+                        let index = usize::from(window) * 64 + bit;
+                        seen_indices.push(index);
+                        batch_bytes += raw_txs[index].len() as u64;
+                    }
+                }
+            }
+            assert!(
+                batch_bytes <= 500_000,
+                "batch exceeded 500KB: {batch_bytes}"
+            );
+        }
+        assert_eq!(seen_indices, (0..usize::from(tx_count)).collect_vec());
+        if tx_count > 64 {
+            assert!(reqs
+                .iter()
+                .any(|(_, bitmaps)| bitmaps.0.keys().any(|&window| window > 0)));
+        }
+    }
+}
+
+#[test]
+fn an_oversized_leios_transaction_is_rejected_before_requesting_it() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
     let temp = tempfile::tempdir().unwrap();
     let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
-
-    // 40 transactions of ~15 KB each (~600 KB total) must split across at least
-    // two LeiosFetch bitmap requests of at most 500,000 bytes each.
-    let mut hashes = Vec::with_capacity(40);
-    let mut raw_txs = Vec::with_capacity(40);
-    for i in 0..40u8 {
-        let (h, raw) = make_dijkstra_raw_tx(vec![], i.wrapping_add(1), 2_000_000, 15_000);
-        hashes.push(h);
-        raw_txs.push(raw);
-    }
-
-    let refs: Vec<&[u8]> = raw_txs.iter().map(Vec::as_slice).collect();
-    let (eb_bytes, announcement) = make_endorser_block(&refs);
-
+    let (_, raw_tx) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 500_000);
+    assert!(raw_tx.len() > 500_000);
+    let (eb_bytes, announcement) = make_endorser_block(&[&raw_tx]);
     let (p1, b1) =
         make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
     let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
-    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+    let (_, b3) = make_dijkstra_block_with_raw_txs(3, 3, p2.hash(), &[], false, None);
+    domain.roll_forward(b1.clone()).unwrap();
 
     let peer = peer(PeerOptions {
-        custom_blocks: vec![b1, b2],
+        custom_blocks: vec![b1, b2, b3],
         endorser_blocks: [(
-            eb_key,
+            ChainPoint::Specific(1, announcement.eb_hash),
             ServedEndorserBlock {
                 eb_bytes,
-                txs: raw_txs.clone(),
+                txs: vec![raw_tx],
             },
         )]
         .into_iter()
@@ -2737,41 +2820,66 @@ fn a_certified_block_fetches_transactions_in_500kb_bitmap_batches() {
     });
 
     let (progress, stages) = catch_up(&config, &peer, &domain);
+    assert!(stages.ended("pull"));
+    stages.teardown();
+    let failure = progress
+        .upstream_failure()
+        .expect("oversized reference refused");
+    assert!(!failure.stranded, "{failure}");
+    assert!(
+        failure
+            .message
+            .contains("exceeding the leios-fetch request limit"),
+        "{failure}"
+    );
+    assert_eq!(peer.leios_block_requests().len(), 1);
+    assert!(peer.leios_txs_requests().is_empty());
+    assert_eq!(state_cursor(&domain), Some(p1.clone()));
+    assert_eq!(wal_tip(&domain), Some(p1));
+    assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+    assert!(domain.archive().get_block_by_slot(&3).unwrap().is_none());
+}
+
+#[test]
+fn a_leios_fetch_connection_error_retries_and_keeps_the_certifying_batch_uncommitted() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(2));
+    let (_, raw_tx) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (_, announcement) = make_endorser_block(&[&raw_tx]);
+    let (p1, b1) = make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let (_, b3) = make_dijkstra_block_with_raw_txs(3, 3, p2.hash(), &[], false, None);
+    domain.roll_forward(b1.clone()).unwrap();
+
+    // The fixture closes the session when the requested endorser block is absent.
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2, b3],
+        ..Default::default()
+    });
+    let (progress, stages) = catch_up(&config, &peer, &domain);
+    assert!(stages.ended("pull"));
     stages.teardown();
 
+    let failure = progress
+        .upstream_failure()
+        .expect("client error recorded after retries");
+    assert!(!failure.stranded, "{failure}");
     assert!(
-        progress.succeeded(SyncLimit::CatchUp),
-        "{:?}",
-        progress.upstream_failure()
+        failure.message.contains("leios-fetch endorser block"),
+        "{failure}"
     );
-    assert_eq!(state_cursor(&domain), Some(p2));
-    assert_eq!(archived_tx_hashes(&domain, 2), hashes);
-
-    let reqs = peer.leios_txs_requests();
-    assert_eq!(
-        reqs.len(),
-        2,
-        "expected two <=500KB bitmap requests: {reqs:?}"
+    assert!(
+        failure.message.contains("the connection closed"),
+        "{failure}"
     );
-
-    let mut seen_indices = Vec::new();
-    for (_, bitmaps) in &reqs {
-        let mut batch_bytes = 0u64;
-        for (&window, &mask) in &bitmaps.0 {
-            for bit in 0..64 {
-                if (mask & (1u64 << (63 - bit))) != 0 {
-                    let index = usize::from(window) * 64 + bit;
-                    seen_indices.push(index);
-                    batch_bytes += raw_txs[index].len() as u64;
-                }
-            }
-        }
-        assert!(
-            batch_bytes <= 500_000,
-            "batch exceeded 500KB: {batch_bytes}"
-        );
-    }
-    assert_eq!(seen_indices, (0..40).collect_vec());
+    assert_eq!(peer.intersects(), 3);
+    assert_eq!(peer.leios_block_requests().len(), 3);
+    assert_eq!(state_cursor(&domain), Some(p1.clone()));
+    assert_eq!(wal_tip(&domain), Some(p1));
+    assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+    assert!(domain.archive().get_block_by_slot(&3).unwrap().is_none());
 }
 
 #[test]
