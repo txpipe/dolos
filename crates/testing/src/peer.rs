@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -108,6 +108,8 @@ pub struct PeerOptions {
     pub endorser_blocks: BTreeMap<ChainPoint, ServedEndorserBlock>,
     /// Offer only N2N v7..v14 in the handshake, refusing v16 clients.
     pub refuse_v16: bool,
+    /// Offer no N2N versions in the handshake, refusing every client.
+    pub refuse_all_versions: bool,
     /// Hold LeiosFetch `Block` and `BlockTxs` requests open without replying.
     pub stall_leios_fetch: bool,
     /// Hold LeiosFetch `BlockTxs` requests open without replying while still
@@ -384,6 +386,9 @@ impl Chain {
 struct Shared {
     chain: Chain,
     options: PeerOptions,
+    refuse_v16: AtomicBool,
+    handshakes: AtomicUsize,
+    negotiated_versions: Mutex<Vec<u64>>,
     next_requests: AtomicUsize,
     headers_sent: AtomicUsize,
     intersects: AtomicUsize,
@@ -443,6 +448,9 @@ impl PeerFixture {
         let shared = Arc::new(Shared {
             chain: Chain::new(&options),
             options: options.clone(),
+            refuse_v16: AtomicBool::new(options.refuse_v16),
+            handshakes: AtomicUsize::new(0),
+            negotiated_versions: Mutex::new(Vec::new()),
             next_requests: AtomicUsize::new(0),
             headers_sent: AtomicUsize::new(0),
             intersects: AtomicUsize::new(0),
@@ -545,6 +553,22 @@ impl PeerFixture {
     /// Truncate the peer's chain back to `point` and notify active sessions.
     pub fn roll_back_to(&self, point: &ChainPoint) {
         self.shared.chain.roll_back_to(point);
+    }
+
+    /// Whether the peer refuses N2N version 16 on subsequent handshakes.
+    pub fn set_refuse_v16(&self, refuse: bool) {
+        self.shared.refuse_v16.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Number of handshake attempts received so far, across connections.
+    pub fn handshakes(&self) -> usize {
+        self.shared.handshakes.load(Ordering::SeqCst)
+    }
+
+    /// Node-to-node protocol version negotiated on each accepted handshake, in
+    /// order.
+    pub fn negotiated_versions(&self) -> Vec<u64> {
+        self.shared.negotiated_versions.lock().unwrap().clone()
     }
 
     /// Every LeiosFetch `BlockRequest` point received, in order.
@@ -677,13 +701,23 @@ impl FixtureServer {
 async fn handshake((bearer, socket): (Bearer, Option<TcpStream>), magic: u64, shared: Arc<Shared>) {
     let mut peer = FixtureServer::new(bearer);
 
-    let mut versions = VersionTable::v7_and_above(magic);
-    if !shared.options.refuse_v16 {
-        versions.values.extend(VersionTable::only_v16(magic).values);
-    }
+    shared.handshakes.fetch_add(1, Ordering::SeqCst);
+
+    let versions = if shared.options.refuse_all_versions {
+        VersionTable {
+            values: Default::default(),
+        }
+    } else {
+        let mut versions = VersionTable::v7_and_above(magic);
+        if !shared.refuse_v16.load(Ordering::SeqCst) {
+            versions.values.extend(VersionTable::only_v16(magic).values);
+        }
+        versions
+    };
 
     match peer.handshake.handshake_negotiated(versions).await {
-        Ok(Some(_)) => {
+        Ok(Some((version, _))) => {
+            shared.negotiated_versions.lock().unwrap().push(version);
             session(peer, &shared).await;
 
             if let Some(socket) = socket {
