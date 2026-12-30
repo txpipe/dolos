@@ -888,6 +888,7 @@ fn a_peer_of_another_network_is_given_up_in_the_handshake() {
         .upstream_failure()
         .expect("the upstream was given up");
     assert!(failure.refused, "{failure}");
+    assert_eq!(mainnet.handshakes(), 1);
     assert!(
         failure
             .message
@@ -2909,12 +2910,75 @@ fn a_certified_block_without_a_previous_announcement_fails_naming_both_points() 
 }
 
 #[test]
-fn a_peer_that_refuses_v16_is_a_refused_handshake() {
+fn a_peer_that_refuses_v16_falls_back_below_16_and_syncs() {
     let temp = tempfile::tempdir().unwrap();
     let (config, domain) = domain_over(temp.path(), no_backoff(0));
 
     let peer = peer(PeerOptions {
         initial_blocks: 5,
+        produce_every: Some(Duration::from_millis(20)),
+        refuse_v16: true,
+        ..Default::default()
+    });
+
+    let (progress, stages) = start(&config, &peer, SyncLimit::Follow, &domain);
+
+    wait_until(
+        "the node follows past block 8",
+        Duration::from_secs(30),
+        || state_cursor(&domain).is_some_and(|c| c.slot() >= 8) || stages.any_ended(),
+    );
+    assert!(
+        !stages.any_ended(),
+        "sync failed: {:?}",
+        progress.upstream_failure()
+    );
+    stages.teardown();
+
+    let versions = peer.negotiated_versions();
+    assert!(!versions.is_empty());
+    assert!(
+        versions.iter().all(|&v| v == 14),
+        "expected only v14 sessions, got {versions:?}"
+    );
+    assert!(
+        peer.handshakes() > versions.len(),
+        "expected rejected v16 handshake before fallback: {} handshakes, {versions:?}",
+        peer.handshakes()
+    );
+}
+
+#[test]
+fn a_certified_block_on_a_session_below_v16_loses_the_session_and_commits_nothing() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = dijkstra_domain(temp.path(), no_backoff(0));
+
+    let (tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let (_p3, b3) = make_dijkstra_block_with_raw_txs(3, 3, p2.hash(), &[], false, None);
+
+    domain.roll_forward(b1.clone()).unwrap();
+    assert_eq!(state_cursor(&domain), Some(p1.clone()));
+
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2, b3],
+        endorser_blocks: [(
+            eb_key,
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: vec![tx_a],
+            },
+        )]
+        .into_iter()
+        .collect(),
         refuse_v16: true,
         ..Default::default()
     });
@@ -2923,16 +2987,167 @@ fn a_peer_that_refuses_v16_is_a_refused_handshake() {
     assert!(stages.ended("pull"));
     stages.teardown();
 
+    assert!(!progress.succeeded(SyncLimit::CatchUp));
+    assert_eq!(peer.negotiated_versions(), [14]);
+    assert_eq!(peer.handshakes(), 2);
+    assert!(peer.leios_block_requests().is_empty());
+
     let failure = progress
         .upstream_failure()
         .expect("the upstream was given up");
-    assert!(failure.refused, "{failure}");
-    assert!(
-        failure
-            .message
-            .ends_with("connecting: handshake version not accepted"),
-        "{failure}"
+    assert!(!failure.stranded, "{failure}");
+    assert!(!failure.refused, "{failure}");
+    assert!(failure.message.contains(&p2.to_string()), "{failure}");
+    assert!(failure.message.contains("14"), "{failure}");
+
+    assert_eq!(state_cursor(&domain), Some(p1.clone()));
+    assert_eq!(wal_tip(&domain), Some(p1));
+    assert!(domain.archive().get_block_by_slot(&2).unwrap().is_none());
+    assert!(domain.archive().get_block_by_slot(&3).unwrap().is_none());
+    assert!(domain
+        .state()
+        .get_utxos(vec![TxoRef(tx_a_hash, 0)])
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_peer_that_refuses_both_v16_and_earlier_versions_is_a_refused_handshake() {
+    let cases = [
+        (
+            "wrong magic without v16",
+            764824073,
+            PeerOptions {
+                initial_blocks: 5,
+                refuse_v16: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "no overlapping versions",
+            PREVIEW_MAGIC,
+            PeerOptions {
+                initial_blocks: 5,
+                refuse_all_versions: true,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, magic, options) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, domain) = domain_over(temp.path(), no_backoff(0));
+        let peer = PeerFixture::start("127.0.0.1:0", magic, options).unwrap();
+
+        let (progress, stages) = catch_up(&config, &peer, &domain);
+        assert!(stages.ended("pull"), "{label}");
+        stages.teardown();
+
+        let failure = progress
+            .upstream_failure()
+            .unwrap_or_else(|| panic!("{label}: expected upstream failure"));
+        assert!(failure.refused, "{label}: {failure}");
+        assert!(
+            failure
+                .message
+                .ends_with("connecting: handshake version not accepted"),
+            "{label}: {failure}"
+        );
+        assert_eq!(peer.handshakes(), 2, "{label}");
+        assert!(peer.negotiated_versions().is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn a_reconnecting_pull_tries_v16_first_and_uses_it_after_peer_upgrade() {
+    use dolos_testing::blocks::{make_dijkstra_block_with_raw_txs, make_endorser_block};
+    use dolos_testing::peer::ServedEndorserBlock;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (mut config, domain) = dijkstra_domain(temp.path(), backing_off(3, 1, 1));
+    config.sync.pull_batch_size = 1;
+
+    let (tx_a_hash, tx_a) = make_dijkstra_raw_tx(vec![], 1, 5_000_000, 0);
+    let (eb_bytes, announcement) = make_endorser_block(&[&tx_a]);
+
+    let (p1, b1) =
+        make_dijkstra_block_with_raw_txs(1, 1, None, &[], false, Some(announcement.clone()));
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(2, 2, p1.hash(), &[], true, None);
+    let (p3, b3) = make_dijkstra_block_with_raw_txs(3, 3, p2.hash(), &[], false, None);
+
+    let eb_key = ChainPoint::Specific(1, announcement.eb_hash);
+    let peer = peer(PeerOptions {
+        custom_blocks: vec![b1, b2, b3],
+        endorser_blocks: [(
+            eb_key,
+            ServedEndorserBlock {
+                eb_bytes,
+                txs: vec![tx_a],
+            },
+        )]
+        .into_iter()
+        .collect(),
+        refuse_v16: true,
+        ..Default::default()
+    });
+
+    let (progress, stages) = start(&config, &peer, SyncLimit::CatchUp, &domain);
+
+    wait_until(
+        "block 1 is committed at version 14",
+        Duration::from_secs(30),
+        || state_cursor(&domain).as_ref() == Some(&p1) || stages.any_ended(),
     );
+    assert!(
+        !stages.any_ended(),
+        "sync failed before upgrade: {:?}",
+        progress.upstream_failure()
+    );
+
+    peer.set_refuse_v16(false);
+
+    wait_until("the catch-up ends", Duration::from_secs(30), || {
+        stages.any_ended()
+    });
+    stages.teardown();
+
+    assert!(
+        progress.succeeded(SyncLimit::CatchUp),
+        "{:?}",
+        progress.upstream_failure()
+    );
+    assert_eq!(state_cursor(&domain), Some(p3));
+    assert_eq!(archived_tx_hashes(&domain, 2), [tx_a_hash]);
+
+    let versions = peer.negotiated_versions();
+    assert_eq!(versions.first(), Some(&14), "{versions:?}");
+    assert_eq!(versions.last(), Some(&16), "{versions:?}");
+}
+
+#[test]
+fn a_pull_session_the_peer_closed_closes_its_connection() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, domain) = domain_over(temp.path(), backing_off(20, 1, 1));
+
+    let peer = peer(PeerOptions {
+        initial_blocks: 20,
+        close_at_first_request: true,
+        close_with_fin: true,
+        ..Default::default()
+    });
+
+    let (_progress, stages) = start(&config, &peer, SyncLimit::CatchUp, &domain);
+
+    wait_until(
+        "the node closed the first three sessions",
+        Duration::from_secs(30),
+        || peer.closed_by_node() >= 3 || stages.any_ended(),
+    );
+
+    let ended = stages.any_ended();
+    stages.teardown();
+
+    assert!(!ended, "the pull stage gave up first");
 }
 
 #[test]

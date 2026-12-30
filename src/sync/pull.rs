@@ -10,9 +10,22 @@ use gasket::framework::*;
 use itertools::Itertools;
 use pallas::ledger::primitives::dijkstra::EbReferencesAnnouncement;
 use pallas::ledger::traverse::{leios, MultiEraBlock, MultiEraHeader};
-use pallas::network::facades::LeiosPeerClient;
+use pallas::network::facades::{
+    self, KeepAliveLoop, LeiosPeerClient, PeerClient, DEFAULT_KEEP_ALIVE_INTERVAL_SEC,
+};
 use pallas::network::miniprotocols::chainsync::{HeaderContent, NextResponse, Tip};
-use pallas::network::miniprotocols::{leiosfetch, Point};
+use pallas::network::miniprotocols::handshake::{
+    self,
+    n2n::{VersionTable, PROTOCOL_V16},
+    Confirmation, RefuseReason, VersionNumber,
+};
+use pallas::network::miniprotocols::{
+    blockfetch, chainsync, keepalive, leiosfetch, peersharing, txsubmission, Point,
+    PROTOCOL_N2N_BLOCK_FETCH, PROTOCOL_N2N_CHAIN_SYNC, PROTOCOL_N2N_HANDSHAKE,
+    PROTOCOL_N2N_KEEP_ALIVE, PROTOCOL_N2N_LEIOS_FETCH, PROTOCOL_N2N_PEER_SHARING,
+    PROTOCOL_N2N_TX_SUBMISSION,
+};
+use pallas::network::multiplexer::{self, Bearer};
 use tracing::{debug, info, warn};
 
 use super::metrics::UpstreamSessions;
@@ -267,6 +280,159 @@ enum PullProtocolError {
         expected: usize,
         actual: usize,
     },
+    #[error(
+        "certified block {point} requires node-to-node version 16 for leios-fetch, but this session negotiated version {version}"
+    )]
+    CertifiedBlockRequiresV16 {
+        point: ChainPoint,
+        version: VersionNumber,
+    },
+}
+
+enum PeerClientKind {
+    Leios(LeiosPeerClient),
+    Standard(PeerClient),
+}
+
+struct PeerSession {
+    client: PeerClientKind,
+    version: VersionNumber,
+}
+
+enum HandshakeConnectError {
+    Rejected(RefuseReason),
+    Other(facades::Error),
+}
+
+async fn connect_with_versions(
+    addr: &str,
+    versions: VersionTable,
+    with_leios: bool,
+) -> Result<PeerSession, HandshakeConnectError> {
+    let bearer = Bearer::connect_tcp(addr)
+        .await
+        .map_err(|err| HandshakeConnectError::Other(facades::Error::ConnectFailure(err)))?;
+
+    let mut plexer = multiplexer::Plexer::new(bearer);
+
+    let hs_channel = plexer.subscribe_client(PROTOCOL_N2N_HANDSHAKE);
+    let cs_channel = plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC);
+    let bf_channel = plexer.subscribe_client(PROTOCOL_N2N_BLOCK_FETCH);
+    let txsub_channel = plexer.subscribe_client(PROTOCOL_N2N_TX_SUBMISSION);
+    let ps_channel = plexer.subscribe_client(PROTOCOL_N2N_PEER_SHARING);
+    let ka_channel = plexer.subscribe_client(PROTOCOL_N2N_KEEP_ALIVE);
+    let leios_channel = with_leios.then(|| plexer.subscribe_client(PROTOCOL_N2N_LEIOS_FETCH));
+
+    let plexer = plexer.spawn();
+
+    let mut handshake = handshake::N2NClient::new(hs_channel);
+    let version = match handshake.handshake(versions).await {
+        Ok(Confirmation::Accepted(version, _)) => version,
+        Ok(Confirmation::Rejected(reason)) => {
+            plexer.abort().await;
+            return Err(HandshakeConnectError::Rejected(reason));
+        }
+        Ok(Confirmation::QueryReply(_)) => {
+            plexer.abort().await;
+            return Err(HandshakeConnectError::Other(
+                facades::Error::HandshakeProtocol(handshake::Error::InvalidInbound),
+            ));
+        }
+        Err(err) => {
+            plexer.abort().await;
+            return Err(HandshakeConnectError::Other(
+                facades::Error::HandshakeProtocol(err),
+            ));
+        }
+    };
+
+    let keepalive = KeepAliveLoop::client(
+        keepalive::Client::new(ka_channel),
+        Duration::from_secs(DEFAULT_KEEP_ALIVE_INTERVAL_SEC),
+    )
+    .spawn();
+
+    let client = match leios_channel {
+        Some(channel) if version >= PROTOCOL_V16 => PeerClientKind::Leios(LeiosPeerClient {
+            plexer,
+            keepalive,
+            chainsync: chainsync::Client::new(cs_channel),
+            blockfetch: blockfetch::Client::new(bf_channel),
+            txsubmission: txsubmission::Client::new(txsub_channel),
+            peersharing: peersharing::Client::new(ps_channel),
+            leiosfetch: leiosfetch::Client::new(channel),
+        }),
+        _ => PeerClientKind::Standard(PeerClient {
+            plexer,
+            keepalive,
+            chainsync: chainsync::Client::new(cs_channel),
+            blockfetch: blockfetch::Client::new(bf_channel),
+            txsubmission: txsubmission::Client::new(txsub_channel),
+            peersharing: peersharing::Client::new(ps_channel),
+        }),
+    };
+
+    Ok(PeerSession { client, version })
+}
+
+impl PeerSession {
+    async fn connect(addr: &str, magic: u64) -> Result<Self, facades::Error> {
+        match connect_with_versions(addr, VersionTable::only_v16(magic), true).await {
+            Ok(session) => Ok(session),
+            Err(HandshakeConnectError::Rejected(RefuseReason::VersionMismatch(offered))) => {
+                debug!(
+                    address = addr,
+                    ?offered,
+                    "peer refused N2N version 16 with version mismatch, retrying with earlier versions"
+                );
+                match connect_with_versions(addr, VersionTable::v7_and_above(magic), false).await {
+                    Ok(session) => Ok(session),
+                    Err(HandshakeConnectError::Rejected(reason)) => {
+                        warn!(address = addr, ?reason, "handshake refused");
+                        Err(facades::Error::IncompatibleVersion)
+                    }
+                    Err(HandshakeConnectError::Other(err)) => Err(err),
+                }
+            }
+            Err(HandshakeConnectError::Rejected(reason)) => {
+                warn!(address = addr, ?reason, "handshake refused");
+                Err(facades::Error::IncompatibleVersion)
+            }
+            Err(HandshakeConnectError::Other(err)) => Err(err),
+        }
+    }
+
+    fn version(&self) -> VersionNumber {
+        self.version
+    }
+
+    fn chainsync(&mut self) -> &mut chainsync::N2NClient {
+        match &mut self.client {
+            PeerClientKind::Leios(client) => client.chainsync(),
+            PeerClientKind::Standard(client) => client.chainsync(),
+        }
+    }
+
+    fn blockfetch(&mut self) -> &mut blockfetch::Client {
+        match &mut self.client {
+            PeerClientKind::Leios(client) => client.blockfetch(),
+            PeerClientKind::Standard(client) => client.blockfetch(),
+        }
+    }
+
+    fn leiosfetch(&mut self) -> Option<&mut leiosfetch::Client> {
+        match &mut self.client {
+            PeerClientKind::Leios(client) => Some(client.leiosfetch()),
+            PeerClientKind::Standard(_) => None,
+        }
+    }
+
+    async fn abort(self) {
+        match self.client {
+            PeerClientKind::Leios(client) => client.abort().await,
+            PeerClientKind::Standard(client) => client.abort().await,
+        }
+    }
 }
 
 enum OpenError {
@@ -292,7 +458,8 @@ pub enum WorkUnit {
 }
 
 pub struct Worker {
-    peer_session: LeiosPeerClient,
+    /// The session, until the worker's teardown aborts it.
+    peer_session: Option<PeerSession>,
     headers: HeaderTracker,
     /// The tip the peer reported last.
     tip: ChainPoint,
@@ -305,6 +472,11 @@ pub struct Worker {
 }
 
 impl Worker {
+    fn session(&mut self) -> &mut PeerSession {
+        self.peer_session
+            .as_mut()
+            .expect("the session is open until teardown")
+    }
     /// Note why the session failed, for the stage to reconnect or give up.
     fn lose(&mut self, what: &str, error: &(dyn std::error::Error + 'static)) -> WorkerError {
         self.lost = Some(Failure::new(what, error));
@@ -325,7 +497,7 @@ impl Worker {
         &mut self,
         stage: &Stage,
     ) -> Result<NextResponse<HeaderContent>, WorkerError> {
-        let client = self.peer_session.chainsync();
+        let client = self.session().chainsync();
 
         let next = if client.has_agency() {
             client.request_next().await
@@ -436,6 +608,17 @@ impl Worker {
         body: BlockBody,
         stage: &Stage,
     ) -> Result<BlockBody, WorkerError> {
+        let version = self.session().version();
+        if self.session().leiosfetch().is_none() {
+            return Err(self.lose(
+                "leios-fetch unavailable",
+                &PullProtocolError::CertifiedBlockRequiresV16 {
+                    point: block_point.clone(),
+                    version,
+                },
+            ));
+        }
+
         let announcement = match &prev.announcement {
             Announcement::Known(Some(announcement)) => announcement,
             Announcement::Known(None) => {
@@ -464,7 +647,10 @@ impl Worker {
 
         let reply = tokio::time::timeout(
             timeout,
-            self.peer_session.leiosfetch().fetch_block(eb_point.clone()),
+            self.session()
+                .leiosfetch()
+                .expect("checked leios-fetch availability")
+                .fetch_block(eb_point.clone()),
         )
         .await;
         let eb_bytes = self.finish_leios(
@@ -491,8 +677,9 @@ impl Worker {
 
             let reply = tokio::time::timeout(
                 timeout,
-                self.peer_session
+                self.session()
                     .leiosfetch()
+                    .expect("checked leios-fetch availability")
                     .fetch_block_txs(eb_point.clone(), bitmaps),
             )
             .await;
@@ -544,19 +731,30 @@ impl Worker {
         batch: PendingBatch,
         stage: &mut Stage,
     ) -> Result<(), WorkerError> {
+        if self.session().leiosfetch().is_none() {
+            if let Some(certified) = batch.blocks.iter().find(|block| block.has_leios_cert) {
+                let version = self.session().version();
+                let point = certified.point.clone();
+                return Err(self.lose(
+                    "leios-fetch unavailable",
+                    &PullProtocolError::CertifiedBlockRequiresV16 { point, version },
+                ));
+            }
+        }
+
         let to_pallas = |cp: &ChainPoint| -> Point {
             Point::try_from(cp.clone()).expect("pending points are always Specific")
         };
 
         let fetched = match batch.blocks.as_slice() {
             [single] => self
-                .peer_session
+                .session()
                 .blockfetch()
                 .fetch_single(to_pallas(&single.point))
                 .await
                 .map(|block| vec![block]),
             [first, .., last] => {
-                self.peer_session
+                self.session()
                     .blockfetch()
                     .fetch_range((to_pallas(&first.point), to_pallas(&last.point)))
                     .await
@@ -614,7 +812,7 @@ impl Worker {
             PullResult::Empty => (),
         }
 
-        if !self.peer_session.chainsync().has_agency() {
+        if !self.session().chainsync().has_agency() {
             self.deliver(stage);
 
             // An answer at the tip is progress once the stores hold that tip;
@@ -637,20 +835,22 @@ impl Worker {
         stage.progress.note_upstream_tip(tip.0.slot_or_default());
     }
 
-    /// Connect to the peer at node-to-node version 16 and find the
+    /// Connect to the peer — trying node-to-node version 16 first and falling
+    /// back to earlier versions on a version mismatch — and find the
     /// intersection: one attempt.
     async fn open(stage: &Stage, candidates: Candidates) -> Result<Self, OpenError> {
         let Candidates { points, lone } = candidates;
 
         debug!("connecting to peer");
 
-        let mut peer_session = LeiosPeerClient::connect(&stage.peer_address, stage.network_magic)
+        let mut peer_session = PeerSession::connect(&stage.peer_address, stage.network_magic)
             .await
             .map_err(|error| OpenError::Upstream(Failure::connecting(&error)))?;
 
         info!(
             address = stage.peer_address,
             magic = stage.network_magic,
+            version = peer_session.version(),
             "connected to peer"
         );
 
@@ -690,7 +890,7 @@ impl Worker {
         };
 
         Ok(Self {
-            peer_session,
+            peer_session: Some(peer_session),
             headers: HeaderTracker::start(intersection, announcement),
             tip,
             delivered: false,
@@ -731,7 +931,7 @@ impl gasket::framework::Worker<Stage> for Worker {
             std::future::pending::<()>().await;
         }
 
-        let client = self.peer_session.chainsync();
+        let client = self.session().chainsync();
 
         if client.has_agency() {
             debug!("should request next batch of blocks");
@@ -767,6 +967,14 @@ impl gasket::framework::Worker<Stage> for Worker {
         }
 
         Err(WorkerError::Restart)
+    }
+
+    async fn teardown(&mut self) -> Result<(), WorkerError> {
+        if let Some(session) = self.peer_session.take() {
+            session.abort().await;
+        }
+
+        Ok(())
     }
 }
 
