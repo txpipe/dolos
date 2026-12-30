@@ -492,6 +492,14 @@ impl dolos_core::ChainLogic for CardanoLogic {
 
         let block = decode_supported_block(raw)?;
 
+        let view = block.view();
+        if pallas::ledger::traverse::leios::is_empty_certified_block(view) {
+            return Err(ChainError::CertifiedBlockWithoutTransactions {
+                slot: view.slot(),
+                hash: view.hash(),
+            });
+        }
+
         let work = self.work.take().expect("work buffer is initialized");
 
         let new_work = work.receive_block(block, &self.cache.eras, self.cache.stability_window);

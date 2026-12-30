@@ -1453,3 +1453,273 @@ fn phase_two_invalid_dijkstra_donation_is_not_counted() {
     assert_eq!(domain.rollback(&valid_point).unwrap(), 1);
     assert_eq!(snapshot_domain(&domain), before_invalid);
 }
+
+#[test]
+fn empty_certified_block_refused_on_import_commits_predecessors() {
+    let genesis = Arc::new(preview_at_protocol_12());
+    let domain = ToyDomain::new_with_genesis(genesis.clone(), None, None);
+    let reference = ToyDomain::new_with_genesis(genesis.clone(), None, None);
+
+    // Seed with b0 (triggers Genesis drain), then buffer b1 and b2 in the same
+    // OpenBatch before empty_cert so import_blocks must drain buffered work.
+    let (p0, b0) = make_dijkstra_block(100, 1, None, vec![]);
+
+    let mut body1 = empty_dijkstra_body();
+    body1.donation = Some(PositiveCoin::try_from(1_000_000).unwrap());
+    let (p1, b1) = make_dijkstra_block(
+        110,
+        2,
+        p0.hash(),
+        vec![(body1, empty_dijkstra_witness(), true)],
+    );
+
+    let mut body2 = empty_dijkstra_body();
+    body2.donation = Some(PositiveCoin::try_from(2_000_000).unwrap());
+    let (p2, b2) = make_dijkstra_block(
+        120,
+        3,
+        p1.hash(),
+        vec![(body2, empty_dijkstra_witness(), true)],
+    );
+
+    let (empty_cert_point, empty_cert) =
+        make_dijkstra_block_with_raw_txs(130, 4, p2.hash(), &[], true, None);
+    let (_, b4) = make_dijkstra_block(140, 5, empty_cert_point.hash(), vec![]);
+
+    reference
+        .import_blocks(vec![b0.clone(), b1.clone(), b2.clone()])
+        .unwrap();
+
+    let initial_wal_tip = domain.wal().find_tip().unwrap().map(|(point, _)| point);
+    let err = domain
+        .import_blocks(vec![b0, b1, b2, empty_cert.clone(), b4])
+        .unwrap_err();
+    let expected_hash = empty_cert_point.hash().unwrap();
+    assert!(
+        matches!(
+            err,
+            DomainError::ChainError(ChainError::CertifiedBlockWithoutTransactions { slot: 130, hash })
+                if hash == expected_hash
+        ),
+        "expected CertifiedBlockWithoutTransactions at slot 130, got {err:?}"
+    );
+
+    let msg = err.to_string();
+    assert!(msg.contains(&expected_hash.to_string()), "{msg}");
+    assert!(msg.contains("130"), "{msg}");
+    assert!(msg.contains("Leios certificate"), "{msg}");
+    assert!(msg.contains("no transactions"), "{msg}");
+    assert!(msg.contains("import"), "{msg}");
+    assert!(msg.contains("Dolos snapshot"), "{msg}");
+
+    assert_eq!(domain.state().read_cursor().unwrap(), Some(p2.clone()));
+    assert!(domain.archive().get_block_by_slot(&130).unwrap().is_none());
+    assert!(domain.archive().get_block_by_slot(&140).unwrap().is_none());
+    assert_eq!(
+        domain.wal().find_tip().unwrap().map(|(point, _)| point),
+        initial_wal_tip
+    );
+    assert_eq!(snapshot_domain(&domain), snapshot_domain(&reference));
+
+    // Also confirm live sync refuses empty certified blocks cleanly.
+    let live = ToyDomain::new_with_genesis(genesis, None, None);
+    let (lp0, lb0) = make_dijkstra_block(100, 1, None, vec![]);
+    live.roll_forward(lb0).unwrap();
+    let before_live = snapshot_domain(&live);
+
+    let err = live.roll_forward(empty_cert.clone()).unwrap_err();
+    assert!(matches!(
+        err,
+        DomainError::ChainError(ChainError::CertifiedBlockWithoutTransactions { slot: 130, hash })
+            if hash == expected_hash
+    ));
+    assert_eq!(snapshot_domain(&live), before_live);
+
+    let mut lbody1 = empty_dijkstra_body();
+    lbody1.donation = Some(PositiveCoin::try_from(1_500_000).unwrap());
+    let (lp1, lb1) = make_dijkstra_block(
+        110,
+        2,
+        lp0.hash(),
+        vec![(lbody1, empty_dijkstra_witness(), true)],
+    );
+    let err = live.roll_forward_batch(vec![lb1, empty_cert]).unwrap_err();
+    assert!(matches!(
+        err,
+        DomainError::ChainError(ChainError::CertifiedBlockWithoutTransactions { slot: 130, hash })
+            if hash == expected_hash
+    ));
+    assert_eq!(live.state().read_cursor().unwrap(), Some(lp1.clone()));
+    assert_eq!(
+        live.wal().find_tip().unwrap().map(|(point, _)| point),
+        Some(lp1)
+    );
+    assert!(live.archive().get_block_by_slot(&130).unwrap().is_none());
+}
+
+#[test]
+fn inlined_certified_block_is_accepted() {
+    let genesis = Arc::new(preview_at_protocol_12());
+
+    let (p0, b0) = make_dijkstra_block(100, 1, None, vec![]);
+    let (p1, b1) = make_dijkstra_block(110, 2, p0.hash(), vec![]);
+    let (p2, b2) = make_dijkstra_block(120, 3, p1.hash(), vec![]);
+    let (cert_point, empty_cert) =
+        make_dijkstra_block_with_raw_txs(130, 4, p2.hash(), &[], true, None);
+
+    let raw_tx = hex::decode(include_str!("../test_data/dijkstra-subtx.tx").trim())
+        .expect("decode dijkstra-subtx.tx hex");
+    let inlined_bytes: RawBlock = Arc::new(
+        pallas::ledger::traverse::leios::inline_transactions(&empty_cert, &[raw_tx.as_slice()])
+            .expect("inline transaction into certified block"),
+    );
+    let initial_utxos = seed_utxos_for_blocks(&[&inlined_bytes]);
+    let seeded_coin: u64 = 100_000_000_000 * initial_utxos.produced_utxo.len() as u64;
+    let seed_input_account = |d: &ToyDomain| {
+        let cred = StakeCredential::AddrKeyhash(Hash::from([0x32; 28]));
+        let writer = d.state().start_writer().unwrap();
+        writer
+            .write_entity_typed(
+                &dolos_cardano::AccountKey::from(&cred),
+                &AccountState {
+                    registered_at: Some(0),
+                    stake: dolos_cardano::EpochValue::with_live(
+                        0,
+                        dolos_cardano::Stake {
+                            utxo_sum: seeded_coin,
+                            rewards_sum: 0,
+                            withdrawals_sum: 0,
+                            utxo_sum_at_pointer_addresses: 0,
+                        },
+                    ),
+                    pool: dolos_cardano::EpochValue::new(0),
+                    drep: dolos_cardano::EpochValue::new(0),
+                    vote_delegated_at: None,
+                    deregistered_at: None,
+                    credential: cred,
+                    retired_pool: None,
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+    };
+    let domain = ToyDomain::new_with_genesis(genesis.clone(), Some(initial_utxos.clone()), None);
+    seed_input_account(&domain);
+
+    // First import fails on the empty certifying block and stops at p2.
+    let err = domain
+        .import_blocks(vec![b0.clone(), b1.clone(), b2.clone(), empty_cert])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DomainError::ChainError(ChainError::CertifiedBlockWithoutTransactions { slot: 130, hash })
+            if hash == cert_point.hash().unwrap()
+    ));
+    assert_eq!(domain.state().read_cursor().unwrap(), Some(p2.clone()));
+
+    // Importing the inlined block on the same domain succeeds cleanly.
+    let last_slot = domain.import_blocks(vec![inlined_bytes.clone()]).unwrap();
+    assert_eq!(last_slot, 130);
+    assert_eq!(
+        domain.state().read_cursor().unwrap(),
+        Some(cert_point.clone())
+    );
+    let archived = domain
+        .archive()
+        .get_block_by_slot(&130)
+        .unwrap()
+        .expect("certified block archived");
+    let decoded = MultiEraBlock::decode(&archived).unwrap();
+    assert!(decoded.leios_certificate().is_some());
+    assert_eq!(decoded.tx_count(), 1);
+
+    // Live sync also accepts the inlined block and rolls it back cleanly.
+    let live = ToyDomain::new_with_genesis(genesis, Some(initial_utxos), None);
+    seed_input_account(&live);
+    live.roll_forward(b0).unwrap();
+    live.roll_forward(b1).unwrap();
+    live.roll_forward(b2).unwrap();
+    let before = snapshot_domain(&live);
+
+    let slot = live.roll_forward(inlined_bytes).unwrap();
+    assert_eq!(slot, 130);
+    let live_archived = live
+        .archive()
+        .get_block_by_slot(&130)
+        .unwrap()
+        .expect("live certified block archived");
+    let live_decoded = MultiEraBlock::decode(&live_archived).unwrap();
+    assert!(live_decoded.leios_certificate().is_some());
+    assert_eq!(live_decoded.tx_count(), 1);
+
+    assert_eq!(live.rollback(&p2).unwrap(), 1);
+    assert_eq!(snapshot_domain(&live), before);
+}
+
+#[test]
+fn store_holding_empty_certified_block_rolls_back_past_it() {
+    use dolos_core::{ArchiveWriter as _, LogValue};
+
+    let genesis = Arc::new(preview_at_protocol_12());
+    let domain = ToyDomain::new_with_genesis(genesis, None, None);
+
+    let (p1, b1) = make_dijkstra_block_with_raw_txs(100, 1, None, &[], false, None);
+    domain.roll_forward(b1).unwrap();
+    let before = snapshot_domain(&domain);
+
+    let (p2, b2) = make_dijkstra_block_with_raw_txs(110, 2, p1.hash(), &[], true, None);
+    let (p3, b3) = make_dijkstra_block_with_raw_txs(120, 3, p2.hash(), &[], false, None);
+
+    // Live receive refuses the empty certifying block.
+    let err = domain.roll_forward(b2.clone()).unwrap_err();
+    assert!(matches!(
+        err,
+        DomainError::ChainError(ChainError::CertifiedBlockWithoutTransactions { slot: 110, hash })
+            if hash == p2.hash().unwrap()
+    ));
+    assert_eq!(snapshot_domain(&domain), before);
+
+    // Seed the empty certifying block and a follower directly into WAL,
+    // archive, and cursor to simulate a store written before refusal.
+    let archive_writer = domain.archive().start_writer().unwrap();
+    let mut wal_entries = Vec::new();
+    for (point, raw) in [(&p2, &b2), (&p3, &b3)] {
+        let block = MultiEraBlock::decode(raw).unwrap();
+        let mut builder = CardanoIndexDeltaBuilder::new();
+        builder.index_block(&block, &HashMap::new());
+        let (_, archive_index_deltas) = builder.into_parts();
+
+        archive_writer.apply(point, raw).unwrap();
+        archive_writer.apply_index(&archive_index_deltas).unwrap();
+        wal_entries.push((
+            point.clone(),
+            LogValue {
+                block: raw.as_ref().clone(),
+                delta: vec![],
+                inputs: HashMap::new(),
+            },
+        ));
+    }
+    archive_writer.commit().unwrap();
+    domain.wal().append_entries(&wal_entries).unwrap();
+    let state_writer = domain.state().start_writer().unwrap();
+    state_writer.set_cursor(p3.clone()).unwrap();
+    state_writer.commit().unwrap();
+
+    assert_eq!(domain.state().read_cursor().unwrap(), Some(p3.clone()));
+    assert!(domain.archive().get_block_by_slot(&110).unwrap().is_some());
+    assert!(domain.archive().get_block_by_slot(&120).unwrap().is_some());
+    assert_eq!(domain.wal().find_tip().unwrap().map(|(pt, _)| pt), Some(p3));
+
+    // Catch-up keeps decoding empty certified blocks.
+    CardanoLogic::compute_catchup(&b2, &HashMap::new(), p2).unwrap();
+
+    // Rollback walks past both the follower and the empty certifying block.
+    let undone = domain.rollback(&p1).unwrap();
+    assert_eq!(undone, 2);
+    assert_eq!(domain.state().read_cursor().unwrap(), Some(p1.clone()));
+    assert!(domain.archive().get_block_by_slot(&110).unwrap().is_none());
+    assert!(domain.archive().get_block_by_slot(&120).unwrap().is_none());
+    assert_eq!(domain.wal().find_tip().unwrap().map(|(pt, _)| pt), Some(p1));
+    assert_eq!(snapshot_domain(&domain), before);
+}

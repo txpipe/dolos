@@ -195,3 +195,18 @@ dolos data reset --yes
 ```
 
 **What does not help.** `dolos data rebuild` does not help because the local archive already holds the empty block. A snapshot exported from an affected store carries the same empty blocks and is affected too.
+
+## Import refused — certified block without transactions
+
+```
+block <hash> at slot <slot> carries a Leios certificate and no transactions; an import cannot supply them, so restore from a Dolos snapshot
+```
+
+**Meaning.** An import (`dolos sync mithril`, `dolos sync immutabledb`, or `dolos data rebuild`) met a Dijkstra block carrying a Leios certificate with no transactions. An endorser block is never empty under the ledger rules, and local or Mithril imports cannot fetch the missing endorser block's transactions from an upstream peer. Dolos commits every block before the failing one and stops before writing the empty certified block.
+
+**What to do.** Clear the data directory and restore from a Dolos snapshot (taken by a build that fetches endorser blocks), or sync onward from the committed block against an upstream peer (`dolos daemon` or `dolos sync upstream`):
+
+```sh
+dolos data reset --yes
+dolos bootstrap
+```

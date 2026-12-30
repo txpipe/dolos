@@ -744,6 +744,12 @@ pub enum ChainError {
     )]
     UnsupportedEra { era: String },
 
+    #[error(
+        "block {hash} at slot {slot} carries a Leios certificate and no transactions; an import \
+         cannot supply them, so restore from a Dolos snapshot"
+    )]
+    CertifiedBlockWithoutTransactions { slot: BlockSlot, hash: BlockHash },
+
     #[error("no active epoch")]
     NoActiveEpoch,
 
