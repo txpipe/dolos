@@ -1664,8 +1664,13 @@ mod tests {
         let fixture = crate::roll::scripts::tests::dijkstra_script_tx();
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &fixture.cbor).unwrap();
 
-        let (_, block_cbor) =
-            dolos_testing::blocks::make_dijkstra_block_with_raw_txs(100, 1, None, &[&fixture.cbor]);
+        let (_, block_cbor) = dolos_testing::blocks::make_dijkstra_block_with_raw_txs(
+            100,
+            1,
+            None,
+            &[&fixture.cbor],
+            false,
+        );
         let block = MultiEraBlock::decode(&block_cbor).unwrap();
 
         let mut builder = CardanoIndexDeltaBuilder::new();
