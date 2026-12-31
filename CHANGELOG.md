@@ -2,6 +2,77 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0-beta.6] - 2026-12-31
+
+### 🚀 Features
+
+- *(minibf)* Resolve gateway-URL anchors through the configured IPFS gateways (#1788)
+- *(cardano)* Read active and candidate metadata anchors (#1792)
+- *(minibf)* Pin stelae-anchors, share off-chain body check and cost (#1793)
+- *(cache)* Warm off-chain metadata namespaces from the anchors archive (#1796)
+- *(k8s)* Add cacheWarm.eachStart to the dolos chart (0.2.0) (#1799)
+- *(docker)* Add non-root dolos user (10001:10001) (#1800)
+- *(k8s)* Validate dolos chart config, restructure services and add rollout controls (#1801)
+- *(k8s)* Add telemetry values and default pod hardening to dolos chart (#1802)
+- *(cache)* Record warmed namespaces in cache.redb and disable archive caches in none mode (#1803)
+- *(config)* Add [bootstrap] section and validation (#1804)
+- *(bootstrap)* [**breaking**] Converge from [bootstrap] config and move contract to v2-beta.6 (#1805)
+- *(bootstrap)* Warm [bootstrap.cache] namespaces during bootstrap (#1807)
+- *(k8s)* Run dolos bootstrap in chart init container (#1809)
+- *(sync)* [**breaking**] Move mithril and immutabledb under sync and replace catchup with upstream (#1806)
+- *(init)* Configure [bootstrap] and print sync next steps (#1810)
+- *(data)* [**breaking**] Move status, recover, rollback and wal dump from sync to data (#1811)
+- *(cardano)* Support protocol 11 to 12 Dijkstra genesis transition (#1814)
+- *(cardano)* Apply maxPledgeLeverage and minPoolMargin in rewards (#1815)
+- *(deps)* Upgrade to pallas 1.6.0 and relay Dijkstra headers (#1816)
+- *(storage)* Raise store format durably on writable open (#1817)
+- *(cardano)* Handle Dijkstra certificates, governance, donations, and unknown eras (#1819)
+- *(cardano)* Apply Dijkstra sub-transactions and direct deposits (#1821)
+- *(serve)* Serve Dijkstra blocks and transactions across endpoints (#1820)
+- *(cardano)* Track Dijkstra direct deposits in RollingStats and epoch pots (#1828)
+- *(relay)* [**breaking**] Remove node-to-node relay (#1832)
+- *(cli)* Add certified-blocks store check (#1831)
+- *(sync)* Fetch and inline Leios-certified endorser blocks (#1836)
+- *(cardano)* Refuse empty Leios-certified blocks before writing (#1837)
+
+### 🐛 Bug Fixes
+
+- *(grpc)* Map chain stream blocks off the async workers, once per block (#1795)
+- *(grpc)* Map blocks and evaluate transactions off async workers in unary handlers (#1798)
+- *(storage)* Preserve kept WAL and read-only rebuild on format raise (#1825)
+- *(cardano)* Clamp pool fixed cost to minPoolCost in Dijkstra rewards (#1826)
+- *(cardano)* Use execution order for Dijkstra batch mint and address rows (#1827)
+- *(cardano)* Preserve embedded genesis bytes on Windows checkouts (#1833)
+- *(sync)* Fall back below N2N v16 on handshake version mismatch (#1838)
+- *(snapshot)* Accept Dijkstra era (8) UTxO records on restore (#1839)
+
+### 🚜 Refactor
+
+- *(minibf)* Shared parts (#1721)
+- *(scripts)* Migrate script and redeemer reads to Pallas multi-era helpers (#1818)
+- *(genesis)* Load Dijkstra genesis via Pallas and unified file list (#1830)
+- *(serve)* Drop protocol-parameters response encoder wrapper (#1829)
+- *(cardano)* Compute era transitions when building deltas (#1822)
+
+### 📚 Documentation
+
+- *(cache)* Document warming off-chain metadata from the anchors archive (#1797)
+- Document declarative bootstrap, sync and data surface (#1812)
+
+### ⚡ Performance
+
+- *(minibf)* Serve DRep delegators from one shared index (#1794)
+
+### 🧪 Testing
+
+- *(cardano)* Add Dijkstra failed-tx donation, DRep expiry, and parameter parity regressions (#1823)
+- *(cardano)* Exercise Dijkstra script index, query, and guard paths (#1824)
+- *(cardano)* Pass with_leios_cert in delta index test (#1835)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* Filter version tags in git-cliff (#1840)
+
 ## [2.0.0-beta.5] - 2026-12-14
 
 ### 🚀 Features
@@ -41,6 +112,10 @@ All notable changes to this project will be documented in this file.
 ### 🧪 Testing
 
 - *(minibf)* Pin has_nft_onchain_metadata to the asset's on-chain metadata (#1769)
+
+### Release
+
+- V2.0.0-beta.5
 
 ## [2.0.0-beta.4] - 2026-12-08
 
