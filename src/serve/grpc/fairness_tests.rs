@@ -154,48 +154,21 @@ where
     assert_eq!(seen, count);
 }
 
-macro_rules! fairness_tests {
-    ($schema:ident) => {
-        mod $schema {
-            use std::sync::Arc;
-
+macro_rules! watch_tx_fairness_tests {
+    ($module:ident, $schema:ident) => {
+        mod $module {
             use pallas::interop::utxorpc::$schema::spec::{
                 cardano,
-                sync::{sync_service_server::SyncService as _, *},
                 watch::{self, watch_service_server::WatchService as _, *},
             };
             use tonic::Request;
 
-            use super::super::$schema::{sync::SyncServiceImpl, watch::WatchServiceImpl};
-            use super::*;
+            use super::super::$schema::watch::WatchServiceImpl;
+            use super::{
+                $schema::{old_chain, read_tip},
+                *,
+            };
             use crate::serve::CancelTokenImpl;
-
-            fn old_chain() -> (ToyDomain, ChainPoint) {
-                let domain = ToyDomain::new(None, None);
-                let blocks = spending_chain(BLOCKS, TXS);
-                archive_chain(&domain, &blocks);
-
-                (domain, point_of(&blocks[0]))
-            }
-
-            /// Any unary call; this one reads the WAL.
-            fn read_tip(
-                domain: &ToyDomain,
-            ) -> impl Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static
-            {
-                let service = Arc::new(SyncServiceImpl::new(
-                    domain.clone(),
-                    CancelTokenImpl::default(),
-                ));
-
-                move || {
-                    let service = service.clone();
-                    Box::pin(async move {
-                        let request = Request::new(ReadTipRequest::default());
-                        service.read_tip(request).await.unwrap();
-                    })
-                }
-            }
 
             async fn watch_answers(predicate: Option<TxPredicate>, count: usize) {
                 let (domain, from) = old_chain();
@@ -242,6 +215,50 @@ macro_rules! fairness_tests {
             #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
             async fn a_watch_that_matches_everything() {
                 watch_answers(None, (BLOCKS - 1) * TXS).await;
+            }
+        }
+    };
+}
+
+macro_rules! fairness_tests {
+    ($schema:ident) => {
+        mod $schema {
+            use std::sync::Arc;
+
+            use pallas::interop::utxorpc::$schema::spec::sync::{
+                sync_service_server::SyncService as _, *,
+            };
+            use tonic::Request;
+
+            use super::super::$schema::sync::SyncServiceImpl;
+            use super::*;
+            use crate::serve::CancelTokenImpl;
+
+            pub(super) fn old_chain() -> (ToyDomain, ChainPoint) {
+                let domain = ToyDomain::new(None, None);
+                let blocks = spending_chain(BLOCKS, TXS);
+                archive_chain(&domain, &blocks);
+
+                (domain, point_of(&blocks[0]))
+            }
+
+            /// Any unary call; this one reads the WAL.
+            pub(super) fn read_tip(
+                domain: &ToyDomain,
+            ) -> impl Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static
+            {
+                let service = Arc::new(SyncServiceImpl::new(
+                    domain.clone(),
+                    CancelTokenImpl::default(),
+                ));
+
+                move || {
+                    let service = service.clone();
+                    Box::pin(async move {
+                        let request = Request::new(ReadTipRequest::default());
+                        service.read_tip(request).await.unwrap();
+                    })
+                }
             }
 
             #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -306,3 +323,7 @@ macro_rules! fairness_tests {
 
 fairness_tests!(v1alpha);
 fairness_tests!(v1beta);
+fairness_tests!(v1);
+
+watch_tx_fairness_tests!(v1alpha_watch_tx, v1alpha);
+watch_tx_fairness_tests!(v1beta_watch_tx, v1beta);

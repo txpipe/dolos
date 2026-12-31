@@ -880,6 +880,9 @@ pub struct GrpcConfig {
     pub listen_address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     permissive_cors: Option<bool>,
+    /// Serve the unreleased v1 version of UTxO RPC. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_v1: Option<bool>,
 
     /// Enable hyper's adaptive (BDP-based) flow-control windowing. Defaults to
     /// `true`. When enabled, the explicit `http2_initial_*_window_size` values
@@ -907,6 +910,7 @@ impl GrpcConfig {
         Self {
             listen_address,
             permissive_cors: None,
+            enable_v1: None,
             http2_adaptive_window: None,
             http2_initial_stream_window_size: None,
             http2_initial_connection_window_size: None,
@@ -922,6 +926,10 @@ impl GrpcConfig {
 
     pub fn permissive_cors(&self) -> bool {
         self.permissive_cors.unwrap_or(true)
+    }
+
+    pub fn enable_v1(&self) -> bool {
+        self.enable_v1.unwrap_or(false)
     }
 
     /// Whether adaptive HTTP/2 windowing should be used. Defaults to `true`.
@@ -2833,6 +2841,24 @@ mod tests {
             assert!(message.contains(refused), "{message}");
             assert!(message.contains("\"v2-beta.6\""), "{message}");
             assert!(message.contains("\"v2-beta.1\""), "{message}");
+        }
+    }
+
+    #[test]
+    fn grpc_v1_is_off_unless_enabled() {
+        let parse = |value| serde_json::from_value::<GrpcConfig>(value).unwrap();
+
+        let omitted = json!({ "listen_address": "[::]:50051" });
+        let config = parse(omitted.clone());
+        assert!(!config.enable_v1());
+        assert_eq!(config, GrpcConfig::new("[::]:50051".into()));
+        assert_eq!(serde_json::to_value(&config).unwrap(), omitted);
+
+        for enable_v1 in [false, true] {
+            let set = json!({ "listen_address": "[::]:50051", "enable_v1": enable_v1 });
+            let config = parse(set.clone());
+            assert_eq!(config.enable_v1(), enable_v1);
+            assert_eq!(serde_json::to_value(&config).unwrap(), set);
         }
     }
 

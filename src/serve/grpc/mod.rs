@@ -19,9 +19,12 @@ mod convert;
 mod fairness_tests;
 mod masking;
 mod metrics;
+#[cfg(test)]
+mod server_tests;
 mod stream;
 #[cfg(test)]
 mod unary_sync_tests;
+mod v1;
 mod v1alpha;
 mod v1beta;
 
@@ -62,8 +65,7 @@ fn apply_http2_tuning(mut server: Server, cfg: &GrpcConfig) -> Server {
     server
 }
 
-/// The file descriptor sets the reflection service serves. Their services
-/// are the ones the server registers, reflection aside.
+/// The file descriptor sets served whatever the configuration.
 const DESCRIPTOR_SETS: &[&[u8]] = &[
     v1alpha::spec::cardano::FILE_DESCRIPTOR_SET,
     v1alpha::spec::sync::FILE_DESCRIPTOR_SET,
@@ -78,11 +80,25 @@ const DESCRIPTOR_SETS: &[&[u8]] = &[
     protoc_wkt::google::protobuf::FILE_DESCRIPTOR_SET,
 ];
 
+/// The file descriptor sets served only with `enable_v1` on.
+const V1_DESCRIPTOR_SETS: &[&[u8]] = &[
+    v1::spec::cardano::FILE_DESCRIPTOR_SET,
+    v1::spec::sync::FILE_DESCRIPTOR_SET,
+];
+
+/// The file descriptor sets the reflection service serves. Their services
+/// are the ones the server registers, reflection aside.
+fn descriptor_sets(enable_v1: bool) -> Vec<&'static [u8]> {
+    let v1 = if enable_v1 { V1_DESCRIPTOR_SETS } else { &[] };
+
+    [DESCRIPTOR_SETS, v1].concat()
+}
+
 /// Every method the server registers, reflection's included.
-fn registered_methods() -> metrics::Methods {
+fn registered_methods(descriptor_sets: &[&[u8]]) -> metrics::Methods {
     let reflection = [tonic_reflection::pb::v1::FILE_DESCRIPTOR_SET];
 
-    metrics::Methods::from_descriptor_sets(&[DESCRIPTOR_SETS, &reflection].concat())
+    metrics::Methods::from_descriptor_sets(&[descriptor_sets, &reflection].concat())
 }
 
 #[derive(Clone)]
@@ -99,6 +115,8 @@ where
 
     async fn run(cfg: Self::Config, domain: D, cancel: C) -> Result<(), ServeError> {
         let addr = cfg.listen_address.parse().unwrap();
+        let enable_v1 = cfg.enable_v1();
+        let descriptor_sets = descriptor_sets(enable_v1);
 
         let sync_v1alpha = v1alpha::spec::sync::sync_service_server::SyncServiceServer::new(
             v1alpha::sync::SyncServiceImpl::new(domain.clone(), cancel.clone()),
@@ -106,6 +124,11 @@ where
         let sync_v1beta = v1beta::spec::sync::sync_service_server::SyncServiceServer::new(
             v1beta::sync::SyncServiceImpl::new(domain.clone(), cancel.clone()),
         );
+        let sync_v1 = enable_v1.then(|| {
+            tonic_web::enable(v1::spec::sync::sync_service_server::SyncServiceServer::new(
+                v1::sync::SyncServiceImpl::new(domain.clone(), cancel.clone()),
+            ))
+        });
 
         let query_v1alpha = v1alpha::spec::query::query_service_server::QueryServiceServer::new(
             v1alpha::query::QueryServiceImpl::new(domain.clone()),
@@ -128,7 +151,7 @@ where
             v1beta::submit::SubmitServiceImpl::new(domain.clone()),
         );
 
-        let reflection = DESCRIPTOR_SETS
+        let reflection = descriptor_sets
             .iter()
             .fold(
                 tonic_reflection::server::Builder::configure(),
@@ -137,7 +160,7 @@ where
             .build_v1()
             .unwrap();
 
-        let metrics = metrics::MetricsLayer::new(registered_methods());
+        let metrics = metrics::MetricsLayer::new(registered_methods(&descriptor_sets));
 
         let cors_layer = if cfg.permissive_cors() {
             CorsLayer::permissive()
@@ -156,6 +179,7 @@ where
         server
             .add_service(tonic_web::enable(sync_v1alpha))
             .add_service(tonic_web::enable(sync_v1beta))
+            .add_optional_service(sync_v1)
             .add_service(tonic_web::enable(query_v1alpha))
             .add_service(tonic_web::enable(query_v1beta))
             .add_service(tonic_web::enable(submit_v1alpha))

@@ -153,6 +153,7 @@ fn the_full_reference_parses() {
     let grpc = serve.grpc.as_ref().unwrap();
     assert_eq!(grpc.listen_address, "[::]:50051");
     assert!(grpc.permissive_cors());
+    assert!(!grpc.enable_v1());
     assert!(!grpc.http2_adaptive_window());
     assert_eq!(grpc.http2_initial_stream_window_size, Some(8_388_608));
     assert_eq!(grpc.http2_initial_connection_window_size, Some(16_777_216));
