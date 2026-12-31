@@ -3,7 +3,10 @@
 //! This module contains the types used to batch and process blocks during
 //! the "roll" phase of chain synchronization.
 
-use std::{collections::HashMap, ops::RangeInclusive};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 use itertools::Itertools as _;
 use rayon::prelude::*;
@@ -333,20 +336,23 @@ impl WorkBatch {
             "validate_entities must run after sort_by_slot"
         );
 
-        for (key, loaded) in &self.entities {
-            let mut exists = loaded.is_some();
+        let mut created: HashSet<&NsKey> = HashSet::new();
 
-            for block in &self.blocks {
-                let Some(deltas) = block.deltas.entities.get(key) else {
-                    continue;
-                };
+        for block in &self.blocks {
+            for (key, deltas) in &block.deltas.entities {
+                let mut exists: Option<bool> = None;
 
                 for delta in deltas {
                     match delta {
                         CardanoDelta::ControlledAmountInc(_)
                         | CardanoDelta::StakeRegistration(_)
                         | CardanoDelta::DRepRegistration(_) => {
-                            exists = true;
+                            if exists != Some(true) {
+                                exists = Some(true);
+                                if !self.entities.get(key).is_some_and(Option::is_some) {
+                                    created.insert(key);
+                                }
+                            }
                         }
                         CardanoDelta::ControlledAmountDec(_)
                         | CardanoDelta::StakeDelegation(_)
@@ -358,7 +364,11 @@ impl WorkBatch {
                         | CardanoDelta::CommitteeAuth(_)
                         | CardanoDelta::CommitteeResign(_)
                         | CardanoDelta::GovDormancyReset(_) => {
-                            if !exists {
+                            let is_present = *exists.get_or_insert_with(|| {
+                                self.entities.get(key).is_some_and(Option::is_some)
+                                    || created.contains(key)
+                            });
+                            if !is_present {
                                 return Err(StateError::InvariantViolation(
                                     InvariantViolation::EntityNotFound(key.clone()),
                                 )
@@ -366,7 +376,9 @@ impl WorkBatch {
                             }
                         }
                         CardanoDelta::MintedBlocksInc(d) => {
-                            if let Some(CardanoEntity::PoolState(pool)) = loaded {
+                            if let Some(Some(CardanoEntity::PoolState(pool))) =
+                                self.entities.get(key)
+                            {
                                 if !pool.snapshot.is_at_epoch(d.epoch) {
                                     return Err(ChainError::PoolSnapshotLagging {
                                         pool: hex::encode(d.operator),
@@ -377,7 +389,7 @@ impl WorkBatch {
                             }
                         }
                         CardanoDelta::EpochStatsUpdate(_) | CardanoDelta::EpochStatsUpdateV2(_) => {
-                            match loaded {
+                            match self.entities.get(key).and_then(Option::as_ref) {
                                 Some(CardanoEntity::EpochState(epoch)) => {
                                     if epoch.rolling.next().is_some() {
                                         return Err(BrokenInvariant::InvalidEpochState.into());
@@ -683,6 +695,83 @@ mod tests {
             batch.entities.insert(key, None);
             let err = batch.validate_entities().unwrap_err();
             assert!(matches!(err, ChainError::NoActiveEpoch));
+        }
+    }
+
+    #[test]
+    fn validate_entities_tracks_creation_across_blocks_in_slot_order() {
+        fn block_with(slot: u64, deltas: Vec<CardanoDelta>) -> WorkBlock {
+            let (_, raw) = make_conway_block(slot);
+            let mut block = WorkBlock::new(OwnedMultiEraBlock::decode(raw).unwrap());
+            for delta in deltas {
+                block.deltas.add_for_entity(delta);
+            }
+            block
+        }
+
+        let reg_cred = StakeCredential::AddrKeyhash([0x11; 28].into());
+        let inc_cred = StakeCredential::AddrKeyhash([0x22; 28].into());
+        let drep = DRep::Key([0x33; 28].into());
+        let pool: PoolHash = [0x44; 28].into();
+
+        // Created in slot 10 and used in slot 30 (with an intervening block at slot
+        // 20). Add blocks out of slot order to confirm sorting establishes
+        // creation order.
+        let mut batch = WorkBatch::default();
+        batch.add_work(block_with(
+            30,
+            vec![
+                StakeDelegation::new(reg_cred.clone(), pool, 1).into(),
+                ControlledAmountDec::new(inc_cred.clone(), false, 50).into(),
+                DRepUnRegistration::new(drep.clone(), 30, 1).into(),
+            ],
+        ));
+        batch.add_work(block_with(20, vec![]));
+        batch.add_work(block_with(
+            10,
+            vec![
+                StakeRegistration::new(reg_cred.clone(), 10, 1, 2_000_000).into(),
+                ControlledAmountInc::new(inc_cred.clone(), false, 100, 1).into(),
+                DRepRegistration::new(drep.clone(), 10, 1, 500_000_000, DRepExpiry::new(20, 1))
+                    .into(),
+            ],
+        ));
+        batch.sort_by_slot();
+        for key in batch.compile_all_entity_keys().cloned().collect::<Vec<_>>() {
+            batch.entities.insert(key, None);
+        }
+        batch.validate_entities().unwrap();
+
+        // Used in slot 10 before slot 20 creates it fails with EntityNotFound.
+        let late_cases: Vec<(CardanoDelta, CardanoDelta)> = vec![
+            (
+                StakeDelegation::new(reg_cred.clone(), pool, 1).into(),
+                StakeRegistration::new(reg_cred, 20, 1, 2_000_000).into(),
+            ),
+            (
+                DRepUnRegistration::new(drep.clone(), 10, 1).into(),
+                DRepRegistration::new(drep, 20, 1, 500_000_000, DRepExpiry::new(20, 1)).into(),
+            ),
+        ];
+
+        for (use_first, create_later) in late_cases {
+            let key = use_first.key();
+            let mut batch = WorkBatch::default();
+            batch.add_work(block_with(20, vec![create_later]));
+            batch.add_work(block_with(10, vec![use_first]));
+            batch.sort_by_slot();
+            batch.entities.insert(key.clone(), None);
+
+            let err = batch.validate_entities().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ChainError::StateError(StateError::InvariantViolation(
+                        InvariantViolation::EntityNotFound(ref k)
+                    )) if k == &key
+                ),
+                "expected EntityNotFound({key}), got {err:?}"
+            );
         }
     }
 }
