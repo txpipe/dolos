@@ -533,6 +533,7 @@ mod tests {
     };
     use tower::ServiceExt as _;
 
+    use super::super::{descriptor_sets, registered_methods};
     use super::*;
 
     const UNARY: &str = "/utxorpc.v1alpha.sync.SyncService/ReadTip";
@@ -624,7 +625,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
             .build();
-        let methods = super::super::registered_methods();
+        let methods = registered_methods(&descriptor_sets(false));
         let layer = MetricsLayer::with_meter(&provider.meter("test"), methods);
 
         (provider, exporter, layer)
@@ -713,7 +714,7 @@ mod tests {
 
     #[test]
     fn the_registered_methods_come_from_the_descriptor_sets() {
-        let methods = super::super::registered_methods();
+        let methods = registered_methods(&descriptor_sets(false));
 
         assert!(!methods.get(UNARY).streaming);
         assert!(methods.get(STREAM).streaming);
@@ -1125,6 +1126,24 @@ mod tests {
                 "rpc.server.call.duration{rpc.method=unknown,rpc.response.status_code=UNIMPLEMENTED,rpc.service=unknown,surface=grpc} count=1",
             ]
         );
+    }
+
+    #[test]
+    fn a_v1_sync_call_is_labelled_only_when_v1_is_enabled() {
+        let service = "utxorpc.v1.sync.SyncService";
+
+        for (enable_v1, expected) in [
+            (true, [service, "FetchBlock"]),
+            (false, [UNKNOWN_METHOD, UNKNOWN_METHOD]),
+        ] {
+            let methods = registered_methods(&descriptor_sets(enable_v1));
+            let labels = &methods.get(&format!("/{service}/FetchBlock")).labels;
+
+            assert_eq!(
+                [labels[0].value.as_str(), labels[1].value.as_str()],
+                expected
+            );
+        }
     }
 
     #[tokio::test]

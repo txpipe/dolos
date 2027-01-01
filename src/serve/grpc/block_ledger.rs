@@ -19,15 +19,13 @@ pub struct BlockLedger {
 }
 
 impl BlockLedger {
-    /// Resolve every input, collateral and reference input of `block`, and
-    /// its slot's time.
+    /// Resolve every input, collateral and reference input of `block`, those of
+    /// its sub transactions included, and its slot's time.
     pub fn resolve<L: LedgerContext>(ledger: &L, block: &MultiEraBlock) -> Self {
         let mut refs: HashSet<TxoRef> = HashSet::new();
 
         for tx in block.txs() {
-            for inputs in [tx.inputs(), tx.collateral(), tx.reference_inputs()] {
-                refs.extend(inputs.iter().map(|x| (*x.hash(), x.index() as u32)));
-            }
+            refs.extend(tx.requires().iter().map(|x| (*x.hash(), x.index() as u32)));
         }
 
         let refs: Vec<_> = refs.into_iter().collect();
@@ -71,8 +69,23 @@ pub fn slot_timestamp_ms<L: LedgerContext>(ledger: &L, slot: u64) -> u64 {
 pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
 
-    use dolos_testing::blocks::make_conway_block_with_txs;
-    use pallas::ledger::primitives::{conway::TransactionBody, NonEmptySet, TransactionInput};
+    use dolos_core::{ChainPoint, RawBlock, UtxoSetDelta, UtxoValue};
+    use dolos_testing::{
+        blocks::{make_conway_block_with_txs, make_dijkstra_block_with_raw_txs},
+        toy_domain::ToyDomain,
+        utxo_with_value, TestAddress,
+    };
+    use pallas::{
+        codec::minicbor,
+        ledger::{
+            primitives::{
+                conway::{TransactionBody, Value},
+                dijkstra::BlockTransaction,
+                NonEmptySet, TransactionInput,
+            },
+            traverse::OriginalHash as _,
+        },
+    };
 
     use super::*;
 
@@ -135,6 +148,67 @@ pub(crate) mod tests {
             treasury_value: None,
             donation: None,
         }
+    }
+
+    /// A block whose second transaction holds a sub transaction that spends
+    /// `[5; 32]#1` and the first's output 0 and references `[6; 32]#2`, none of
+    /// them listed by its parent.
+    pub(crate) fn sub_transaction_block(slot: u64) -> (ChainPoint, RawBlock) {
+        let first =
+            hex::decode(include_str!("../../../crates/cardano/test_data/dijkstra-subtx.tx").trim())
+                .unwrap();
+        let mut tx: BlockTransaction = minicbor::decode(&first).unwrap();
+        let own_block = TransactionInput {
+            transaction_id: tx.transaction_body.original_hash(),
+            index: 0,
+        };
+
+        let mut subs = tx
+            .transaction_body
+            .sub_transactions
+            .take()
+            .unwrap()
+            .to_vec();
+        let sub = &mut subs[0].sub_transaction_body;
+        sub.inputs = vec![input(5, 1), own_block].into();
+        sub.reference_inputs = Some(vec![input(6, 2)].try_into().unwrap());
+        tx.transaction_body.sub_transactions = Some(subs.try_into().unwrap());
+
+        let second = minicbor::to_vec(&tx).unwrap();
+
+        make_dijkstra_block_with_raw_txs(slot, 1, None, &[&first, &second], false, None)
+    }
+
+    /// A domain where `[5; 32]#1` pays Carol and `[6; 32]#2` pays Bob.
+    pub(crate) fn sub_transaction_domain() -> ToyDomain {
+        let output = |tx: u8, index, address| {
+            let output = utxo_with_value(address, Value::Coin(1));
+            let txo = dolos_core::TxoRef([tx; 32].into(), index);
+            (txo, Arc::new(UtxoValue::new(output, None)))
+        };
+        let delta = UtxoSetDelta {
+            produced_utxo: [
+                output(5, 1, TestAddress::Carol),
+                output(6, 2, TestAddress::Bob),
+            ]
+            .into(),
+            ..Default::default()
+        };
+
+        ToyDomain::new(Some(delta), None)
+    }
+
+    #[test]
+    fn a_block_resolves_what_its_sub_transactions_spend_and_reference() {
+        let (_, raw) = sub_transaction_block(10);
+        let block = MultiEraBlock::decode(&raw).unwrap();
+
+        BlockLedger::resolve(&RecordingLedger, &block);
+
+        let asked = ASKED.take().concat();
+        assert!(asked.contains(&([5; 32].into(), 1)));
+        assert!(asked.contains(&(block.txs()[0].hash(), 0)));
+        assert!(asked.contains(&([6; 32].into(), 2)));
     }
 
     #[test]

@@ -104,6 +104,7 @@ heavy_scan_queue_seconds = 5     # 0..=60
 [serve.grpc]
 listen_address = "[::]:50051"
 permissive_cors = true
+enable_v1 = false
 http2_adaptive_window = false
 http2_initial_stream_window_size = 8388608
 http2_initial_connection_window_size = 16777216
@@ -499,6 +500,7 @@ The [UTxO RPC](../apis/grpc) endpoint.
 | ----- | ---- | ------- |
 | `listen_address` | string, `IP:PORT` | required |
 | `permissive_cors` | boolean | `true` |
+| `enable_v1` | boolean | `false` |
 | `http2_adaptive_window` | boolean | `true` |
 | `http2_initial_stream_window_size` | integer (bytes) | hyper's default |
 | `http2_initial_connection_window_size` | integer (bytes) | hyper's default |
@@ -506,6 +508,7 @@ The [UTxO RPC](../apis/grpc) endpoint.
 | `http2_max_concurrent_streams` | integer (streams per connection) | hyper's default |
 
 - `permissive_cors` allows cross-origin requests from any origin.
+- `enable_v1` serves the sync service of UTxO RPC `v1`, whose [specification is not released yet](../apis/grpc#available-operations).
 - `http2_adaptive_window` sizes the HTTP/2 flow-control windows to the link. While it is on, the two `http2_initial_*_window_size` fields have no effect.
 
 The endpoint serves plaintext gRPC. Terminate TLS, and client authentication when it is needed, at a reverse proxy in front of it.

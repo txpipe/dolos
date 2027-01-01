@@ -24,25 +24,45 @@ fn decoded_ref(raw: &RawBlock) -> (u64, Vec<u8>, u64) {
     (block.slot(), block.hash().to_vec(), block.number())
 }
 
+/// The requests that fetch the blocks of `refs` in a schema.
+macro_rules! fetch_requests {
+    (v1, $refs:expr) => {
+        $refs
+            .into_iter()
+            .map(|block_ref| sync::FetchBlockRequest {
+                r#ref: Some(block_ref),
+                field_mask: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    ($schema:ident, $refs:expr) => {
+        vec![sync::FetchBlockRequest {
+            r#ref: $refs,
+            field_mask: None,
+        }]
+    };
+}
+
+/// The message that holds a transaction's inputs in a schema.
+macro_rules! tx_common {
+    (v1, $tx:expr) => {
+        $tx.common.as_ref().unwrap()
+    };
+    ($schema:ident, $tx:expr) => {
+        $tx
+    };
+}
+
 macro_rules! unary_sync_tests {
     ($schema:ident) => {
         mod $schema {
             use pallas::interop::utxorpc::$schema::{
-                spec::{
-                    submit::{
-                        any_chain_eval, any_chain_tx, submit_service_server::SubmitService as _,
-                        AnyChainTx, EvalTxRequest,
-                    },
-                    sync::{self, sync_service_server::SyncService as _},
-                },
+                spec::sync::{self, sync_service_server::SyncService as _},
                 Mapper,
             };
-            use tonic::{Code, Request};
+            use tonic::{Code, Request, Status};
 
-            use super::super::$schema::{
-                submit::SubmitServiceImpl,
-                sync::{raw_to_anychain, raw_to_blockref, SyncServiceImpl},
-            };
+            use super::super::$schema::sync::{raw_to_anychain, raw_to_blockref, SyncServiceImpl};
             use super::*;
             use crate::serve::CancelTokenImpl;
 
@@ -139,6 +159,27 @@ macro_rules! unary_sync_tests {
                 (domain, blocks)
             }
 
+            async fn fetch_blocks(
+                service: &SyncServiceImpl<ToyDomain, CancelTokenImpl>,
+                refs: Vec<sync::BlockRef>,
+                paths: Option<&[&str]>,
+            ) -> Result<Vec<sync::AnyChainBlock>, Status> {
+                let mut blocks = vec![];
+
+                for mut req in fetch_requests!($schema, refs) {
+                    if let Some(p) = paths {
+                        req.field_mask = Some(Default::default());
+                        req.field_mask.as_mut().unwrap().paths =
+                            p.iter().map(|s| s.to_string()).collect();
+                    }
+
+                    let sent = service.fetch_block(Request::new(req)).await?;
+                    blocks.extend(sent.into_inner().block);
+                }
+
+                Ok(blocks)
+            }
+
             #[tokio::test]
             async fn fetch_block_sends_what_the_reference_sends() {
                 let (domain, blocks) = chain();
@@ -166,33 +207,17 @@ macro_rules! unary_sync_tests {
 
                 for paths in mask_cases() {
                     let mask = block_mask(paths);
-                    let expected = sync::FetchBlockResponse {
-                        block: [&blocks[2], &blocks[3], &blocks[4]]
-                            .into_iter()
-                            .map(|raw| expected_anychain(&mapper, raw, mask))
-                            .collect(),
-                    };
+                    let expected: Vec<_> = [&blocks[2], &blocks[3], &blocks[4]]
+                        .into_iter()
+                        .map(|raw| expected_anychain(&mapper, raw, mask))
+                        .collect();
 
-                    let mut req = sync::FetchBlockRequest {
-                        r#ref: refs.clone(),
-                        field_mask: None,
-                    };
-                    if let Some(p) = paths {
-                        req.field_mask = Some(Default::default());
-                        req.field_mask.as_mut().unwrap().paths =
-                            p.iter().map(|s| s.to_string()).collect();
-                    }
-
-                    let sent = service
-                        .fetch_block(Request::new(req))
-                        .await
-                        .unwrap()
-                        .into_inner();
+                    let sent = fetch_blocks(&service, refs.clone(), paths).await.unwrap();
 
                     assert_eq!(sent, expected, "mask: {paths:?}");
 
                     if mask.chain {
-                        for block in &sent.block {
+                        for block in &sent {
                             let Some(sync::any_chain_block::Chain::Cardano(cardano)) = &block.chain
                             else {
                                 panic!("expected Cardano block");
@@ -201,7 +226,8 @@ macro_rules! unary_sync_tests {
                             let txs = &cardano.body.as_ref().unwrap().tx;
                             assert_eq!(txs.len(), TXS);
                             for tx in txs {
-                                assert!(tx.inputs.iter().all(|i| i.as_output.is_some()));
+                                let common = tx_common!($schema, tx);
+                                assert!(common.inputs.iter().all(|i| i.as_output.is_some()));
                             }
                         }
                     }
@@ -223,11 +249,7 @@ macro_rules! unary_sync_tests {
                         ..Default::default()
                     },
                 ] {
-                    let err = service
-                        .fetch_block(Request::new(sync::FetchBlockRequest {
-                            r#ref: vec![missing],
-                            field_mask: None,
-                        }))
+                    let err = fetch_blocks(&service, vec![missing], None)
                         .await
                         .unwrap_err();
                     assert_eq!(err.code(), Code::NotFound);
@@ -261,20 +283,14 @@ macro_rules! unary_sync_tests {
                 let mapper = mapper(&domain);
 
                 for (hash, raw) in [(&ebb_hash, &ebb_raw), (&main_hash, &main_raw)] {
-                    let sent = service
-                        .fetch_block(Request::new(sync::FetchBlockRequest {
-                            r#ref: vec![sync::BlockRef {
-                                hash: hash.clone().into(),
-                                ..Default::default()
-                            }],
-                            field_mask: None,
-                        }))
-                        .await
-                        .unwrap()
-                        .into_inner();
+                    let block_ref = sync::BlockRef {
+                        hash: hash.clone().into(),
+                        ..Default::default()
+                    };
+                    let sent = fetch_blocks(&service, vec![block_ref], None).await.unwrap();
 
                     assert_eq!(
-                        sent.block,
+                        sent,
                         vec![expected_anychain(&mapper, raw, BlockMask::all())]
                     );
                 }
@@ -373,18 +389,26 @@ macro_rules! unary_sync_tests {
                 );
 
                 // Unknown start_token returns NotFound (even when max_items > 100).
-                let err = service
-                    .dump_history(Request::new(sync::DumpHistoryRequest {
-                        start_token: Some(sync::BlockRef {
-                            hash: vec![0xbb; 32].into(),
-                            ..Default::default()
-                        }),
-                        max_items: 101,
-                        field_mask: None,
-                    }))
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.code(), Code::NotFound);
+                for unknown in [
+                    sync::BlockRef {
+                        hash: vec![0xbb; 32].into(),
+                        ..Default::default()
+                    },
+                    sync::BlockRef {
+                        height: 9999,
+                        ..Default::default()
+                    },
+                ] {
+                    let err = service
+                        .dump_history(Request::new(sync::DumpHistoryRequest {
+                            start_token: Some(unknown),
+                            max_items: 101,
+                            field_mask: None,
+                        }))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code(), Code::NotFound);
+                }
 
                 // Valid start_token with max_items > 100 returns InvalidArgument.
                 let err = service
@@ -399,6 +423,22 @@ macro_rules! unary_sync_tests {
                     .await
                     .unwrap_err();
                 assert_eq!(err.code(), Code::InvalidArgument);
+            }
+
+            #[tokio::test]
+            async fn read_tip_sends_the_last_block_of_the_wal() {
+                let (domain, blocks) = chain();
+                let expected = expected_blockref(&mapper(&domain), &blocks[5]).unwrap();
+                let service = SyncServiceImpl::new(domain, CancelTokenImpl::default());
+
+                let resp = service.read_tip(Request::new(Default::default())).await;
+                let tip = resp.unwrap().into_inner().tip.unwrap();
+
+                assert_ne!(tip.timestamp, 0);
+                assert_eq!(
+                    (tip.slot, tip.hash, tip.timestamp),
+                    (expected.slot, expected.hash, expected.timestamp)
+                );
             }
 
             #[test]
@@ -454,20 +494,15 @@ macro_rules! unary_sync_tests {
                 let service = SyncServiceImpl::new(domain, CancelTokenImpl::default());
                 let (_, hash, _) = decoded_ref(&blocks[3]);
 
-                MAPPED_TXS.set(0);
-                let resp = service
-                    .fetch_block(Request::new(sync::FetchBlockRequest {
-                        r#ref: vec![sync::BlockRef {
-                            hash: hash.into(),
-                            ..Default::default()
-                        }],
-                        field_mask: None,
-                    }))
-                    .await
-                    .unwrap()
-                    .into_inner();
+                let block_ref = sync::BlockRef {
+                    hash: hash.into(),
+                    ..Default::default()
+                };
 
-                assert_eq!(resp.block.len(), 1);
+                MAPPED_TXS.set(0);
+                let sent = fetch_blocks(&service, vec![block_ref], None).await.unwrap();
+
+                assert_eq!(sent.len(), 1);
                 assert_eq!(
                     MAPPED_TXS.get(),
                     0,
@@ -510,25 +545,21 @@ macro_rules! unary_sync_tests {
                 let (_, hash, _) = decoded_ref(&blocks[3]);
 
                 let (release, holder) = hold_permit(&limiter).await;
-                let mut call =
-                    Box::pin(service.fetch_block(Request::new(sync::FetchBlockRequest {
-                        r#ref: vec![sync::BlockRef {
-                            hash: hash.into(),
-                            ..Default::default()
-                        }],
-                        field_mask: None,
-                    })));
+                let block_ref = sync::BlockRef {
+                    hash: hash.into(),
+                    ..Default::default()
+                };
+                let mut call = Box::pin(fetch_blocks(&service, vec![block_ref], None));
                 assert!(timeout(Duration::from_millis(50), &mut call).await.is_err());
 
                 let _ = release.send(());
                 holder.await.unwrap();
 
-                let resp = timeout(Duration::from_secs(2), call)
+                let sent = timeout(Duration::from_secs(2), call)
                     .await
                     .expect("fetch_block did not finish after permit release")
-                    .unwrap()
-                    .into_inner();
-                assert_eq!(resp.block.len(), 1);
+                    .unwrap();
+                assert_eq!(sent.len(), 1);
                 assert_eq!(limiter.in_use(), 0);
             }
 
@@ -647,6 +678,25 @@ macro_rules! unary_sync_tests {
                 );
                 assert_eq!(limiter.in_use(), 0);
             }
+        }
+    };
+}
+
+macro_rules! eval_tx_tests {
+    ($module:ident, $schema:ident) => {
+        mod $module {
+            use pallas::interop::utxorpc::$schema::spec::{
+                submit::{
+                    any_chain_eval, any_chain_tx, submit_service_server::SubmitService as _,
+                    AnyChainTx, EvalTxRequest,
+                },
+                sync::{self, sync_service_server::SyncService as _},
+            };
+            use tonic::{Code, Request};
+
+            use super::super::$schema::{submit::SubmitServiceImpl, sync::SyncServiceImpl};
+            use super::*;
+            use crate::serve::CancelTokenImpl;
 
             #[tokio::test]
             async fn eval_tx_runs_under_the_domains_limiter() {
@@ -855,3 +905,7 @@ macro_rules! unary_sync_tests {
 
 unary_sync_tests!(v1alpha);
 unary_sync_tests!(v1beta);
+unary_sync_tests!(v1);
+
+eval_tx_tests!(v1alpha_eval_tx, v1alpha);
+eval_tx_tests!(v1beta_eval_tx, v1beta);

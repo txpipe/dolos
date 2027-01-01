@@ -112,29 +112,21 @@ fn rollback(blocks: &[RawBlock]) -> Vec<TipEvent> {
     events
 }
 
-macro_rules! chain_stream_tests {
-    ($schema:ident) => {
-        mod $schema {
-            use pallas::interop::utxorpc::$schema::{
-                spec::{
-                    cardano::{AddressPattern, AssetPattern, TxOutputPattern, TxPattern},
-                    sync::{self, sync_service_server::SyncService as _},
-                    watch::{self, watch_service_server::WatchService as _, TxPredicate},
-                },
-                Mapper,
+macro_rules! watch_tx_tests {
+    ($module:ident, $schema:ident) => {
+        mod $module {
+            use pallas::interop::utxorpc::$schema::spec::{
+                cardano::{AddressPattern, AssetPattern, TxOutputPattern, TxPattern},
+                watch::{self, watch_service_server::WatchService as _, TxPredicate},
             };
             use tonic::Request;
 
-            use super::super::$schema::{
-                sync::{tip_event_to_response, SyncServiceImpl},
-                watch::{apply_predicate, event_actions, WatchServiceImpl},
+            use super::super::$schema::watch::{apply_predicate, event_actions, WatchServiceImpl};
+            use super::{
+                $schema::{chain, mapper, publish},
+                *,
             };
-            use super::*;
             use crate::serve::CancelTokenImpl;
-
-            fn mapper<L: LedgerContext>(ledger: &L) -> Mapper<L> {
-                Mapper::new(ledger.clone()).omit_absent_datums()
-            }
 
             /// The reference for `WatchTx`: each transaction mapped on its own,
             /// and the whole block again for each match.
@@ -187,62 +179,6 @@ macro_rules! chain_stream_tests {
                 actions
                     .map(|action| watch::WatchTxResponse {
                         action: Some(action),
-                    })
-                    .collect()
-            }
-
-            /// The reference for `FollowTip`: the block mapped for its tip, and
-            /// again for its body.
-            fn expected_follow(
-                domain: &ToyDomain,
-                events: &[TipEvent],
-                mask: BlockMask,
-            ) -> Vec<sync::FollowTipResponse> {
-                use sync::follow_tip_response::Action;
-
-                let mapper = mapper(domain);
-
-                let body = |raw: &RawBlock| sync::AnyChainBlock {
-                    native_bytes: if mask.native_bytes {
-                        raw.to_vec().into()
-                    } else {
-                        Default::default()
-                    },
-                    chain: mask
-                        .chain
-                        .then(|| sync::any_chain_block::Chain::Cardano(mapper.map_block_cbor(raw))),
-                };
-
-                let response = |event: &TipEvent| match event {
-                    TipEvent::Mark(point) => {
-                        let at = sync::BlockRef {
-                            slot: point.slot(),
-                            hash: point.hash().unwrap().to_vec().into(),
-                            ..Default::default()
-                        };
-                        (Action::Reset(at.clone()), Some(at))
-                    }
-                    TipEvent::Undo(_, raw) => (Action::Undo(body(raw)), None),
-                    TipEvent::Apply(_, raw) => {
-                        let block = mapper.map_block_cbor(raw);
-                        let header = block.header.unwrap();
-                        let tip = sync::BlockRef {
-                            slot: header.slot,
-                            hash: header.hash,
-                            height: header.height,
-                            timestamp: block.timestamp,
-                        };
-                        assert_ne!(tip.timestamp, 0);
-                        (Action::Apply(body(raw)), Some(tip))
-                    }
-                };
-
-                events
-                    .iter()
-                    .map(response)
-                    .map(|(action, tip)| sync::FollowTipResponse {
-                        action: Some(action),
-                        tip,
                     })
                     .collect()
             }
@@ -369,30 +305,6 @@ macro_rules! chain_stream_tests {
                 ]
             }
 
-            fn chain() -> (ToyDomain, Vec<RawBlock>) {
-                let domain = ToyDomain::new(None, None);
-                let blocks = build_synthetic_blocks(SyntheticBlockConfig {
-                    block_count: 6,
-                    txs_per_block: TXS,
-                    spend_previous_outputs: true,
-                    // Block 4 spends block 3's asset outputs and outputs
-                    // lovelace only; block 5 has no asset on either side.
-                    ada_only_by_block: vec![false, false, false, false, true, true],
-                    ..Default::default()
-                })
-                .0;
-                archive_chain(&domain, &blocks);
-
-                (domain, blocks)
-            }
-
-            /// Send the events after the first to the streams at the tip.
-            fn publish(domain: &ToyDomain, events: &[TipEvent]) {
-                for event in &events[1..] {
-                    domain.notify_tip(event.clone());
-                }
-            }
-
             async fn watched(
                 domain: &ToyDomain,
                 events: &[TipEvent],
@@ -430,47 +342,6 @@ macro_rules! chain_stream_tests {
                 )
                 .await
                 .expect("stream produced fewer WatchTx responses than expected")
-            }
-
-            async fn followed(
-                domain: &ToyDomain,
-                events: &[TipEvent],
-                replayed: bool,
-                paths: &[&str],
-            ) -> Vec<sync::FollowTipResponse> {
-                let TipEvent::Mark(from) = &events[0] else {
-                    panic!("a stream starts with its intersection");
-                };
-
-                let intersect = sync::BlockRef {
-                    slot: from.slot(),
-                    hash: from.hash().unwrap().to_vec().into(),
-                    ..Default::default()
-                };
-
-                let mut request = sync::FollowTipRequest {
-                    intersect: vec![intersect],
-                    field_mask: Some(Default::default()),
-                };
-                request.field_mask.as_mut().unwrap().paths =
-                    paths.iter().map(|x| x.to_string()).collect();
-
-                let stream = SyncServiceImpl::new(domain.clone(), CancelTokenImpl::default())
-                    .follow_tip(Request::new(request))
-                    .await
-                    .unwrap()
-                    .into_inner();
-
-                if !replayed {
-                    publish(domain, events);
-                }
-
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    stream.take(events.len()).map(Result::unwrap).collect(),
-                )
-                .await
-                .expect("stream produced fewer FollowTip responses than expected")
             }
 
             #[tokio::test]
@@ -573,43 +444,6 @@ macro_rules! chain_stream_tests {
                 }
             }
 
-            #[tokio::test(flavor = "current_thread")]
-            async fn follow_tip_maps_off_the_async_worker() {
-                let (domain, blocks) = chain();
-
-                for (events, replayed) in [(replay(&blocks), true), (rollback(&blocks), false)] {
-                    MAPPED_TXS.set(0);
-                    let sent = followed(&domain, &events, replayed, &["chain"]).await;
-                    assert_eq!(sent.len(), events.len());
-                    assert_eq!(
-                        MAPPED_TXS.get(),
-                        0,
-                        "FollowTip mapped transactions on the async worker (replayed: {replayed})"
-                    );
-                }
-            }
-
-            #[tokio::test]
-            async fn follow_tip_sends_what_the_reference_sends() {
-                let (domain, blocks) = chain();
-
-                for (events, replayed) in [(replay(&blocks), true), (rollback(&blocks), false)] {
-                    for paths in [
-                        &[][..],
-                        &["chain"],
-                        &["native_bytes"],
-                        &["chain", "native_bytes"],
-                    ] {
-                        let mask: Vec<_> = paths.iter().map(|x| x.to_string()).collect();
-                        let expected =
-                            expected_follow(&domain, &events, BlockMask::from_paths(&mask));
-                        let sent = followed(&domain, &events, replayed, paths).await;
-
-                        assert_eq!(sent, expected, "{paths:?}, replayed: {replayed}");
-                    }
-                }
-            }
-
             #[test]
             fn a_block_costs_one_lookup_and_one_mapping() {
                 let blocks = spending_chain(4, TXS);
@@ -655,6 +489,184 @@ macro_rules! chain_stream_tests {
                     }
                 );
             }
+        }
+    };
+}
+
+macro_rules! chain_stream_tests {
+    ($schema:ident) => {
+        mod $schema {
+            use pallas::interop::utxorpc::$schema::{
+                spec::sync::{self, sync_service_server::SyncService as _},
+                Mapper,
+            };
+            use tonic::Request;
+
+            use super::super::$schema::sync::{tip_event_to_response, SyncServiceImpl};
+            use super::*;
+            use crate::serve::CancelTokenImpl;
+
+            pub(super) fn mapper<L: LedgerContext>(ledger: &L) -> Mapper<L> {
+                Mapper::new(ledger.clone()).omit_absent_datums()
+            }
+
+            /// The reference for `FollowTip`: the block mapped for its tip, and
+            /// again for its body.
+            fn expected_follow(
+                domain: &ToyDomain,
+                events: &[TipEvent],
+                mask: BlockMask,
+            ) -> Vec<sync::FollowTipResponse> {
+                use sync::follow_tip_response::Action;
+
+                let mapper = mapper(domain);
+
+                let body = |raw: &RawBlock| sync::AnyChainBlock {
+                    native_bytes: if mask.native_bytes {
+                        raw.to_vec().into()
+                    } else {
+                        Default::default()
+                    },
+                    chain: mask
+                        .chain
+                        .then(|| sync::any_chain_block::Chain::Cardano(mapper.map_block_cbor(raw))),
+                };
+
+                let response = |event: &TipEvent| match event {
+                    TipEvent::Mark(point) => {
+                        let at = sync::BlockRef {
+                            slot: point.slot(),
+                            hash: point.hash().unwrap().to_vec().into(),
+                            ..Default::default()
+                        };
+                        (Action::Reset(at.clone()), Some(at))
+                    }
+                    TipEvent::Undo(_, raw) => (Action::Undo(body(raw)), None),
+                    TipEvent::Apply(_, raw) => {
+                        let block = mapper.map_block_cbor(raw);
+                        let header = block.header.unwrap();
+                        let tip = sync::BlockRef {
+                            slot: header.slot,
+                            hash: header.hash,
+                            height: header.height,
+                            timestamp: block.timestamp,
+                        };
+                        assert_ne!(tip.timestamp, 0);
+                        (Action::Apply(body(raw)), Some(tip))
+                    }
+                };
+
+                events
+                    .iter()
+                    .map(response)
+                    .map(|(action, tip)| sync::FollowTipResponse {
+                        action: Some(action),
+                        tip,
+                    })
+                    .collect()
+            }
+
+            pub(super) fn chain() -> (ToyDomain, Vec<RawBlock>) {
+                let domain = ToyDomain::new(None, None);
+                let blocks = build_synthetic_blocks(SyntheticBlockConfig {
+                    block_count: 6,
+                    txs_per_block: TXS,
+                    spend_previous_outputs: true,
+                    // Block 4 spends block 3's asset outputs and outputs
+                    // lovelace only; block 5 has no asset on either side.
+                    ada_only_by_block: vec![false, false, false, false, true, true],
+                    ..Default::default()
+                })
+                .0;
+                archive_chain(&domain, &blocks);
+
+                (domain, blocks)
+            }
+
+            /// Send the events after the first to the streams at the tip.
+            pub(super) fn publish(domain: &ToyDomain, events: &[TipEvent]) {
+                for event in &events[1..] {
+                    domain.notify_tip(event.clone());
+                }
+            }
+
+            async fn followed(
+                domain: &ToyDomain,
+                events: &[TipEvent],
+                replayed: bool,
+                paths: &[&str],
+            ) -> Vec<sync::FollowTipResponse> {
+                let TipEvent::Mark(from) = &events[0] else {
+                    panic!("a stream starts with its intersection");
+                };
+
+                let intersect = sync::BlockRef {
+                    slot: from.slot(),
+                    hash: from.hash().unwrap().to_vec().into(),
+                    ..Default::default()
+                };
+
+                let mut request = sync::FollowTipRequest {
+                    intersect: vec![intersect],
+                    field_mask: Some(Default::default()),
+                };
+                request.field_mask.as_mut().unwrap().paths =
+                    paths.iter().map(|x| x.to_string()).collect();
+
+                let stream = SyncServiceImpl::new(domain.clone(), CancelTokenImpl::default())
+                    .follow_tip(Request::new(request))
+                    .await
+                    .unwrap()
+                    .into_inner();
+
+                if !replayed {
+                    publish(domain, events);
+                }
+
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    stream.take(events.len()).map(Result::unwrap).collect(),
+                )
+                .await
+                .expect("stream produced fewer FollowTip responses than expected")
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn follow_tip_maps_off_the_async_worker() {
+                let (domain, blocks) = chain();
+
+                for (events, replayed) in [(replay(&blocks), true), (rollback(&blocks), false)] {
+                    MAPPED_TXS.set(0);
+                    let sent = followed(&domain, &events, replayed, &["chain"]).await;
+                    assert_eq!(sent.len(), events.len());
+                    assert_eq!(
+                        MAPPED_TXS.get(),
+                        0,
+                        "FollowTip mapped transactions on the async worker (replayed: {replayed})"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn follow_tip_sends_what_the_reference_sends() {
+                let (domain, blocks) = chain();
+
+                for (events, replayed) in [(replay(&blocks), true), (rollback(&blocks), false)] {
+                    for paths in [
+                        &[][..],
+                        &["chain"],
+                        &["native_bytes"],
+                        &["chain", "native_bytes"],
+                    ] {
+                        let mask: Vec<_> = paths.iter().map(|x| x.to_string()).collect();
+                        let expected =
+                            expected_follow(&domain, &events, BlockMask::from_paths(&mask));
+                        let sent = followed(&domain, &events, replayed, paths).await;
+
+                        assert_eq!(sent, expected, "{paths:?}, replayed: {replayed}");
+                    }
+                }
+            }
 
             #[test]
             fn a_followed_block_costs_at_most_one_mapping() {
@@ -694,3 +706,7 @@ macro_rules! chain_stream_tests {
 
 chain_stream_tests!(v1alpha);
 chain_stream_tests!(v1beta);
+chain_stream_tests!(v1);
+
+watch_tx_tests!(v1alpha_watch_tx, v1alpha);
+watch_tx_tests!(v1beta_watch_tx, v1beta);
