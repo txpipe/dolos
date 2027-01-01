@@ -1654,8 +1654,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_binary_says_which_data_commands_it_has() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
 
         let fake = |name: &str, listed: &str| fake_bin(dir.path(), name, listed);
@@ -1682,8 +1680,7 @@ mod tests {
         assert!(bins[0].legacy_cli && !bins[1].legacy_cli);
 
         let failing = dir.path().join("failing");
-        std::fs::write(&failing, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&failing, "#!/bin/sh\nexit 1\n");
         assert!(parse_bins(&[format!("broken={}", failing.display())]).is_err());
     }
 
@@ -1700,15 +1697,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fake_bin(dir.path(), "styled", "rebuild");
         let script = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(
+        write_script(
             &path,
-            script.replacen("\n", "\n[ -n \"$NO_COLOR\" ] || exit 3\n", 1),
-        )
-        .unwrap();
+            &script.replacen("\n", "\n[ -n \"$NO_COLOR\" ] || exit 3\n", 1),
+        );
 
         let mut bin = Bin::parse(&format!("pr={}", path.display())).unwrap();
         bin.probe_cli().unwrap();
         assert!(!bin.legacy_cli);
+    }
+
+    /// Write an executable script in a child shell so this test process never
+    /// holds a write fd that a sibling thread's `fork` could inherit and
+    /// surface as `ETXTBSY` on `execve`.
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(path)
+            .arg(body)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "failed to write {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// A stand-in binary whose `data --help` lists `listed` and `sync --help`
@@ -1722,31 +1741,25 @@ mod tests {
     /// `sync --help` lists `sync_listed`.
     #[cfg(unix)]
     fn fake_cli_bin(dir: &Path, name: &str, data_listed: &str, sync_listed: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let path = dir.join(name);
-        std::fs::write(
+        write_script(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\ncase \"$1\" in\n  data) printf 'Commands:\\n  stats  Show\\n  {data_listed}  Do\\n' ;;\n  sync) printf 'Commands:\\n  status  Show\\n  {sync_listed}  Do\\n' ;;\n  *) exit 1 ;;\nesac\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path
     }
 
     #[cfg(unix)]
     #[test]
     fn paired_import_uses_each_binarys_replay_command() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
         std::fs::create_dir_all(&db).unwrap();
 
         let historical = dir.path().join("historical");
-        std::fs::write(
+        write_script(
             &historical,
             "#!/bin/sh
 if [ \"$1\" = \"data\" ] && [ \"$2\" = \"--help\" ]; then
@@ -1764,12 +1777,10 @@ if [ \"$#\" -eq 8 ] && [ \"$1\" = \"--config\" ] && [ \"$3\" = \"bootstrap\" ] &
 fi
 exit 2
 ",
-        )
-        .unwrap();
-        std::fs::set_permissions(&historical, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let current = dir.path().join("current");
-        std::fs::write(
+        write_script(
             &current,
             "#!/bin/sh
 if [ \"$1\" = \"data\" ] && [ \"$2\" = \"--help\" ]; then
@@ -1787,12 +1798,10 @@ if [ \"$#\" -eq 7 ] && [ \"$1\" = \"--config\" ] && [ \"$3\" = \"sync\" ] && [ \
 fi
 exit 2
 ",
-        )
-        .unwrap();
-        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let sync_failing = dir.path().join("sync-failing");
-        std::fs::write(
+        write_script(
             &sync_failing,
             "#!/bin/sh
 case \"$1\" in
@@ -1801,9 +1810,7 @@ case \"$1\" in
   *) exit 1 ;;
 esac
 ",
-        )
-        .unwrap();
-        std::fs::set_permissions(&sync_failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         assert!(parse_bins(&[format!("broken={}", sync_failing.display())]).is_err());
 
