@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::mapping::{bech32_drep, bech32_pool, IntoModel};
+use crate::mapping::{bech32_drep, bech32_pool, held_tokens, IntoModel};
 
 pub struct AccountModelBuilder<'a> {
     pub account_state: AccountState,
@@ -99,23 +99,18 @@ pub fn add_account_assets(
             .position()
             .map(|at| (at.slot, usize::from(at.tx_index), txo_ref.1));
 
-        for ma in output.value().assets() {
-            for asset in ma.assets() {
-                let unit = format!("{}{}", ma.policy(), hex::encode(asset.name()));
-                let quantity = asset.output_coin().unwrap_or_default() as u128;
+        for (unit, quantity) in held_tokens(&output.value()) {
+            let agg = by_unit.entry(unit).or_insert(AssetAggregate {
+                quantity: 0,
+                oldest: None,
+                newest: None,
+            });
 
-                let agg = by_unit.entry(unit).or_insert(AssetAggregate {
-                    quantity: 0,
-                    oldest: None,
-                    newest: None,
-                });
+            agg.quantity += quantity as u128;
 
-                agg.quantity += quantity;
-
-                if let Some(position) = position {
-                    agg.oldest = Some(agg.oldest.map_or(position, |x| x.min(position)));
-                    agg.newest = Some(agg.newest.map_or(position, |x| x.max(position)));
-                }
+            if let Some(position) = position {
+                agg.oldest = Some(agg.oldest.map_or(position, |x| x.min(position)));
+                agg.newest = Some(agg.newest.map_or(position, |x| x.max(position)));
             }
         }
     }

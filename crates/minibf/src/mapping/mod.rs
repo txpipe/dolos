@@ -37,7 +37,7 @@ pub mod utxos;
 // The items moved out of this file keep their `crate::mapping::` path.
 pub use accounts::{add_account_assets, AssetAggregate};
 pub use addresses::{AddressExtendedModelBuilder, AddressKind, AddressModelBuilder};
-pub use amounts::{list_assets, AssetTotals};
+pub use amounts::{held_tokens, list_assets, AssetTotals};
 pub use ids::{
     asset_fingerprint, bech32, bech32_calidus, bech32_committee_cold, bech32_committee_hot,
     bech32_drep, bech32_gov_action, bech32_pool, parse_committee_id, parse_gov_action_id,
