@@ -19,11 +19,15 @@ mod convert;
 mod fairness_tests;
 mod masking;
 mod metrics;
+mod selection;
 mod stream;
 #[cfg(test)]
 mod unary_sync_tests;
 mod v1alpha;
 mod v1beta;
+
+#[cfg(test)]
+mod test_utxos;
 
 /// Applies the HTTP/2 transport tuning from [`GrpcConfig`] to the tonic server
 /// builder.
