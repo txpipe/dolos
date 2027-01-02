@@ -42,6 +42,33 @@ mod tests {
         test_support::{TestApp, TestFault},
     };
 
+    /// db-sync records no metadata for a phase-2-invalid tx, so the CBOR
+    /// history leaves it out like the JSON one.
+    #[tokio::test]
+    async fn metadata_label_cbor_skips_invalid_transactions() {
+        let (app, invalid) = crate::test_support::invalid_tx_app();
+        let label = app.vectors().metadata_label.as_str();
+
+        // only the first tx of a synthetic block carries metadata
+        let expected: Vec<String> = app
+            .vectors()
+            .blocks
+            .iter()
+            .map(|block| block.tx_hashes[0].clone())
+            .filter(|x| *x != invalid)
+            .collect();
+
+        let (status, bytes) = app
+            .get_bytes(&format!("/metadata/txs/labels/{label}/cbor?count=100"))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let items: Vec<TxMetadataLabelCborInner> =
+            serde_json::from_slice(&bytes).expect("failed to parse metadata cbor");
+        let listed: Vec<String> = items.into_iter().map(|x| x.tx_hash).collect();
+        assert_eq!(listed, expected);
+    }
+
     #[tokio::test]
     async fn metadata_label_cbor_happy_path() {
         let app = TestApp::new();

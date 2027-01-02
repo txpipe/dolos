@@ -138,6 +138,52 @@ mod tests {
         assert!(desc_pos.windows(2).all(|w| w[0] >= w[1]));
     }
 
+    /// db-sync records no metadata for a phase-2-invalid tx, and the label
+    /// count leaves it out: the history lists as many txs as the count says,
+    /// in full pages.
+    #[tokio::test]
+    async fn metadata_label_json_skips_invalid_transactions() {
+        use blockfrost_openapi::models::tx_metadata_labels_inner::TxMetadataLabelsInner;
+
+        let (app, invalid) = crate::test_support::invalid_tx_app();
+        let label = app.vectors().metadata_label.as_str();
+
+        // only the first tx of a synthetic block carries metadata
+        let expected: Vec<String> = app
+            .vectors()
+            .blocks
+            .iter()
+            .map(|block| block.tx_hashes[0].clone())
+            .filter(|x| *x != invalid)
+            .collect();
+        assert_eq!(expected.len(), 4);
+
+        let (status, bytes) = app.get_bytes("/metadata/txs/labels").await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<TxMetadataLabelsInner> = serde_json::from_slice(&bytes).unwrap();
+        let counted = labels.iter().find(|x| x.label == label).expect("label");
+        assert_eq!(counted.count, expected.len().to_string());
+
+        for order in ["asc", "desc"] {
+            let mut listed = Vec::new();
+
+            for page in 1..=2 {
+                let items = metadata_page(&app, order, 2, page).await;
+                assert_eq!(items.len(), 2, "order={order} page={page}");
+                listed.extend(items.into_iter().map(|(hash, _)| hash));
+            }
+
+            let path = format!("/metadata/txs/labels/{label}?order={order}&count=2&page=3");
+            assert_status(&app, &path, StatusCode::NOT_FOUND).await;
+
+            let mut expected = expected.clone();
+            if order == "desc" {
+                expected.reverse();
+            }
+            assert_eq!(listed, expected, "order={order}");
+        }
+    }
+
     /// The hash and JSON content of each item on one page of the synthetic
     /// label's history.
     async fn metadata_page(

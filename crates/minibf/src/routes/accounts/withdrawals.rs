@@ -33,7 +33,9 @@ fn find_withdrawals_in_block(
     let mut matches = vec![];
 
     for (idx, tx) in block.txs().iter().enumerate() {
-        if pagination.should_skip(block.number(), idx) {
+        // a phase-2-invalid tx withdraws nothing, and db-sync records none of
+        // its withdrawals
+        if !tx.is_valid() || pagination.should_skip(block.number(), idx) {
             continue;
         }
 
@@ -235,6 +237,46 @@ mod tests {
             serde_json::from_slice(&bytes).expect("failed to parse account withdrawals");
         for item in items {
             assert!(block.tx_hashes.contains(&item.tx_hash));
+        }
+    }
+
+    /// A phase-2-invalid tx withdraws nothing, so it is not listed, and the
+    /// pages are cut after it is left out.
+    #[tokio::test]
+    async fn accounts_by_stake_withdrawals_skip_invalid_transactions() {
+        let (app, invalid) = crate::test_support::invalid_tx_app();
+        let stake_address = app.vectors().stake_address.as_str();
+
+        let expected: Vec<String> = app
+            .vectors()
+            .account_withdrawals
+            .iter()
+            .map(|x| x.tx_hash.clone())
+            .filter(|x| *x != invalid)
+            .collect();
+        assert_eq!(expected.len(), 4);
+
+        for order in ["asc", "desc"] {
+            let mut listed = Vec::new();
+
+            for page in 1..=3 {
+                let path = format!(
+                    "/accounts/{stake_address}/withdrawals?order={order}&count=2&page={page}"
+                );
+                let (status, bytes) = app.get_bytes(&path).await;
+                assert_eq!(status, StatusCode::OK);
+
+                let items: Vec<AccountWithdrawalContentInner> =
+                    serde_json::from_slice(&bytes).expect("failed to parse withdrawals");
+                assert_eq!(items.len(), if page < 3 { 2 } else { 0 }, "{path}");
+                listed.extend(items.into_iter().map(|x| x.tx_hash));
+            }
+
+            let mut expected = expected.clone();
+            if order == "desc" {
+                expected.reverse();
+            }
+            assert_eq!(listed, expected, "order={order}");
         }
     }
 
