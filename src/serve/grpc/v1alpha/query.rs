@@ -6,7 +6,7 @@ use pallas::interop::utxorpc::LedgerContext;
 use pallas::ledger::traverse::{MultiEraBlock, MultiEraOutput};
 use std::collections::HashSet;
 use tonic::{Request, Response, Status};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::prelude::*;
 use crate::serve::grpc::block_refs::BlockRefData;
@@ -772,7 +772,7 @@ async fn into_u5c_utxo<S: Domain + LedgerContext>(
                 }
             }
             Ok(None) => {
-                warn!(
+                debug!(
                     datum_hash = hex::encode(datum_hash),
                     txo_ref = format!("{}#{}", hex::encode(txo.0), txo.1),
                     "Datum value not found in storage for UTXO with datum hash"
